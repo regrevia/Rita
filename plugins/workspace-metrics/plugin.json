@@ -1,0 +1,17 @@
+{
+  "id": "workspace-metrics",
+  "name": "项目概览",
+  "version": "0.1.0",
+  "description": "示例插件：通过 JSON-RPC 2.0 向右侧检查器注册原生声明式项目统计面板",
+  "entrypoint": "run.py",
+  "hooks": ["on_message"],
+  "inspector_panels": [
+    {
+      "id": "workspace-metrics.overview",
+      "title": "项目概览",
+      "system_image": "chart.bar.xaxis",
+      "tint": "indigo"
+    }
+  ],
+  "tool_rules": []
+}

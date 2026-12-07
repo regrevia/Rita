@@ -1,0 +1,20 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+xcuserdata/
+
+# macOS
+.DS_Store
+*.swp
+*~
+
+# Local runtime artifacts & test DBs
+*.db
+*.db-shm
+*.db-wal
+*.sock
+dist/
+build/
