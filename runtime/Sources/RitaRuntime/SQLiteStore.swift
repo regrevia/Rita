@@ -369,8 +369,7 @@ public actor SQLiteStore {
     // MARK: - Projects
 
     public func createProject(_ project: ProjectRecord, actor: String = "human") throws -> ProjectRecord {
-        guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        return try withDirectWriteTransaction(db) { shouldBump in
+        return try withDirectWriteTransaction { db, shouldBump in
             let sql = """
             INSERT INTO projects (id, name, root_path, default_branch, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -458,8 +457,7 @@ public actor SQLiteStore {
     }
 
     public func deleteProject(id: String, actor: String = "human") throws {
-        guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        try withDirectWriteTransaction(db) { shouldBump in
+        try withDirectWriteTransaction { db, shouldBump in
             let sql = "DELETE FROM projects WHERE id = ?;"
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
@@ -479,8 +477,7 @@ public actor SQLiteStore {
     // MARK: - Threads
 
     public func createThread(_ thread: ThreadRecord, actor: String = "human") throws -> ThreadRecord {
-        guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        return try withDirectWriteTransaction(db) { shouldBump in
+        return try withDirectWriteTransaction { db, shouldBump in
             // Auto-seed unprobed engine placeholder in `agents` so createThread never hits a raw FK error
             if let eng = thread.engineID {
                 let seedSQL = """
@@ -570,8 +567,7 @@ public actor SQLiteStore {
     }
 
     public func renameThread(id: String, title: String, actor: String = "human") throws {
-        guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        try withDirectWriteTransaction(db) { shouldBump in
+        try withDirectWriteTransaction { db, shouldBump in
             let sql = "UPDATE threads SET title = ?, updated_at = ? WHERE id = ?;"
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
@@ -591,8 +587,7 @@ public actor SQLiteStore {
     }
 
     public func deleteThread(id: String, actor: String = "human") throws {
-        guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        try withDirectWriteTransaction(db) { shouldBump in
+        try withDirectWriteTransaction { db, shouldBump in
             let sql = "DELETE FROM threads WHERE id = ?;"
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
@@ -1210,8 +1205,7 @@ public actor SQLiteStore {
     }
 
     public func upsertPluginState(_ record: PluginStateRecord, actor: String = "human") throws {
-        guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        try withDirectWriteTransaction(db) { shouldBump in
+        try withDirectWriteTransaction { db, shouldBump in
             let sql = """
             INSERT INTO plugin_state (plugin_id, enabled, state_json, updated_at)
             VALUES (?, ?, ?, ?)
@@ -1518,15 +1512,16 @@ public actor SQLiteStore {
 
     /// Atomically wraps direct writes + `workspace_state.revision` bump inside `BEGIN IMMEDIATE ... COMMIT`
     /// when called outside an outer state transaction (eliminating cross-process lost bumps & crash windows).
-    private func withDirectWriteTransaction<T>(_ db: OpaquePointer, _ body: (_ shouldBump: Bool) throws -> T) throws -> T {
+    private func withDirectWriteTransaction<T>(_ body: (_ db: OpaquePointer, _ shouldBump: Bool) throws -> T) throws -> T {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
         if isInsideStateTransaction {
-            return try body(false)
+            return try body(db, false)
         }
         try Self.exec(db, sql: "BEGIN IMMEDIATE;")
         isInsideStateTransaction = true
         defer { isInsideStateTransaction = false }
         do {
-            let value = try body(true)
+            let value = try body(db, true)
             try Self.exec(db, sql: "COMMIT;")
             return value
         } catch {
