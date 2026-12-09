@@ -10,6 +10,8 @@ import RitaProtocol
 struct ConversationView: View {
     @Bindable var store: AppStore
     @FocusState private var composerFocused: Bool
+    @State private var showModelPopover = false
+    @State private var showInvitePopover = false
     @State private var showCustomModelSheet = false
     @State private var customModelDraft = ""
 
@@ -21,14 +23,28 @@ struct ConversationView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 22) {
+                        if let threadID = store.selectedThreadID,
+                           let thread = store.threads.first(where: { $0.id == threadID }),
+                           !store.isDirectBotThread(thread) {
+                            roomParticipantsBar(threadID: threadID)
+                        }
+
                         if store.currentMessages.isEmpty {
                             emptyState
                         } else {
                             ForEach(store.currentMessages) { message in
+                                let msgAvatar: String? = message.engineID == nil
+                                    ? (store.bots.first(where: { $0.name == message.authorName })?.avatar ?? "sparkles")
+                                    : nil
                                 MessageRowView(
                                     message: message,
+                                    customAvatar: msgAvatar,
+                                    isLatest: message.id == store.currentMessages.last?.id,
                                     onQuote: { store.quotedMessage = message },
+                                    onQuoteFile: { path in store.attachFile(path: path) },
                                     onHandoff: { target in store.handoffMessage(message, to: target) },
+                                    onReviewDiff: { target in store.handoffDiffReview(message: message, to: target) },
+                                    onRollback: { store.rollbackTurn(message: message) },
                                     onOpenInspector: { tab in store.openInspector(tab: tab) }
                                 )
                                 .id(message.id)
@@ -48,7 +64,7 @@ struct ConversationView: View {
 
                         Color.clear.frame(height: 152)
                     }
-                    .frame(maxWidth: 800, alignment: .leading)
+                    .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth, alignment: .leading)
                     .padding(.horizontal, 32)
                     .padding(.top, 20)
                     .frame(maxWidth: .infinity)
@@ -74,18 +90,83 @@ struct ConversationView: View {
 
                 floatingComposer
             }
-            .frame(maxWidth: 800)
+            .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth)
             .padding(.horizontal, 28)
             .padding(.bottom, 18)
         }
     }
 
+    private func roomParticipantsBar(threadID: String) -> some View {
+        let members = store.roomMembers(for: threadID)
+        return HStack(spacing: 6) {
+            ForEach(members) { engine in
+                let handle = shortHandle(for: engine)
+                Button {
+                    let prefix = store.composerText.isEmpty || store.composerText.hasSuffix(" ") ? "" : " "
+                    store.composerText += "\(prefix)@\(handle) "
+                    composerFocused = true
+                } label: {
+                    HStack(spacing: 5) {
+                        EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
+                        Text(handle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.055), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("点击在输入框点名 @\(handle)")
+            }
+
+            Button {
+                showInvitePopover.toggle()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(Color.primary.opacity(0.05), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("拉入或管理群聊 Agent")
+            .popover(isPresented: $showInvitePopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+                RitaMenuList(width: 220) {
+                    RitaMenuSectionHeader("群聊成员")
+                    ForEach(EngineID.allCases) { engine in
+                        let inRoom = members.contains(engine)
+                        RitaMenuRow(title: engine.displayName, isSelected: inRoom) {
+                            showInvitePopover = false
+                            Task { await store.toggleRoomMember(engine, in: threadID) }
+                        } leading: {
+                            EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
+                        }
+                    }
+                }
+            }
+
+            Spacer()
+        }
+    }
+
+    private func shortHandle(for engine: EngineID) -> String {
+        switch engine {
+        case .claude: return "Claude"
+        case .antigravity: return "Antigravity"
+        case .dsh: return "DSH"
+        case .codex: return "Codex"
+        case .workbuddy: return "WorkBuddy"
+        }
+    }
+
     private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: RitaTokens.Space.sm) {
+            HStack(spacing: RitaTokens.Space.md) {
                 EngineIconView(
                     engine: store.activeAPIBotID == nil ? store.activeEngineID : nil,
-                    size: 26
+                    customAvatar: store.activeBot?.avatar,
+                    size: RitaTokens.Icon.lg
                 )
 
                 Text(store.activeTargetDisplayName)
@@ -155,8 +236,8 @@ struct ConversationView: View {
                         store.composerText = "@\(bot.name) "
                         composerFocused = true
                     } label: {
-                        HStack(spacing: 5) {
-                            EngineIconView(engine: bot.engineID, size: 12)
+                        HStack(spacing: RitaTokens.Space.xs) {
+                            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.xs)
                             Text(bot.name)
                                 .font(.caption.weight(.medium))
                         }
@@ -196,8 +277,24 @@ struct ConversationView: View {
                     .padding(.horizontal, 4)
                 }
 
+                if !store.pendingAttachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(store.pendingAttachments) { item in
+                                RitaAttachmentThumbnail(
+                                    attachment: item,
+                                    onQuoteToComposer: { store.attachFile(path: $0) },
+                                    onRemove: { store.removePendingAttachment(id: item.id) }
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                        .padding(.top, 2)
+                    }
+                }
+
                 HStack(alignment: .bottom, spacing: 10) {
-                    TextField("输入消息…", text: $store.composerText, axis: .vertical)
+                    TextField(L10n.t("composer.placeholder"), text: $store.composerText, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.body)
                         .lineLimit(1...6)
@@ -217,15 +314,17 @@ struct ConversationView: View {
                         }
                         .buttonStyle(.plain)
                         .ritaGlass(in: Circle(), interactive: true)
-                        .help("停止生成")
+                        .help(L10n.t("composer.stop"))
                     } else {
+                        let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && store.pendingAttachments.isEmpty
                         Button {
                             Task { await store.sendMessage() }
                         } label: {
                             Image(systemName: "arrow.up")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(
-                                    store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    isEmptyInput
                                     ? Color.secondary.opacity(0.6)
                                     : Color.primary
                                 )
@@ -233,111 +332,133 @@ struct ConversationView: View {
                         }
                         .buttonStyle(.plain)
                         .ritaGlass(in: Circle(), interactive: true)
-                        .disabled(store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(isEmptyInput)
                         .keyboardShortcut(.return, modifiers: .command)
                     }
                 }
 
                 HStack(spacing: 8) {
-                    Menu {
-                        Section("Agents") {
-                            ForEach(EngineID.allCases) { engine in
-                                Button {
-                                    store.activeAPIBotID = nil
-                                    store.activeEngineID = engine
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        EngineIconView(engine: engine, size: 13)
-                                        Text(engine.displayName)
-                                    }
-                                }
-                            }
-                        }
-
-                        if !store.apiBots.isEmpty {
-                            Section("API") {
-                                ForEach(store.apiBots) { bot in
-                                    Button {
-                                        store.activeAPIBotID = bot.id
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            EngineIconView(engine: nil, size: 12)
-                                            Text(bot.name)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Divider()
-
-                        Button {
-                            store.showAPIBotSheet = true
-                        } label: {
-                            Label("添加 API…", systemImage: "plus")
-                        }
+                    // Attach file / image button
+                    Button {
+                        pickAttachments()
                     } label: {
-                        HStack(spacing: 6) {
-                            EngineIconView(
-                                engine: store.activeAPIBotID == nil ? store.activeEngineID : nil,
-                                size: 13
-                            )
-                            Text(store.activeTargetDisplayName)
-                                .font(.caption.weight(.medium))
+                        Image(systemName: "paperclip")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .ritaGlassCapsule(interactive: true)
+                    .help(L10n.t("composer.attach"))
+
+                    // Quick @Mention button (replaces legacy single-chat Agent dropdown)
+                    Button {
+                        let prefix = store.composerText.isEmpty || store.composerText.hasSuffix(" ") ? "" : " "
+                        store.composerText += "\(prefix)@"
+                        composerFocused = true
+                    } label: {
+                        Text("@")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .ritaGlassCapsule(interactive: true)
+                    .help(L10n.t("composer.mention_help"))
+
+                    // Unified Liquid Glass Model Picker Popover
+                    Button {
+                        showModelPopover.toggle()
+                    } label: {
+                        HStack(spacing: RitaTokens.Space.xs) {
+                            Text(store.activeModel ?? store.discoveredDefaultModelForActiveTarget ?? L10n.t("composer.model_default"))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary.opacity(0.8))
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                     }
-                    .menuStyle(.borderlessButton)
+                    .buttonStyle(.plain)
                     .fixedSize()
                     .ritaGlassCapsule(interactive: true)
-
-                    // Project-scoped Model Picker Pill
-                    Menu {
-                        Button {
-                            Task { await store.setActiveModel(nil) }
-                        } label: {
-                            HStack {
-                                Text("跟随默认")
-                                if store.activeModel == nil {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-
-                        if !store.presetModelsForActiveTarget.isEmpty {
-                            Divider()
-                            ForEach(store.presetModelsForActiveTarget, id: \.self) { modelID in
-                                Button {
-                                    Task { await store.setActiveModel(modelID) }
-                                } label: {
-                                    HStack {
-                                        Text(modelID)
-                                        if store.activeModel == modelID {
-                                            Image(systemName: "checkmark")
-                                        }
+                    .help(L10n.t("composer.model_pref"))
+                    .popover(isPresented: $showModelPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+                        RitaMenuList(width: 264) {
+                            RitaMenuSectionHeader(L10n.t("composer.model_pref"))
+                            RitaMenuRow(
+                                title: L10n.t("composer.follow_default"),
+                                isSelected: store.activeModel == nil,
+                                action: {
+                                    showModelPopover = false
+                                    Task { await store.setActiveModel(nil) }
+                                },
+                                leading: { EmptyView() },
+                                trailing: {
+                                    if let defModel = store.discoveredDefaultModelForActiveTarget {
+                                        Text(defModel)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
                                 }
+                            )
+
+                            if !store.discoveredModelsForActiveTarget.isEmpty {
+                                RitaMenuDivider()
+                                ForEach(store.discoveredModelsForActiveTarget) { model in
+                                    let rowTitle = model.displayName ?? model.id
+                                    RitaMenuRow(
+                                        title: rowTitle,
+                                        isSelected: store.activeModel == model.id,
+                                        action: {
+                                            showModelPopover = false
+                                            Task { await store.setActiveModel(model.id) }
+                                        },
+                                        leading: { EmptyView() },
+                                        trailing: {
+                                            if let firstEffort = model.reasoningEfforts.last, !firstEffort.isEmpty {
+                                                Text(firstEffort)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+
+                            RitaMenuDivider()
+
+                            RitaMenuRow(title: L10n.t("composer.custom_model")) {
+                                showModelPopover = false
+                                customModelDraft = store.activeModel ?? ""
+                                showCustomModelSheet = true
+                            } leading: {
+                                RitaSymbolIcon("slider.horizontal.3", slotSize: RitaTokens.Icon.sm)
                             }
                         }
-
-                        Divider()
-
-                        Button("自定义模型…") {
-                            customModelDraft = store.activeModel ?? ""
-                            showCustomModelSheet = true
-                        }
-                    } label: {
-                        Text(store.activeModel ?? "默认模型")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
                     }
-                    .menuStyle(.borderlessButton)
+
+                    // Compact Git Ground-Truth Context Toggle (Synced with Web)
+                    Button {
+                        store.includeGitContext.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(L10n.pick("Git 状态", "Git Context"))
+                                .font(.caption.weight(store.includeGitContext ? .semibold : .regular))
+                        }
+                        .foregroundStyle(store.includeGitContext ? .primary : .secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
                     .fixedSize()
                     .ritaGlassCapsule(interactive: true)
-                    .help("按当前项目保存模型偏好")
+                    .help(L10n.pick("发送时附带当前工作区 Git 状态与 Diff 统计", "Attach current workspace Git status & diff summary"))
 
                     Spacer()
                 }
@@ -347,10 +468,10 @@ struct ConversationView: View {
             .ritaGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false, elevated: true)
             .sheet(isPresented: $showCustomModelSheet) {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("设置项目模型")
+                    Text(L10n.t("composer.custom_model_title"))
                         .font(.headline)
 
-                    TextField("模型 ID（留空则跟随 CLI 默认）", text: $customModelDraft)
+                    TextField(L10n.pick("模型 ID（留空则跟随 CLI 默认）", "Model ID (leave blank for CLI default)"), text: $customModelDraft)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit {
                             Task {
@@ -361,12 +482,12 @@ struct ConversationView: View {
 
                     HStack {
                         Spacer()
-                        Button("取消") {
+                        Button(L10n.t("sidebar.cancel")) {
                             showCustomModelSheet = false
                         }
                         .keyboardShortcut(.cancelAction)
 
-                        Button("保存") {
+                        Button(L10n.t("sidebar.save")) {
                             Task {
                                 await store.setActiveModel(customModelDraft)
                                 showCustomModelSheet = false
@@ -381,16 +502,36 @@ struct ConversationView: View {
             }
         }
     }
+
+    private func pickAttachments() {
+        let panel = NSOpenPanel()
+        panel.title = "选择图片或文件"
+        panel.prompt = "添加附件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                store.attachFile(path: url.path)
+            }
+        }
+    }
 }
 
 private struct MessageRowView: View {
     let message: PrototypeMessage
+    let customAvatar: String?
+    let isLatest: Bool
     let onQuote: () -> Void
+    let onQuoteFile: (String) -> Void
     let onHandoff: (EngineID) -> Void
+    let onReviewDiff: (EngineID) -> Void
+    let onRollback: () -> Void
     let onOpenInspector: (InspectorTab) -> Void
 
     @State private var isHovered = false
     @State private var copied = false
+    @State private var showHandoffPopover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -437,7 +578,18 @@ private struct MessageRowView: View {
     private var userBubbleRow: some View {
         HStack {
             Spacer(minLength: 120)
-            VStack(alignment: .trailing, spacing: 4) {
+            VStack(alignment: .trailing, spacing: 6) {
+                if !message.attachments.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(message.attachments) { item in
+                            RitaAttachmentThumbnail(
+                                attachment: item,
+                                onQuoteToComposer: onQuoteFile
+                            )
+                        }
+                    }
+                }
+
                 if let replyPreview = message.replyPreview, !replyPreview.isEmpty {
                     Text(replyPreview)
                         .font(.caption)
@@ -446,45 +598,47 @@ private struct MessageRowView: View {
                         .padding(.horizontal, 4)
                 }
 
-                Text(message.content)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(
-                        Color.accentColor.opacity(0.11),
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
+                if !message.content.isEmpty {
+                    Text(message.content)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(
+                            Color.primary.opacity(0.055),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                        )
+                }
             }
         }
     }
 
     private var assistantEditorialRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
-                EngineIconView(engine: message.engineID, size: 14)
+                EngineIconView(engine: message.engineID, customAvatar: customAvatar, size: RitaTokens.Icon.sm)
 
                 Text(message.authorName)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
 
                 if let latency = message.latencyText {
-                    Text("用时 \(latency)")
+                    Text("已执行 \(latency)")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondary.opacity(0.85))
                 }
 
                 Spacer()
             }
 
             if !message.content.isEmpty {
-                Text(message.content)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineSpacing(5)
-                    .textSelection(.enabled)
+                RitaMarkdownView(markdown: message.content, onQuoteFile: onQuoteFile)
             }
 
             if let errorText = message.errorText, !errorText.isEmpty {
@@ -495,38 +649,74 @@ private struct MessageRowView: View {
             }
 
             if let code = message.codeSnippet, !code.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let lang = message.codeLanguage {
-                        Text(lang)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        Text(code)
-                            .font(.system(.callout, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.035))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                RitaMarkdownView(
+                    markdown: "```\(message.codeLanguage ?? "")\n\(code)\n```",
+                    onQuoteFile: onQuoteFile
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .contextMenu {
-                    Button("复制代码") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(code, forType: .string)
-                    }
-                    Button("引用回复", action: onQuote)
-                }
             }
 
-            // Codex Desktop-style subtle bottom hover action row
-            HStack(spacing: 10) {
+            // Antigravity-style inline turn diff pill + one-click checkpoint rollback
+            if let diff = message.diffInfo {
+                HStack(spacing: 10) {
+                    Text("\(diff.filesChanged) 个文件变更")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.primary)
+
+                    if diff.insertions > 0 {
+                        Text("+\(diff.insertions)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(RitaPalette.statusReady)
+                    }
+
+                    if diff.deletions > 0 {
+                        Text("-\(diff.deletions)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(RitaPalette.statusError)
+                    }
+
+                    Spacer()
+
+                    if diff.rolledBack {
+                        Text(L10n.pick("已撤回", "Undone"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        if diff.checkpointRef != nil {
+                            Button {
+                                onRollback()
+                            } label: {
+                                Label(L10n.t("composer.undo"), systemImage: "arrow.uturn.backward")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(L10n.pick("一键恢复到本轮修改之前", "Restore workspace to before this turn"))
+                        }
+
+                        Button {
+                            onOpenInspector(.diff)
+                        } label: {
+                            Label(L10n.t("composer.review_diff"), systemImage: "doc.text.magnifyingglass")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+                )
+            }
+
+            // Antigravity-style subtle bottom action bar with relative timestamp
+            HStack(spacing: 12) {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(message.content, forType: .string)
@@ -541,7 +731,7 @@ private struct MessageRowView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("复制")
+                .help(L10n.t("composer.copy"))
 
                 Button(action: onQuote) {
                     Image(systemName: "quote.opening")
@@ -549,26 +739,53 @@ private struct MessageRowView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("引用")
+                .help(L10n.t("composer.reply"))
 
-                Menu {
-                    ForEach(EngineID.allCases) { engine in
-                        Button("转交 \(engine.displayName)") {
-                            onHandoff(engine)
-                        }
-                    }
+                Button {
+                    showHandoffPopover.toggle()
                 } label: {
                     Image(systemName: "arrow.triangle.branch")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(showHandoffPopover ? .primary : .secondary)
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("转交其他引擎")
+                .buttonStyle(.borderless)
+                .help(L10n.t("composer.handoff"))
+                .popover(isPresented: $showHandoffPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+                    RitaMenuList(width: 220) {
+                        RitaMenuSectionHeader(message.diffInfo != nil ? L10n.pick("请其他 Agent 审阅改动", "Ask another Agent to review") : L10n.pick("转交给", "Handoff to"))
+                        ForEach(EngineID.allCases) { engine in
+                            RitaMenuRow(title: engine.displayName) {
+                                showHandoffPopover = false
+                                if message.diffInfo != nil {
+                                    onReviewDiff(engine)
+                                } else {
+                                    onHandoff(engine)
+                                }
+                            } leading: {
+                                EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
+                            }
+                        }
+                    }
+                }
+
+                Text(relativeTimeString(from: message.timestamp))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary.opacity(0.75))
             }
             .padding(.top, 2)
-            .opacity(isHovered ? 1 : 0)
-            .allowsHitTesting(isHovered)
+            .opacity((isHovered || showHandoffPopover || isLatest) ? 1 : 0)
+            .allowsHitTesting(isHovered || showHandoffPopover || isLatest)
         }
+    }
+
+    private func relativeTimeString(from date: Date) -> String {
+        let secs = Int(Date().timeIntervalSince(date))
+        if secs < 60 { return L10n.pick("刚刚", "Just now") }
+        let mins = secs / 60
+        if mins < 60 { return L10n.pick("\(mins) 分钟前", "\(mins)m ago") }
+        let hours = mins / 60
+        if hours < 24 { return L10n.pick("\(hours) 小时前", "\(hours)h ago") }
+        let days = hours / 24
+        return L10n.pick("\(days) 天前", "\(days)d ago")
     }
 }

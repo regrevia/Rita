@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Rita",
+    defaultLocalization: "en",
     platforms: [
         .macOS(.v15)
     ],
@@ -41,6 +42,9 @@ let package = Package(
             name: "RitaApp",
             dependencies: ["RitaProtocol", "RitaRuntime"],
             path: "app/Sources/RitaApp",
+            resources: [
+                .process("Resources")
+            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),

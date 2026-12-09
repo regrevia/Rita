@@ -93,19 +93,138 @@ final class EngineAppIconStore {
 
 struct EngineIconView: View {
     let engine: EngineID?
+    let customAvatar: String?
     let size: CGFloat
+    @Environment(\.ritaScale) private var scale
 
-    init(engine: EngineID?, size: CGFloat = 15) {
+    init(engine: EngineID?, customAvatar: String? = nil, size: CGFloat = RitaTokens.Icon.sm) {
         self.engine = engine
+        self.customAvatar = customAvatar
         self.size = size
     }
 
+    private var effectiveSize: CGFloat {
+        (size * scale).rounded()
+    }
+
     var body: some View {
-        Image(nsImage: EngineAppIconStore.shared.sizedIcon(for: engine, size: size))
-            .resizable()
-            .interpolation(.high)
-            .aspectRatio(contentMode: .fit)
-            .frame(width: size, height: size)
+        Group {
+            if let customAvatar, !customAvatar.isEmpty {
+                if customAvatar.hasPrefix("file://") || customAvatar.hasPrefix("/") {
+                    let path = customAvatar.hasPrefix("file://")
+                        ? (URL(string: customAvatar)?.path ?? customAvatar)
+                        : customAvatar
+                    if let img = NSImage(contentsOfFile: path) {
+                        Image(nsImage: img)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: effectiveSize, height: effectiveSize)
+                            .clipShape(RoundedRectangle(cornerRadius: effectiveSize * 0.24, style: .continuous))
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: effectiveSize * 0.82, weight: .medium))
+                            .foregroundStyle(.primary)
+                    }
+                } else {
+                    Image(systemName: customAvatar)
+                        .font(.system(size: effectiveSize * 0.82, weight: .medium))
+                        .foregroundStyle(RitaPalette.slateIndigo)
+                }
+            } else {
+                Image(nsImage: EngineAppIconStore.shared.sizedIcon(for: engine, size: effectiveSize))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: effectiveSize, height: effectiveSize)
+            }
+        }
+        .frame(width: effectiveSize, height: effectiveSize)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Platform-wide uniform SF Symbol icon component.
+/// Rule: All same-level SF Symbols (sidebar actions, command palette rows, popover menu rows)
+/// MUST use `RitaSymbolIcon` with the exact same `slotSize` as sibling `EngineIconView`s
+/// so optical weight, vertical center, and `Control + Scroll` scaling stay 100% aligned.
+struct RitaSymbolIcon: View {
+    let systemName: String
+    let slotSize: CGFloat
+    let weight: Font.Weight
+    let color: Color
+    @Environment(\.ritaScale) private var scale
+
+    init(
+        _ systemName: String,
+        slotSize: CGFloat = RitaTokens.Icon.sm,
+        weight: Font.Weight = .regular,
+        color: Color = .secondary
+    ) {
+        self.systemName = systemName
+        self.slotSize = slotSize
+        self.weight = weight
+        self.color = color
+    }
+
+    private var effectiveSlot: CGFloat {
+        (slotSize * scale).rounded()
+    }
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: (effectiveSlot * 0.80).rounded(), weight: weight))
+            .foregroundStyle(color)
+            .frame(width: effectiveSlot, height: effectiveSlot, alignment: .center)
             .accessibilityHidden(true)
+    }
+}
+
+/// Tactile pressable button style with subtle macOS hover pill & gentle press-down scale.
+struct RitaTactileIconButtonStyle: ButtonStyle {
+    let isHovered: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                configuration.isPressed
+                    ? Color.primary.opacity(0.14)
+                    : (isHovered ? Color.primary.opacity(0.08) : Color.clear),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.92 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+    }
+}
+
+/// Generous 24×24pt tactile icon button for sidebar headers, workspace rows, and inline chrome.
+/// Eliminates cramped hard-to-click tiny `+` / `📝` targets and gives crisp hover + press feedback.
+struct RitaIconButton: View {
+    let systemName: String
+    let helpText: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    init(_ systemName: String, help: String, action: @escaping () -> Void) {
+        self.systemName = systemName
+        self.helpText = help
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(isHovered ? .primary : .secondary)
+                .frame(width: 24, height: 24, alignment: .center)
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(RitaTactileIconButtonStyle(isHovered: isHovered))
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(helpText)
     }
 }

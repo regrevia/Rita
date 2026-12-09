@@ -96,15 +96,3 @@ extension View {
         modifier(RitaSoftScrollEdgeModifier())
     }
 }
-
-/// Brand palette tokens aligned with `brand/rita-icon.jpg` (Deep Slate-Indigo + Warm Pearl-Silver)
-/// while honoring UI-Guard semantic color isolation.
-enum RitaPalette {
-    static let slateIndigo = Color(red: 0.24, green: 0.30, blue: 0.48)
-    static let pearlSilver = Color(red: 0.84, green: 0.85, blue: 0.88)
-
-    static let statusReady = Color.green
-    static let statusWarning = Color.orange
-    static let statusError = Color.red
-    static let statusMuted = Color.secondary
-}

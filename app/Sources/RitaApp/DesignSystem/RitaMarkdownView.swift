@@ -1,0 +1,561 @@
+import SwiftUI
+import AppKit
+
+/// Native macOS file actions inspired by `regrevia/dsh-chat-link-actions`:
+/// - Quote into composer (`引用到对话`)
+/// - Reveal in Finder (`在访达中查看`)
+/// - Copy absolute path (`复制路径`)
+/// - Native macOS Share Sheet (`发送到…` — WeChat, AirDrop, Mail, etc.)
+/// - Open with default app (`打开文件`)
+@MainActor
+enum RitaFileActionHelper {
+    static func revealInFinder(path: String) {
+        let url = URL(fileURLWithPath: path)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    static func copyPath(_ path: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
+
+    static func openWithDefaultApp(path: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    static func shareFile(path: String) {
+        let url = URL(fileURLWithPath: path)
+        guard let window = NSApp.keyWindow, let view = window.contentView else { return }
+        let mouseInWindow = window.mouseLocationOutsideOfEventStream
+        let pointInView = view.convert(mouseInWindow, from: nil)
+        let rect = NSRect(x: pointInView.x - 1, y: pointInView.y - 1, width: 2, height: 2)
+        let picker = NSSharingServicePicker(items: [url])
+        picker.show(relativeTo: rect, of: view, preferredEdge: .minY)
+    }
+
+    static func fileIcon(for path: String, size: CGFloat = 14) -> NSImage {
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        icon.size = NSSize(width: size, height: size)
+        return icon
+    }
+}
+
+/// Compact file/folder link chip rendered in transcripts and composer strips.
+/// Supports left-click open + right-click `dsh-chat-link-actions` presets.
+struct RitaFileLinkChip: View {
+    let displayName: String
+    let path: String
+    let onQuoteToComposer: (String) -> Void
+    let onRemove: (() -> Void)?
+
+    @State private var isHovered = false
+    @State private var showActionPopover = false
+
+    init(
+        displayName: String,
+        path: String,
+        onQuoteToComposer: @escaping (String) -> Void,
+        onRemove: (() -> Void)? = nil
+    ) {
+        self.displayName = displayName
+        self.path = path
+        self.onQuoteToComposer = onQuoteToComposer
+        self.onRemove = onRemove
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(nsImage: RitaFileActionHelper.fileIcon(for: path, size: 14))
+                .resizable()
+                .frame(width: 14, height: 14)
+
+            Text(displayName)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            Color.primary.opacity(isHovered ? 0.085 : 0.045),
+            in: RoundedRectangle(cornerRadius: RitaTokens.Radius.sm, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: RitaTokens.Radius.sm, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onTapGesture {
+            showActionPopover.toggle()
+        }
+        .popover(isPresented: $showActionPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+            RitaMenuList(width: 210) {
+                RitaMenuSectionHeader(displayName)
+                RitaMenuRow(title: L10n.t("inspector.quote_to_chat")) {
+                    showActionPopover = false
+                    onQuoteToComposer(path)
+                } leading: {
+                    RitaSymbolIcon("text.quote", slotSize: RitaTokens.Icon.sm)
+                }
+                RitaMenuRow(title: L10n.t("sidebar.reveal_finder")) {
+                    showActionPopover = false
+                    RitaFileActionHelper.revealInFinder(path: path)
+                } leading: {
+                    RitaSymbolIcon("folder", slotSize: RitaTokens.Icon.sm)
+                }
+                RitaMenuRow(title: L10n.t("sidebar.copy_path")) {
+                    showActionPopover = false
+                    RitaFileActionHelper.copyPath(path)
+                } leading: {
+                    RitaSymbolIcon("doc.on.doc", slotSize: RitaTokens.Icon.sm)
+                }
+                RitaMenuRow(title: L10n.t("inspector.send_to")) {
+                    showActionPopover = false
+                    RitaFileActionHelper.shareFile(path: path)
+                } leading: {
+                    RitaSymbolIcon("square.and.arrow.up", slotSize: RitaTokens.Icon.sm)
+                }
+                RitaMenuDivider()
+                RitaMenuRow(title: L10n.t("inspector.open_default_app")) {
+                    showActionPopover = false
+                    RitaFileActionHelper.openWithDefaultApp(path: path)
+                } leading: {
+                    RitaSymbolIcon("arrow.up.forward.app", slotSize: RitaTokens.Icon.sm)
+                }
+            }
+        }
+        .contextMenu {
+            Button(L10n.t("inspector.quote_to_chat")) { onQuoteToComposer(path) }
+            Button(L10n.t("sidebar.reveal_finder")) { RitaFileActionHelper.revealInFinder(path: path) }
+            Button(L10n.t("sidebar.copy_path")) { RitaFileActionHelper.copyPath(path) }
+            Button(L10n.t("inspector.send_to")) { RitaFileActionHelper.shareFile(path: path) }
+            Divider()
+            Button(L10n.t("inspector.open_default_app")) { RitaFileActionHelper.openWithDefaultApp(path: path) }
+        }
+        .help(path)
+    }
+}
+
+/// Antigravity-style rounded square image attachment thumbnail (60×60pt)
+/// with native `dsh-chat-link-actions` right-click & click-to-open.
+struct RitaAttachmentThumbnail: View {
+    let attachment: MessageAttachment
+    let onQuoteToComposer: (String) -> Void
+    let onRemove: (() -> Void)?
+
+    @State private var isHovered = false
+
+    init(
+        attachment: MessageAttachment,
+        onQuoteToComposer: @escaping (String) -> Void,
+        onRemove: (() -> Void)? = nil
+    ) {
+        self.attachment = attachment
+        self.onQuoteToComposer = onQuoteToComposer
+        self.onRemove = onRemove
+    }
+
+    var body: some View {
+        if attachment.isImage, let nsImg = NSImage(contentsOfFile: attachment.path) {
+            ZStack(alignment: .topTrailing) {
+                Image(nsImage: nsImg)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 60, height: 60)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                    )
+                    .shadow(color: Color.black.opacity(0.06), radius: 4, y: 2)
+                    .onTapGesture {
+                        RitaFileActionHelper.openWithDefaultApp(path: attachment.path)
+                    }
+
+                if let onRemove {
+                    Button(action: onRemove) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.primary, Color(nsColor: .windowBackgroundColor))
+                    }
+                    .buttonStyle(.plain)
+                    .offset(x: 4, y: -4)
+                }
+            }
+            .contextMenu {
+                Button("引用到对话") { onQuoteToComposer(attachment.path) }
+                Button("在访达中查看") { RitaFileActionHelper.revealInFinder(path: attachment.path) }
+                Button("复制路径") { RitaFileActionHelper.copyPath(attachment.path) }
+                Button("发送到…") { RitaFileActionHelper.shareFile(path: attachment.path) }
+                Divider()
+                Button("打开图片") { RitaFileActionHelper.openWithDefaultApp(path: attachment.path) }
+            }
+            .help(attachment.displayName)
+        } else {
+            RitaFileLinkChip(
+                displayName: attachment.displayName,
+                path: attachment.path,
+                onQuoteToComposer: onQuoteToComposer,
+                onRemove: onRemove
+            )
+        }
+    }
+}
+
+// MARK: - Antigravity-grade Markdown Block Renderer
+
+private enum MarkdownBlock: Identifiable {
+    case heading(id: Int, level: Int, text: String)
+    case code(id: Int, language: String?, code: String)
+    case bullet(id: Int, text: String)
+    case numbered(id: Int, index: String, text: String)
+    case blockquote(id: Int, text: String)
+    case paragraph(id: Int, text: String)
+
+    var id: Int {
+        switch self {
+        case .heading(let id, _, _),
+             .code(let id, _, _),
+             .bullet(let id, _),
+             .numbered(let id, _, _),
+             .blockquote(let id, _),
+             .paragraph(let id, _):
+            return id
+        }
+    }
+}
+
+private struct ExtractedFileLink: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let path: String
+}
+
+/// Editorial Markdown renderer matching Antigravity's visual hierarchy:
+/// - Clean typographic spacing (`lineSpacing(5)`)
+/// - Headings, hanging-indent bullet & numbered lists, blockquotes
+/// - Fenced code blocks with language badge & one-click copy
+/// - Extracted `file://` links rendered as interactive `RitaFileLinkChip`s with `dsh-chat-link-actions`
+struct RitaMarkdownView: View {
+    let markdown: String
+    let onQuoteFile: (String) -> Void
+
+    var body: some View {
+        let blocks = parseBlocks(markdown)
+        let fileLinks = extractFileLinks(from: markdown)
+
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(blocks) { block in
+                renderBlock(block)
+            }
+
+            if !fileLinks.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(fileLinks) { link in
+                            RitaFileLinkChip(
+                                displayName: link.label,
+                                path: link.path,
+                                onQuoteToComposer: onQuoteFile
+                            )
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderBlock(_ block: MarkdownBlock) -> some View {
+        switch block {
+        case .heading(_, let level, let text):
+            inlineText(text)
+                .font(level <= 2 ? .title3.weight(.semibold) : .headline)
+                .foregroundStyle(.primary)
+                .padding(.top, level <= 2 ? 6 : 3)
+                .textSelection(.enabled)
+
+        case .code(_, let lang, let code):
+            CodeBlockCard(language: lang, code: code)
+
+        case .bullet(_, let text):
+            HStack(alignment: .top, spacing: 8) {
+                Text("•")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 0.5)
+                inlineText(text)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .lineSpacing(5)
+                    .textSelection(.enabled)
+            }
+            .padding(.leading, 4)
+
+        case .numbered(_, let idx, let text):
+            HStack(alignment: .top, spacing: 6) {
+                Text("\(idx).")
+                    .font(.body.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                inlineText(text)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .lineSpacing(5)
+                    .textSelection(.enabled)
+            }
+            .padding(.leading, 4)
+
+        case .blockquote(_, let text):
+            HStack(alignment: .top, spacing: 10) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.18))
+                    .frame(width: 2.5)
+                inlineText(text)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+            }
+            .padding(.vertical, 2)
+
+        case .paragraph(_, let text):
+            inlineText(text)
+                .font(.body)
+                .foregroundStyle(.primary)
+                .lineSpacing(5)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func inlineText(_ raw: String) -> Text {
+        // Replace markdown file links `[Name](file:///...)` with clean bold-styled filename
+        // while interactive chips below provide full `dsh-chat-link-actions`.
+        let cleaned = stripFileSchemeLinks(raw)
+        if let attr = try? AttributedString(
+            markdown: cleaned,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(cleaned)
+    }
+
+    private func stripFileSchemeLinks(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\(file://[^)]+\)"#) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "`$1`")
+    }
+
+    private func extractFileLinks(from text: String) -> [ExtractedFileLink] {
+        var results: [ExtractedFileLink] = []
+        var seen = Set<String>()
+
+        // 1. Markdown `[label](file:///path#L10-L20)` links
+        if let regex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\(file://([^)#\s]+)(?:#[^)]+)?\)"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            for match in regex.matches(in: text, range: range) {
+                if let r1 = Range(match.range(at: 1), in: text),
+                   let r2 = Range(match.range(at: 2), in: text) {
+                    let label = String(text[r1])
+                    let rawPath = String(text[r2]).removingPercentEncoding ?? String(text[r2])
+                    if !seen.contains(rawPath) {
+                        seen.insert(rawPath)
+                        results.append(ExtractedFileLink(id: rawPath, label: label, path: rawPath))
+                    }
+                }
+            }
+        }
+
+        // 2. Inline absolute paths with file extensions (e.g. `~/Applications/Rita.app` or `/Users/.../foo.swift`)
+        if let pathRegex = try? NSRegularExpression(pattern: #"(?:~|/[A-Za-z0-9._-]+)(?:/[A-Za-z0-9._-]+)+\.[A-Za-z0-9]{1,8}"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            for match in pathRegex.matches(in: text, range: range) {
+                if let r = Range(match.range, in: text) {
+                    let raw = String(text[r])
+                    let expanded = (raw as NSString).expandingTildeInPath
+                    if FileManager.default.fileExists(atPath: expanded), !seen.contains(expanded) {
+                        seen.insert(expanded)
+                        let label = URL(fileURLWithPath: expanded).lastPathComponent
+                        results.append(ExtractedFileLink(id: expanded, label: label, path: expanded))
+                    }
+                }
+            }
+        }
+
+        return results
+    }
+
+    private func parseBlocks(_ input: String) -> [MarkdownBlock] {
+        let lines = input.components(separatedBy: "\n")
+        var blocks: [MarkdownBlock] = []
+        var idx = 0
+        var blockID = 0
+        var paragraphBuffer: [String] = []
+
+        func flushParagraph() {
+            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                blocks.append(.paragraph(id: blockID, text: joined))
+                blockID += 1
+            }
+            paragraphBuffer.removeAll()
+        }
+
+        while idx < lines.count {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // Fenced code block
+            if trimmed.hasPrefix("```") {
+                flushParagraph()
+                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                var codeLines: [String] = []
+                idx += 1
+                while idx < lines.count {
+                    if lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                        idx += 1
+                        break
+                    }
+                    codeLines.append(lines[idx])
+                    idx += 1
+                }
+                blocks.append(.code(id: blockID, language: lang.isEmpty ? nil : lang, code: codeLines.joined(separator: "\n")))
+                blockID += 1
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                idx += 1
+                continue
+            }
+
+            // Headings
+            if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                blocks.append(.heading(id: blockID, level: 3, text: String(trimmed.dropFirst(4))))
+                blockID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                blocks.append(.heading(id: blockID, level: 2, text: String(trimmed.dropFirst(3))))
+                blockID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                blocks.append(.heading(id: blockID, level: 1, text: String(trimmed.dropFirst(2))))
+                blockID += 1
+                idx += 1
+                continue
+            }
+
+            // Bullet list
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushParagraph()
+                blocks.append(.bullet(id: blockID, text: String(trimmed.dropFirst(2))))
+                blockID += 1
+                idx += 1
+                continue
+            }
+
+            // Numbered list (`1. ...`)
+            if let dotRange = trimmed.range(of: ". "),
+               dotRange.lowerBound > trimmed.startIndex,
+               trimmed[trimmed.startIndex..<dotRange.lowerBound].allSatisfy(\.isNumber) {
+                flushParagraph()
+                let num = String(trimmed[trimmed.startIndex..<dotRange.lowerBound])
+                let rest = String(trimmed[dotRange.upperBound...])
+                blocks.append(.numbered(id: blockID, index: num, text: rest))
+                blockID += 1
+                idx += 1
+                continue
+            }
+
+            // Blockquote
+            if trimmed.hasPrefix("> ") {
+                flushParagraph()
+                blocks.append(.blockquote(id: blockID, text: String(trimmed.dropFirst(2))))
+                blockID += 1
+                idx += 1
+                continue
+            }
+
+            paragraphBuffer.append(line)
+            idx += 1
+        }
+
+        flushParagraph()
+        return blocks
+    }
+}
+
+private struct CodeBlockCard: View {
+    let language: String?
+    let code: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language ?? "code")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.2))
+                        copied = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.caption2)
+                        Text(copied ? L10n.t("composer.copied") : L10n.t("composer.copy"))
+                            .font(.caption2)
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.03))
+
+            Divider().opacity(0.4)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .padding(12)
+            }
+        }
+        .background(Color.primary.opacity(0.025))
+        .overlay(
+            RoundedRectangle(cornerRadius: RitaTokens.Radius.md, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: RitaTokens.Radius.md, style: .continuous))
+    }
+}

@@ -1,13 +1,16 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import RitaProtocol
 
-/// Native macOS grouped form for adding OpenAI-compatible API Bots.
-/// Secrets are stored exclusively in macOS Keychain (`app.rita.desktop`).
+/// Native macOS grouped form for adding a custom OpenAI-compatible API Agent
+/// with custom name, avatar (preset SF Symbol or local image), `/models` probe, and Keychain storage.
 struct APIBotSettingsView: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
+    @State private var selectedAvatar = "sparkles"
     @State private var baseURL = "https://api.openai.com/v1"
     @State private var apiProtocol: APIBotProtocol = .chatCompletions
     @State private var defaultModel = ""
@@ -16,11 +19,45 @@ struct APIBotSettingsView: View {
     @State private var isProbingModels = false
     @State private var validationError: String?
 
+    private let presetSymbols = [
+        "sparkles", "cpu", "bolt.fill", "flame.fill",
+        "brain", "globe", "terminal", "wand.and.stars"
+    ]
+
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section("API Bot") {
+                Section("自定义 Agent（API）") {
                     TextField("名称", text: $name, prompt: Text("DeepSeek Reasoner"))
+
+                    HStack(spacing: 10) {
+                        Text("头像")
+                        Spacer()
+                        HStack(spacing: 6) {
+                            ForEach(presetSymbols, id: \.self) { symbol in
+                                Button {
+                                    selectedAvatar = symbol
+                                } label: {
+                                    Image(systemName: symbol)
+                                        .font(.caption)
+                                        .frame(width: 24, height: 24)
+                                        .background(
+                                            selectedAvatar == symbol
+                                            ? Color.accentColor.opacity(0.18)
+                                            : Color.primary.opacity(0.05),
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button("图片…") {
+                                pickLocalAvatarImage()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
                     TextField("Base URL", text: $baseURL, prompt: Text("https://api.example.com/v1"))
                     Picker("协议", selection: $apiProtocol) {
                         Text("Chat Completions").tag(APIBotProtocol.chatCompletions)
@@ -52,9 +89,14 @@ struct APIBotSettingsView: View {
                 }
 
                 if !store.apiBots.isEmpty {
-                    Section("已保存的 API Bot") {
+                    Section("已添加的自定义 Agent") {
                         ForEach(store.apiBots) { bot in
-                            HStack {
+                            HStack(spacing: 8) {
+                                EngineIconView(
+                                    engine: nil,
+                                    customAvatar: store.agentAvatars["api:\(bot.id)"] ?? "sparkles",
+                                    size: RitaTokens.Icon.sm
+                                )
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(bot.name)
                                         .font(.body)
@@ -98,7 +140,27 @@ struct APIBotSettingsView: View {
             }
             .padding(14)
         }
-        .frame(width: 480, height: 390)
+        .frame(width: 520, height: 440)
+    }
+
+    private func pickLocalAvatarImage() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let srcURL = panel.url {
+            let avatarsDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("Rita/avatars", isDirectory: true)
+            if let avatarsDir {
+                try? FileManager.default.createDirectory(at: avatarsDir, withIntermediateDirectories: true)
+                let dst = avatarsDir.appendingPathComponent("\(UUID().uuidString).\(srcURL.pathExtension)")
+                if (try? FileManager.default.copyItem(at: srcURL, to: dst)) != nil {
+                    selectedAvatar = dst.path
+                    return
+                }
+            }
+            selectedAvatar = srcURL.path
+        }
     }
 
     private func probeModels() async {
@@ -131,7 +193,7 @@ struct APIBotSettingsView: View {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
-            validationError = "请输入 API Bot 名称"
+            validationError = "请输入 Agent 名称"
             return
         }
         guard URL(string: trimmedURL)?.scheme != nil else {
@@ -144,7 +206,8 @@ struct APIBotSettingsView: View {
             baseURL: trimmedURL,
             apiProtocol: apiProtocol,
             defaultModel: defaultModel.trimmingCharacters(in: .whitespacesAndNewlines),
-            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            avatar: selectedAvatar
         )
         if ok {
             dismiss()

@@ -1,0 +1,144 @@
+/* Rita Desktop — Simplified Chinese Localization */
+
+"app.new_chat" = "新聊天";
+"app.command_palette" = "全局搜索与命令";
+"app.toggle_inspector" = "切换右侧检查器";
+"app.refresh_in_place" = "原地刷新（解除卡顿）";
+"app.zoom_in" = "放大界面";
+"app.zoom_out" = "缩小界面";
+"app.zoom_reset" = "重置缩放";
+"app.switch_language" = "切换语言…";
+
+"toolbar.refresh" = "刷新";
+"toolbar.refresh.help" = "原地刷新：重载插件、重建界面并保留当前对话与草稿 (⌘R · 右键配置)";
+"toolbar.refresh.reload_plugins" = "按下刷新时重载插件";
+"toolbar.refresh.rebuild_ui" = "按下刷新时重建界面";
+"toolbar.refresh.refresh_engines" = "同时刷新本机引擎与额度";
+"toolbar.search" = "搜索";
+"toolbar.search.help" = "全局搜索与命令 (⌘K)";
+"toolbar.inspector" = "检查器";
+"toolbar.inspector.help" = "展开/收起右侧检查器 (⌘.)";
+
+"lease.banner" = "Agent 正在调整工作台（%@）";
+"lease.takeover" = "接管";
+
+"lang.title" = "选择语言";
+"lang.continue" = "继续";
+
+"sidebar.new_chat" = "新建对话";
+"sidebar.automation" = "自动化";
+"sidebar.plugins" = "插件";
+"sidebar.more" = "更多";
+"sidebar.collapse" = "收起";
+"sidebar.expand" = "展开显示";
+"sidebar.pinned" = "置顶";
+"sidebar.workspaces" = "工作区";
+"sidebar.add_workspace" = "添加工作区";
+"sidebar.add_custom_agent" = "添加自定义 Agent";
+"sidebar.no_threads" = "暂无会话，点击新建";
+"sidebar.new_thread_in" = "在 %@ 中新建对话";
+"sidebar.open_direct_chat" = "打开私聊";
+"sidebar.rename" = "重命名…";
+"sidebar.reprobe" = "重新探测状态";
+"sidebar.clear_direct_chat" = "清空私聊记录";
+"sidebar.rename_agent" = "重命名 Agent";
+"sidebar.rename_thread" = "重命名会话";
+"sidebar.new_thread_here" = "在此工作区新建会话";
+"sidebar.browse_files" = "浏览项目文件";
+"sidebar.view_git_diff" = "查看 Git Diff";
+"sidebar.reveal_finder" = "在 Finder 中显示";
+"sidebar.copy_path" = "复制项目路径";
+"sidebar.remove_workspace" = "移除工作区";
+"sidebar.unpin" = "取消置顶";
+"sidebar.pin" = "置顶会话";
+"sidebar.rename_thread_ellipsis" = "重命名会话…";
+"sidebar.copy_title" = "复制标题";
+"sidebar.clear_messages" = "清空消息";
+"sidebar.delete_thread" = "删除会话";
+"sidebar.cancel" = "取消";
+"sidebar.save" = "保存";
+"sidebar.choose_workspace_title" = "选择工作区目录";
+"sidebar.choose_workspace_prompt" = "添加工作区";
+"sidebar.confirm_remove_workspace" = "确认移除工作区「%@」？";
+"sidebar.confirm_remove_workspace_action" = "移除工作区及关联会话记录";
+"sidebar.confirm_remove_workspace_msg" = "仅移除 Rita 中的工作区与聊天记录，不会删除本地磁盘文件。";
+"sidebar.confirm_delete_thread" = "确认删除会话「%@」？";
+"sidebar.confirm_delete_thread_msg" = "删除后该会话消息不可恢复，操作将写入审计日志。";
+
+"composer.placeholder" = "输入指令，支持 @提及 Agent 协作…";
+"composer.attach" = "添加附件";
+"composer.mention_help" = "插入 @提及";
+"composer.model_default" = "默认模型";
+"composer.model_pref" = "模型偏好";
+"composer.follow_default" = "跟随默认";
+"composer.custom_model" = "自定义模型…";
+"composer.custom_model_title" = "自定义模型 ID";
+"composer.send" = "发送";
+"composer.stop" = "停止";
+"composer.copy" = "复制";
+"composer.copied" = "已复制";
+"composer.reply" = "引用回复";
+"composer.handoff" = "交接";
+"composer.review_diff" = "审阅 Diff";
+"composer.undo" = "撤回";
+"composer.you" = "你";
+"composer.stopped" = "已停止";
+"composer.new_session" = "新会话";
+
+"inspector.files" = "文件";
+"inspector.git" = "Git";
+"inspector.browser" = "浏览器";
+"inspector.start" = "开始";
+"inspector.embedded_preview" = "内置预览";
+"inspector.shared_chrome" = "本机 Chrome";
+"inspector.select_file" = "选择文件以预览代码";
+"inspector.clean_tree" = "工作区干净，暂无未提交改动";
+"inspector.select_diff" = "选择改动文件查看 Diff";
+"inspector.copy_diff" = "复制 Diff";
+"inspector.review_with_agent" = "让当前 Agent 审阅此 Diff";
+"inspector.quote_to_chat" = "引用到对话";
+"inspector.open_default_app" = "使用默认应用打开";
+"inspector.send_to" = "发送到…";
+"inspector.open_image" = "打开图片";
+"inspector.go" = "前往";
+"inspector.quote_url" = "引用 URL 到对话";
+"inspector.copy_url" = "复制当前网址";
+"inspector.open_in_browser" = "在默认浏览器打开";
+"inspector.refresh_tabs" = "刷新标签页";
+"inspector.launch_chrome" = "启动独立 Chrome";
+"inspector.untitled_tab" = "无标题标签页";
+
+"plugins.title" = "插件";
+"plugins.import_local" = "从本地导入…";
+"plugins.tab_marketplace" = "插件市场";
+"plugins.tab_installed" = "已安装 (%d)";
+"plugins.search" = "搜索插件…";
+"plugins.installed_badge" = "已安装";
+"plugins.install" = "安装";
+"plugins.uninstall" = "卸载插件";
+"plugins.empty" = "暂无已安装插件。可以从上方「插件市场」一键安装，或点击右上角「从本地导入…」。";
+"plugins.loading" = "正在加载插件视图…";
+"plugins.conflicts" = "多插件兼容性提示（%d）";
+
+"automation.title" = "自动化";
+"automation.empty" = "暂无自动化任务";
+
+"quota.title" = "用量";
+"quota.empty" = "暂无已接入的在线引擎";
+"quota.connected" = "已接入";
+"quota.official_online" = "官方在线";
+"quota.remaining" = "%d%% 剩余";
+
+"palette.placeholder" = "搜索会话、工作区或命令…";
+"palette.empty" = "无匹配结果";
+
+"apibot.section" = "自定义 Agent（API）";
+"apibot.name" = "名称";
+"apibot.avatar" = "头像";
+"apibot.choose_image" = "图片…";
+"apibot.protocol" = "协议";
+"apibot.key_placeholder" = "存入 macOS Keychain";
+"apibot.default_model" = "默认模型";
+"apibot.model_placeholder" = "输入或探测模型";
+"apibot.probe_models" = "探测模型";
+"apibot.discovered_models" = "已发现模型";

@@ -17,35 +17,70 @@ final class RitaAppDelegate: NSObject, NSApplicationDelegate {
 struct RitaDesktopApp: App {
     @NSApplicationDelegateAdaptor(RitaAppDelegate.self) private var appDelegate
     @State private var store = AppStore()
+    @AppStorage("rita.lang") private var selectedLanguage: String = ""
 
     var body: some Scene {
         WindowGroup("Rita") {
             MainWorkspaceView(store: store)
                 .frame(minWidth: 960, minHeight: 640)
+                .environment(\.ritaScale, store.uiScale)
+                .dynamicTypeSize(RitaTokens.dynamicTypeSize(for: store.uiScale))
                 .task {
                     await store.bootstrap()
+                }
+                .onAppear {
+                    installZoomScrollMonitor()
                 }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
-        .defaultSize(width: 1200, height: 780)
+        .defaultSize(width: 1240, height: 800)
         .commands {
             CommandGroup(after: .newItem) {
-                Button("新聊天") {
+                Button(L10n.t("app.new_chat")) {
                     Task { await store.createNewThread() }
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
-                Button("全局搜索与命令") {
+                Button(L10n.t("app.command_palette")) {
                     store.showCommandPalette.toggle()
                 }
                 .keyboardShortcut("k", modifiers: .command)
             }
             CommandGroup(after: .sidebar) {
-                Button("切换右侧检查器") {
+                Button(L10n.t("app.toggle_inspector")) {
                     store.showInspector.toggle()
                 }
                 .keyboardShortcut(".", modifiers: .command)
+
+                Button(L10n.t("app.refresh_in_place")) {
+                    Task { await store.performUnlagRefresh() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+
+                Divider()
+
+                Button(L10n.t("app.zoom_in")) {
+                    store.adjustZoom(delta: 0.05)
+                }
+                .keyboardShortcut("=", modifiers: .command)
+
+                Button(L10n.t("app.zoom_out")) {
+                    store.adjustZoom(delta: -0.05)
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button(L10n.t("app.zoom_reset")) {
+                    store.setZoom(1.05)
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
+                Divider()
+
+                Button(L10n.t("app.switch_language")) {
+                    selectedLanguage = (selectedLanguage == "en") ? "zh-CN" : "en"
+                    store.uiGeneration += 1
+                }
             }
         }
 
@@ -53,42 +88,152 @@ struct RitaDesktopApp: App {
             APIBotSettingsView(store: store)
         }
     }
+
+    @MainActor
+    private func installZoomScrollMonitor() {
+        struct MonitorHolder {
+            @MainActor static var installed = false
+        }
+        guard !MonitorHolder.installed else { return }
+        MonitorHolder.installed = true
+
+        NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            if event.modifierFlags.contains(.control), event.scrollingDeltaY != 0 {
+                let step: CGFloat = event.scrollingDeltaY > 0 ? 0.04 : -0.04
+                Task { @MainActor in
+                    store.adjustZoom(delta: step)
+                }
+                return nil
+            }
+            return event
+        }
+    }
 }
 
 struct MainWorkspaceView: View {
     @Bindable var store: AppStore
+    @AppStorage("rita.lang") private var selectedLanguage: String = ""
+    @State private var showLanguageSheet: Bool = false
+    @State private var draftLanguage: String = "zh-CN"
+
+    private var navigationTitleText: String {
+        switch store.sidebarSelection {
+        case .marketplace: return L10n.t("sidebar.plugins")
+        case .automation: return L10n.t("sidebar.automation")
+        case .pluginView(_, _, let title): return title
+        default:
+            return store.isDirectBotMode
+                ? store.activeTargetDisplayName
+                : (store.selectedThread?.title ?? store.activeTargetDisplayName)
+        }
+    }
 
     var body: some View {
         NavigationSplitView {
             SidebarView(store: store)
+                .id("sidebar-\(selectedLanguage)")
         } detail: {
-            ConversationView(store: store)
+            VStack(spacing: 0) {
+                if let lease = store.activeStateLease, lease.isActive, lease.holder != "human" {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(L10n.fmt("lease.banner", lease.holder))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(L10n.t("lease.takeover")) {
+                            Task { await store.releaseAgentLease() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.04))
+                    Divider().opacity(0.35)
+                }
+
+                Group {
+                    switch store.sidebarSelection {
+                    case .marketplace:
+                        PluginMarketplaceView(store: store)
+                    case .automation:
+                        AutomationOverviewView()
+                    case .pluginView(let pluginID, let itemID, let title):
+                        PluginMainCanvasView(store: store, pluginID: pluginID, panelID: itemID, title: title)
+                    default:
+                        ConversationView(store: store)
+                    }
+                }
+            }
+            .id("\(store.uiGeneration)-\(selectedLanguage)")
         }
-        .navigationTitle(
-            store.isDirectBotMode
-            ? store.activeTargetDisplayName
-            : (store.selectedThread?.title ?? store.activeTargetDisplayName)
-        )
+        .navigationTitle(navigationTitleText)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
+                    Task { await store.performUnlagRefresh() }
+                } label: {
+                    if store.isUnlagging {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label(L10n.t("toolbar.refresh"), systemImage: "arrow.clockwise")
+                    }
+                }
+                .help(L10n.t("toolbar.refresh.help"))
+                .contextMenu {
+                    Button {
+                        store.unlagReloadPlugins.toggle()
+                    } label: {
+                        if store.unlagReloadPlugins {
+                            Label(L10n.t("toolbar.refresh.reload_plugins"), systemImage: "checkmark")
+                        } else {
+                            Text(L10n.t("toolbar.refresh.reload_plugins"))
+                        }
+                    }
+
+                    Button {
+                        store.unlagRebuildUI.toggle()
+                    } label: {
+                        if store.unlagRebuildUI {
+                            Label(L10n.t("toolbar.refresh.rebuild_ui"), systemImage: "checkmark")
+                        } else {
+                            Text(L10n.t("toolbar.refresh.rebuild_ui"))
+                        }
+                    }
+
+                    Button {
+                        store.unlagRefreshQuotas.toggle()
+                    } label: {
+                        if store.unlagRefreshQuotas {
+                            Label(L10n.t("toolbar.refresh.refresh_engines"), systemImage: "checkmark")
+                        } else {
+                            Text(L10n.t("toolbar.refresh.refresh_engines"))
+                        }
+                    }
+                }
+
+                Button {
                     store.showCommandPalette.toggle()
                 } label: {
-                    Label("搜索", systemImage: "magnifyingglass")
+                    Label(L10n.t("toolbar.search"), systemImage: "magnifyingglass")
                 }
-                .help("全局搜索与命令 (⌘K)")
+                .help(L10n.t("toolbar.search.help"))
 
                 Button {
                     store.showInspector.toggle()
                 } label: {
-                    Label("检查器", systemImage: "sidebar.right")
+                    Label(L10n.t("toolbar.inspector"), systemImage: "sidebar.right")
                 }
-                .help("展开/收起右侧检查器 (⌘.)")
+                .help(L10n.t("toolbar.inspector.help"))
             }
         }
         .inspector(isPresented: $store.showInspector) {
             InspectorView(store: store)
+                .id("inspector-\(store.uiGeneration)-\(selectedLanguage)")
                 .inspectorColumnWidth(min: 300, ideal: 380, max: 560)
         }
         .overlay {
@@ -100,5 +245,59 @@ struct MainWorkspaceView: View {
         .sheet(isPresented: $store.showAPIBotSheet) {
             APIBotSettingsView(store: store)
         }
+        .sheet(isPresented: $showLanguageSheet) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(draftLanguage == "en" ? "Language" : "选择语言")
+                    .font(.headline)
+
+                VStack(spacing: 8) {
+                    languageChoiceRow(code: "zh-CN", title: "简体中文")
+                    languageChoiceRow(code: "en", title: "English")
+                }
+
+                HStack {
+                    Spacer()
+                    Button(draftLanguage == "en" ? "Continue" : "继续") {
+                        selectedLanguage = draftLanguage
+                        showLanguageSheet = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(20)
+            .frame(width: 300)
+            .interactiveDismissDisabled(selectedLanguage.isEmpty)
+        }
+        .onAppear {
+            if selectedLanguage.isEmpty {
+                draftLanguage = "zh-CN"
+                showLanguageSheet = true
+            }
+        }
+    }
+
+    private func languageChoiceRow(code: String, title: String) -> some View {
+        Button {
+            draftLanguage = code
+        } label: {
+            HStack {
+                Text(title)
+                    .font(.body.weight(draftLanguage == code ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if draftLanguage == code {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(draftLanguage == code ? Color.primary.opacity(0.08) : Color.primary.opacity(0.03))
+            )
+        }
+        .buttonStyle(.plain)
     }
 }

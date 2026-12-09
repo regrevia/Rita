@@ -186,6 +186,31 @@ struct InspectorView: View {
                     }
                 }
                 .padding(.horizontal, 24)
+
+                Button {
+                    store.sidebarSelection = .marketplace
+                } label: {
+                    HStack(spacing: 12) {
+                        RitaSymbolIcon("square.grid.2x2.fill", slotSize: RitaTokens.Icon.md)
+                        Text("更多工具与插件市场")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        Color.primary.opacity(0.03),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 24)
             }
             .frame(maxWidth: .infinity)
         }
@@ -214,7 +239,13 @@ struct InspectorView: View {
                         .font(.callout)
                         .foregroundStyle(RitaPalette.statusError)
                 } else if let descriptor = pluginDescriptorByPanelID[definition.id] {
-                    PluginDescriptorView(descriptor: descriptor)
+                    if let sandboxURL = extractLoopbackSandboxURL(from: descriptor) {
+                        PluginSandboxWebView(url: sandboxURL)
+                            .frame(minHeight: 480)
+                            .clipShape(RoundedRectangle(cornerRadius: RitaTokens.Radius.md, style: .continuous))
+                    } else {
+                        PluginDescriptorView(descriptor: descriptor)
+                    }
                 } else {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -835,7 +866,7 @@ private struct NativeWebView: NSViewRepresentable {
 
 /// Native SwiftUI renderer for declarative `UIElementDescriptor` emitted by JSON-RPC 2.0 plugins.
 /// Enforces UI-Guard (monospaced digits, semantic colors, zero WebView).
-private struct PluginDescriptorView: View {
+struct PluginDescriptorView: View {
     let descriptor: UIElementDescriptor
 
     var body: some View {
@@ -904,6 +935,60 @@ private struct PluginDescriptorView: View {
         case .positive: return RitaPalette.statusReady
         case .warning: return RitaPalette.statusWarning
         case .error: return RitaPalette.statusError
+        }
+    }
+}
+
+/// Extracts a loopback-only sandbox URL (`127.0.0.1` or `localhost`) if a heavy interactive plugin
+/// (e.g. device screen mirror / canvas) requests `sandbox_web` rendering.
+private func extractLoopbackSandboxURL(from descriptor: UIElementDescriptor) -> URL? {
+    if case .label(let text, _) = descriptor,
+       text.hasPrefix("sandbox_url:"),
+       let raw = text.dropFirst("sandbox_url:".count).trimmingCharacters(in: .whitespacesAndNewlines) as String?,
+       let url = URL(string: raw),
+       let host = url.host?.lowercased(),
+       (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+        return url
+    }
+    return nil
+}
+
+/// Controlled sandboxed WKWebView for the 10% heavy interactive plugins (e.g. ADB screen mirroring).
+/// Strictly enforces loopback-only navigation so plugins cannot hijack or exfiltrate outside localhost.
+struct PluginSandboxWebView: NSViewRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        if webView.url != url {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            if let host = navigationAction.request.url?.host?.lowercased(),
+               (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
         }
     }
 }

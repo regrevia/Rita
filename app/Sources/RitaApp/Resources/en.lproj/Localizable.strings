@@ -1,0 +1,144 @@
+/* Rita Desktop — English Localization */
+
+"app.new_chat" = "New Chat";
+"app.command_palette" = "Search & Commands";
+"app.toggle_inspector" = "Toggle Inspector";
+"app.refresh_in_place" = "Refresh In Place";
+"app.zoom_in" = "Zoom In";
+"app.zoom_out" = "Zoom Out";
+"app.zoom_reset" = "Reset Zoom";
+"app.switch_language" = "Language…";
+
+"toolbar.refresh" = "Refresh";
+"toolbar.refresh.help" = "Refresh in place: reload plugins and rebuild UI while preserving chat and draft (⌘R)";
+"toolbar.refresh.reload_plugins" = "Reload plugins on refresh";
+"toolbar.refresh.rebuild_ui" = "Rebuild UI on refresh";
+"toolbar.refresh.refresh_engines" = "Also refresh local engines & quotas";
+"toolbar.search" = "Search";
+"toolbar.search.help" = "Global Search & Commands (⌘K)";
+"toolbar.inspector" = "Inspector";
+"toolbar.inspector.help" = "Show or Hide Inspector (⌘.)";
+
+"lease.banner" = "Agent is updating workspace (%@)";
+"lease.takeover" = "Take Over";
+
+"lang.title" = "Language";
+"lang.continue" = "Continue";
+
+"sidebar.new_chat" = "New Chat";
+"sidebar.automation" = "Automations";
+"sidebar.plugins" = "Plugins";
+"sidebar.more" = "More";
+"sidebar.collapse" = "Show Less";
+"sidebar.expand" = "Show More";
+"sidebar.pinned" = "Pinned";
+"sidebar.workspaces" = "Workspaces";
+"sidebar.add_workspace" = "Add Workspace";
+"sidebar.add_custom_agent" = "Add Custom Agent";
+"sidebar.no_threads" = "No threads yet";
+"sidebar.new_thread_in" = "New chat in %@";
+"sidebar.open_direct_chat" = "Open Direct Chat";
+"sidebar.rename" = "Rename…";
+"sidebar.reprobe" = "Re-probe Status";
+"sidebar.clear_direct_chat" = "Clear Direct Chat";
+"sidebar.rename_agent" = "Rename Agent";
+"sidebar.rename_thread" = "Rename Thread";
+"sidebar.new_thread_here" = "New Thread Here";
+"sidebar.browse_files" = "Browse Project Files";
+"sidebar.view_git_diff" = "View Git Diff";
+"sidebar.reveal_finder" = "Reveal in Finder";
+"sidebar.copy_path" = "Copy Project Path";
+"sidebar.remove_workspace" = "Remove Workspace";
+"sidebar.unpin" = "Unpin Thread";
+"sidebar.pin" = "Pin Thread";
+"sidebar.rename_thread_ellipsis" = "Rename Thread…";
+"sidebar.copy_title" = "Copy Title";
+"sidebar.clear_messages" = "Clear Messages";
+"sidebar.delete_thread" = "Delete Thread";
+"sidebar.cancel" = "Cancel";
+"sidebar.save" = "Save";
+"sidebar.choose_workspace_title" = "Choose Workspace Directory";
+"sidebar.choose_workspace_prompt" = "Add Workspace";
+"sidebar.confirm_remove_workspace" = "Remove workspace \"%@\"?";
+"sidebar.confirm_remove_workspace_action" = "Remove Workspace & History";
+"sidebar.confirm_remove_workspace_msg" = "Only removes the workspace and chat history from Rita. Local files on disk are untouched.";
+"sidebar.confirm_delete_thread" = "Delete thread \"%@\"?";
+"sidebar.confirm_delete_thread_msg" = "Messages cannot be recovered after deletion. This action is recorded in the audit log.";
+
+"composer.placeholder" = "Message or @mention agents…";
+"composer.attach" = "Attach Files";
+"composer.mention_help" = "Insert @mention";
+"composer.model_default" = "Default Model";
+"composer.model_pref" = "Model Preference";
+"composer.follow_default" = "Follow Default";
+"composer.custom_model" = "Custom Model…";
+"composer.custom_model_title" = "Custom Model ID";
+"composer.send" = "Send";
+"composer.stop" = "Stop";
+"composer.copy" = "Copy";
+"composer.copied" = "Copied";
+"composer.reply" = "Reply";
+"composer.handoff" = "Handoff";
+"composer.review_diff" = "Review Diff";
+"composer.undo" = "Undo";
+"composer.you" = "You";
+"composer.stopped" = "Stopped";
+"composer.new_session" = "New Chat";
+
+"inspector.files" = "Files";
+"inspector.git" = "Git";
+"inspector.browser" = "Browser";
+"inspector.start" = "Start";
+"inspector.embedded_preview" = "Embedded";
+"inspector.shared_chrome" = "Local Chrome";
+"inspector.select_file" = "Select a file to preview";
+"inspector.clean_tree" = "Working tree clean";
+"inspector.select_diff" = "Select a modified file to inspect diff";
+"inspector.copy_diff" = "Copy Diff";
+"inspector.review_with_agent" = "Ask Agent to Review Diff";
+"inspector.quote_to_chat" = "Quote in Chat";
+"inspector.open_default_app" = "Open with Default App";
+"inspector.send_to" = "Share…";
+"inspector.open_image" = "Open Image";
+"inspector.go" = "Go";
+"inspector.quote_url" = "Quote URL in Chat";
+"inspector.copy_url" = "Copy URL";
+"inspector.open_in_browser" = "Open in Default Browser";
+"inspector.refresh_tabs" = "Refresh Tabs";
+"inspector.launch_chrome" = "Launch Dedicated Chrome";
+"inspector.untitled_tab" = "Untitled Tab";
+
+"plugins.title" = "Plugins";
+"plugins.import_local" = "Import Local…";
+"plugins.tab_marketplace" = "Marketplace";
+"plugins.tab_installed" = "Installed (%d)";
+"plugins.search" = "Search plugins…";
+"plugins.installed_badge" = "Installed";
+"plugins.install" = "Install";
+"plugins.uninstall" = "Uninstall Plugin";
+"plugins.empty" = "No plugins installed yet. Install from Marketplace or import a local plugin directory.";
+"plugins.loading" = "Loading plugin view…";
+"plugins.conflicts" = "Plugin Compatibility Notices (%d)";
+
+"automation.title" = "Automations";
+"automation.empty" = "No automations yet";
+
+"quota.title" = "Usage";
+"quota.empty" = "No online engines connected";
+"quota.connected" = "Connected";
+"quota.official_online" = "Official Online";
+"quota.remaining" = "%d%% left";
+
+"palette.placeholder" = "Search threads, workspaces, or commands…";
+"palette.empty" = "No matching results";
+
+"apibot.section" = "Custom Agent (API)";
+"apibot.name" = "Name";
+"apibot.avatar" = "Avatar";
+"apibot.choose_image" = "Image…";
+"apibot.protocol" = "Protocol";
+"apibot.key_placeholder" = "Stored in macOS Keychain";
+"apibot.default_model" = "Default Model";
+"apibot.model_placeholder" = "Enter or probe models";
+"apibot.probe_models" = "Probe Models";
+"apibot.discovered_models" = "Discovered Models";

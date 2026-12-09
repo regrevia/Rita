@@ -189,19 +189,13 @@ struct CommandPaletteView: View {
     private func rowIcon(for kind: PaletteItemKind) -> some View {
         switch kind {
         case .bot(let bot):
-            EngineIconView(engine: bot.engineID, size: 15)
+            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.md)
         case .thread(let thread):
-            EngineIconView(engine: thread.engineID, size: 14)
+            EngineIconView(engine: thread.engineID, size: RitaTokens.Icon.md)
         case .action(_, let systemImage, _):
-            Image(systemName: systemImage)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
+            RitaSymbolIcon(systemImage, slotSize: RitaTokens.Icon.md)
         case .file:
-            Image(systemName: "doc.text")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
+            RitaSymbolIcon("doc.text", slotSize: RitaTokens.Icon.md)
         }
     }
 
@@ -240,13 +234,12 @@ struct CommandPaletteView: View {
 
         // 3. Quick Actions
         let actions: [(id: String, title: String, icon: String, shortcut: String?, keywords: String)] = [
-            ("new_thread", "新建会话", "square.and.pencil", "⌘N", "new thread chat 新建"),
+            ("new_thread", "新建对话", "square.and.pencil", "⌘N", "new thread chat 新建 对话"),
             ("open_files", "浏览项目文件", "folder", "⌘.", "files code explorer 文件 代码"),
             ("open_diff", "查看 Git Diff", "doc.text.magnifyingglass", nil, "git diff changes 改动 审阅"),
             ("open_browser", "打开内置浏览器预览", "globe", nil, "browser web preview 浏览器 预览"),
             ("open_chrome", "连接本机 Chrome 标签页", "safari", nil, "chrome cdp browser 谷歌"),
-            ("add_api", "添加自定义 API Bot", "plus.circle", nil, "api bot openai key 模型"),
-            ("refresh_quota", "刷新额度与本机引擎", "arrow.clockwise", nil, "quota probe refresh 额度 刷新")
+            ("add_api", "添加自定义 Agent", "plus.circle", nil, "api bot agent openai key 模型")
         ]
         for act in actions {
             if q.isEmpty || act.title.lowercased().contains(q) || act.keywords.contains(q) {
@@ -314,8 +307,6 @@ struct CommandPaletteView: View {
                 store.openInspector(tab: .browser)
             case "add_api":
                 store.showAPIBotSheet = true
-            case "refresh_quota":
-                Task { await store.probeEngines() }
             default:
                 break
             }
