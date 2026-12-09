@@ -1513,6 +1513,20 @@ final class AppStore {
         }
         let promptText = promptParts.joined(separator: "\n\n")
 
+        // Auto-title blank "新会话" / "New Chat" threads from the first user message
+        if !trimmed.isEmpty,
+           let thread = threads.first(where: { $0.id == threadID }),
+           (thread.title == "新会话" || thread.title == "New Chat") {
+            let firstLine = trimmed
+                .components(separatedBy: .newlines)
+                .first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !firstLine.isEmpty {
+                let autoTitle = firstLine.count > 26 ? String(firstLine.prefix(26)) + "…" : firstLine
+                Task { await self.renameThread(id: threadID, newTitle: autoTitle) }
+            }
+        }
+
         let userMsg = PrototypeMessage(
             role: .user,
             authorName: "你",

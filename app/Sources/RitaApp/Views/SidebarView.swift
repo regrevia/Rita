@@ -129,7 +129,7 @@ struct SidebarView: View {
                             .buttonStyle(.plain)
                         } else {
                             ForEach(visibleDirect) { thread in
-                                directThreadRow(thread)
+                                directThreadRow(thread, bot: bot)
                             }
 
                             if allDirect.count > maxVisibleThreadsPerWorkspace {
@@ -498,9 +498,12 @@ struct SidebarView: View {
         }
     }
 
-    private func directThreadRow(_ thread: ThreadRecord) -> some View {
-        HStack(spacing: RitaTokens.Space.xs) {
-            Text(thread.title)
+    private func directThreadRow(_ thread: ThreadRecord, bot: RitaBotProfile) -> some View {
+        let isLegacyBotNamed = (thread.title == bot.name || thread.title == thread.engineID?.displayName)
+        let displayTitle = isLegacyBotNamed ? L10n.t("composer.new_session") : thread.title
+
+        return HStack(spacing: RitaTokens.Space.xs) {
+            Text(displayTitle)
                 .font(.subheadline)
                 .lineLimit(1)
             Spacer(minLength: RitaTokens.Space.xxs)
@@ -518,7 +521,7 @@ struct SidebarView: View {
         .contextMenu {
             Button(L10n.t("sidebar.rename_thread_ellipsis")) {
                 renamingThread = thread
-                renameDraft = thread.title
+                renameDraft = isLegacyBotNamed ? "" : thread.title
             }
             Button(L10n.pick("绑定工作目录…", "Choose Working Folder…")) {
                 chooseWorkingDirectory(for: thread)
