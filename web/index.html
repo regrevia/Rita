@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rita — 本地多 Agent 工作台</title>
+  <link rel="icon" type="image/png" href="/brand/rita-icon.png">
+  <!-- RITA_TOKEN_META -->
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Full-Height Sidebar (262px) -->
+    <aside class="sidebar" aria-label="工作台导航">
+      <div class="sidebar-brand">
+        <img src="/brand/rita-icon.png" alt="Rita" class="brand-icon" width="24" height="24">
+        <span class="brand-name">Rita</span>
+      </div>
+
+      <!-- Extensible Top Navigation -->
+      <nav class="sidebar-top-nav" aria-label="快捷入口">
+        <button id="btn-new-chat" class="nav-row" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          </span>
+          <span class="nav-label">新建对话</span>
+          <span class="nav-kbd">⌘N</span>
+        </button>
+        <button id="btn-automations" class="nav-row" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+          </span>
+          <span class="nav-label">自动化</span>
+        </button>
+        <button id="btn-plugins" class="nav-row" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/></svg>
+          </span>
+          <span class="nav-label">插件</span>
+          <span id="plugin-count-badge" class="nav-count tabular"></span>
+        </button>
+      </nav>
+
+      <!-- Scrollable Middle: Agents + Pinned + Workspaces -->
+      <div class="sidebar-scroll">
+        <!-- Agents Section -->
+        <section class="sidebar-section">
+          <div class="section-header">
+            <span class="section-title">Agents</span>
+            <button id="btn-add-bot" class="icon-btn-24" type="button" title="添加自定义 API Agent" aria-label="添加自定义 API Agent">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
+          <div id="agents-list" class="section-list"></div>
+        </section>
+
+        <!-- Collapsible Pinned Threads Section -->
+        <section id="pinned-section" class="sidebar-section hidden">
+          <button id="btn-toggle-pinned" class="section-header section-toggle" type="button" aria-expanded="true">
+            <span class="section-chevron">▾</span>
+            <span class="section-title">置顶</span>
+            <span id="pinned-count" class="section-count tabular">0</span>
+          </button>
+          <div id="pinned-list" class="section-list"></div>
+        </section>
+
+        <!-- Workspaces & Threads Section -->
+        <section class="sidebar-section">
+          <div class="section-header">
+            <span class="section-title">工作区</span>
+            <button id="btn-add-project" class="icon-btn-24" type="button" title="添加本地工作区" aria-label="添加本地工作区">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
+          <div id="workspaces-list" class="section-list"></div>
+        </section>
+      </div>
+
+      <!-- Bottom Single-Line Quota Carousel Capsule (Hover reveals right-side breakdown) -->
+      <div class="sidebar-footer">
+        <div id="quota-pill-wrap" class="quota-pill-wrap">
+          <button id="quota-pill" class="quota-pill glass-surface" type="button" aria-label="实时额度状态">
+            <span id="quota-ring-wrap" class="quota-ring-wrap">
+              <svg class="quota-ring" width="18" height="18" viewBox="0 0 20 20">
+                <circle class="quota-ring-track" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2"/>
+                <circle id="quota-ring-arc" class="quota-ring-arc" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2" stroke-dasharray="47.12" stroke-dashoffset="0" transform="rotate(-90 10 10)"/>
+              </svg>
+            </span>
+            <span id="quota-pill-label" class="quota-pill-label">读取额度中…</span>
+            <span id="quota-pill-value" class="quota-pill-value tabular"></span>
+          </button>
+
+          <!-- Right-side Floating Quota Breakdown Popover -->
+          <div id="quota-popover" class="quota-popover glass-surface hidden" role="dialog" aria-label="额度详情">
+            <div class="popover-head">
+              <span class="popover-title">实时额度</span>
+              <button id="btn-refresh-quotas" class="icon-btn-24" type="button" title="刷新额度">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+            </div>
+            <div id="quota-popover-body" class="quota-popover-body"></div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Unified Workspace Area -->
+    <main class="main-area">
+      <!-- Active Agent Lease Banner (N3 + P3 Human Takeover) -->
+      <div id="lease-banner" class="lease-banner hidden" role="status">
+        <span class="lease-dot"></span>
+        <span id="lease-banner-text" style="flex:1">Agent 正在调整工作台</span>
+        <button id="btn-takeover-lease" class="code-copy-btn" type="button">接管</button>
+      </div>
+
+      <!-- Native-Style Unified Top Toolbar -->
+      <header class="toolbar">
+        <div class="toolbar-left">
+          <h1 id="toolbar-title" class="toolbar-title">Rita 工作台</h1>
+          <span id="toolbar-subtitle" class="toolbar-subtitle"></span>
+          <!-- Collaborative Room Participants Strip -->
+          <div id="room-participants" class="room-participants hidden" aria-label="群聊成员">
+            <div id="room-member-chips" class="room-member-chips"></div>
+            <div class="picker-anchor">
+              <button id="btn-invite-agent" class="icon-btn-24" type="button" title="拉入或管理群聊 Agent">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+              <div id="invite-agent-popover" class="glass-popover glass-popover-down glass-surface hidden"></div>
+            </div>
+          </div>
+        </div>
+        <div class="toolbar-actions">
+          <button id="btn-undo-state" class="icon-btn-28" type="button" title="撤回最近一次工作台状态变更">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+          </button>
+          <button id="btn-unlag-refresh" class="icon-btn-28" type="button" title="原地无感刷新 (⌘R)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+          <button id="btn-cmd-palette" class="icon-btn-28" type="button" title="全局命令面板 (⌘K)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </button>
+          <button id="btn-toggle-inspector" class="icon-btn-28" type="button" title="切换右侧检查器 (⌘.)" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Primary Content Stage (Switches cleanly between Chat, Plugins, Automations) -->
+      <div class="stage-container">
+        <!-- View 1: Conversation Canvas (860px centered reading column) -->
+        <section id="view-chat" class="view-pane active">
+          <div id="messages-scroll" class="messages-scroll">
+            <div id="messages-column" class="messages-column"></div>
+          </div>
+
+          <!-- Floating Liquid Glass Composer Dock -->
+          <div class="composer-outer">
+            <div class="composer-dock glass-surface">
+              <!-- @Mention Liquid Glass Autocomplete Popover -->
+              <div id="mention-popover" class="mention-popover glass-surface hidden" role="listbox" aria-label="点名 Agent"></div>
+              <textarea
+                id="composer-input"
+                class="composer-textarea"
+                rows="1"
+                placeholder="输入指令，支持 @Claude @DSH 并行协作，Enter 发送"
+                aria-label="对话输入框"
+              ></textarea>
+              <div class="composer-bar">
+                <div class="composer-controls">
+                  <!-- Quick @Mention Trigger -->
+                  <button id="btn-insert-mention" class="composer-pill pill-subtle" type="button" title="点名 Agent 协作 (@)">
+                    <span>@</span>
+                  </button>
+                  <!-- Model Picker Pill (Liquid Glass Popover) -->
+                  <div class="picker-anchor">
+                    <button id="btn-pick-model" class="composer-pill" type="button" title="选择模型偏好">
+                      <span id="active-model-name" class="tabular">默认模型</span>
+                      <span class="pill-caret">▾</span>
+                    </button>
+                    <div id="model-picker-popover" class="glass-popover glass-surface hidden"></div>
+                  </div>
+                  <!-- Compact Git Diff Ground-Truth Context Toggle -->
+                  <button id="btn-toggle-diff-ctx" class="composer-pill pill-subtle" type="button" aria-pressed="false" title="附带当前工作区 Git 状态">
+                    <span>Git 状态</span>
+                  </button>
+                  <!-- ContextPolicy Toggle (on_demand default / off) -->
+                  <button id="btn-toggle-ctx-policy" class="composer-pill pill-subtle" type="button" title="记忆上下文策略（按需 / 关闭）">
+                    <span id="ctx-policy-label">记忆 按需</span>
+                  </button>
+                  <!-- Quiet Session Epoch Pill + 1-Click Manual Reset -->
+                  <button id="btn-session-reset" class="composer-pill pill-subtle tabular hidden" type="button" title="点击开启新上下文（当前会话记录保留）">
+                    <span id="session-pill-label"></span>
+                  </button>
+                </div>
+                <div class="composer-right">
+                  <span id="composer-status" class="composer-status"></span>
+                  <button id="btn-send" class="send-btn" type="button" aria-label="发送消息">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Plugins & Marketplace -->
+        <section id="view-plugins" class="view-pane hidden">
+          <div class="centered-page">
+            <div class="page-head">
+              <div>
+                <h2 class="page-title">插件</h2>
+              </div>
+              <div class="segmented" role="tablist">
+                <button id="tab-plugins-installed" class="seg-btn active" type="button" role="tab">已安装</button>
+                <button id="tab-plugins-market" class="seg-btn" type="button" role="tab">插件市场</button>
+              </div>
+            </div>
+            <div id="plugins-content" class="plugins-list"></div>
+          </div>
+        </section>
+
+        <!-- View 3: Automations & State Audit -->
+        <section id="view-automations" class="view-pane hidden">
+          <div class="centered-page">
+            <div class="page-head">
+              <div>
+                <h2 class="page-title">自动化</h2>
+              </div>
+              <button id="btn-refresh-audit" class="btn-secondary" type="button">刷新记录</button>
+            </div>
+            <div id="audit-list" class="audit-list"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Right-Side Inspector Drawer (Files & Git Diff) -->
+    <aside id="inspector-drawer" class="inspector hidden" aria-label="右侧检查器">
+      <div class="inspector-tabs">
+        <button class="inspector-tab active" data-tab="files" type="button">文件</button>
+        <button class="inspector-tab" data-tab="git" type="button">Git 变更</button>
+        <button id="btn-close-inspector" class="icon-btn-24 inspector-close" type="button" title="收起检查器">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="inspector-files-pane" class="inspector-pane active">
+        <div id="files-breadcrumb" class="files-breadcrumb"></div>
+        <div id="files-tree" class="files-tree"></div>
+        <pre id="file-preview" class="file-preview hidden"></pre>
+      </div>
+      <div id="inspector-git-pane" class="inspector-pane hidden">
+        <div class="git-head">
+          <span id="git-branch-label" class="git-branch">main</span>
+          <button id="btn-refresh-git" class="icon-btn-24" type="button" title="刷新 Git 状态">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+        </div>
+        <pre id="git-status-box" class="git-box"></pre>
+        <pre id="git-diff-box" class="git-diff"></pre>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Global Command Palette (⌘K / Ctrl+K) -->
+  <div id="cmd-palette-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="全局命令面板">
+    <div class="cmd-palette glass-surface">
+      <input id="cmd-palette-input" class="cmd-input" type="text" placeholder="搜索会话、工作区、Agent 或快捷动作…" autocomplete="off">
+      <div id="cmd-palette-results" class="cmd-results"></div>
+    </div>
+  </div>
+
+  <!-- Confirmed Delete Modal (Single Confirmation Path N1) -->
+  <div id="confirm-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="确认删除">
+    <div class="modal-sheet glass-surface">
+      <h3 id="confirm-title" class="modal-title">确认删除</h3>
+      <p id="confirm-desc" class="modal-desc"></p>
+      <div class="modal-actions">
+        <button id="btn-confirm-cancel" class="btn-secondary" type="button">取消</button>
+        <button id="btn-confirm-delete" class="btn-danger" type="button">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Workspace Modal -->
+  <div id="project-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="添加本地工作区">
+    <div class="modal-sheet glass-surface">
+      <h3 class="modal-title">添加本地工作区</h3>
+      <label class="field-label">
+        <span>名称</span>
+        <input id="input-project-name" class="field-input" type="text" placeholder="例如 my-project">
+      </label>
+      <label class="field-label">
+        <span>本地路径</span>
+        <input id="input-project-path" class="field-input" type="text" placeholder="/path/to/your/project">
+      </label>
+      <div class="modal-actions">
+        <button id="btn-project-cancel" class="btn-secondary" type="button">取消</button>
+        <button id="btn-project-save" class="btn-primary" type="button">添加</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- First-Launch Language Picker Modal -->
+  <div id="lang-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="选择语言">
+    <div class="modal-sheet glass-surface" style="width:300px">
+      <h3 class="modal-title">选择语言</h3>
+      <div class="lang-options">
+        <button id="btn-lang-zh" class="lang-option active" type="button">
+          <span class="lang-name">简体中文</span>
+        </button>
+        <button id="btn-lang-en" class="lang-option" type="button">
+          <span class="lang-name">English</span>
+        </button>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-lang-confirm" class="btn-primary" type="button">继续</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notice -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
