@@ -253,6 +253,14 @@ final class AppStore {
     var showCommandPalette = false
     var showInspector = false
     var inspectorTab: InspectorTab = .files
+    var activeRelayByThread: [String: RelayRunRecord] = [:]
+    var relayMergeStatusMessage: String?
+    var relayMergeIsError: Bool = false
+
+    var currentThreadRelay: RelayRunRecord? {
+        guard let tid = selectedThreadID else { return nil }
+        return activeRelayByThread[tid]
+    }
     var registeredInspectorPanels: [InspectorPanelDefinition] = [
         InspectorPanelDefinition(
             id: "core.files",
@@ -571,8 +579,11 @@ final class AppStore {
                 self.localServer = udsOnly
             }
 
-            // Subscribe to EventBus so `rita chat` & `rita state patch/undo` refresh UI immediately
-            let stream = await core.eventBus.subscribe(topics: [.runCompleted, .stateUpdated])
+            // P0-1 / R11: Recover any stale `running` relays left by a prior crash on launch
+            _ = try? await core.recoverStaleRelays()
+
+            // Subscribe to EventBus so `rita chat`, `rita state patch/undo`, and relays refresh UI immediately
+            let stream = await core.eventBus.subscribe(topics: [.runCompleted, .stateUpdated, .relayUpdated])
             self.eventListenerTask = Task { [weak self] in
                 for await event in stream {
                     guard let self else { continue }
@@ -580,6 +591,13 @@ final class AppStore {
                     case .runCompleted:
                         if let tid = event.threadID {
                             await self.reloadThreadMessages(threadID: tid)
+                        }
+                    case .relayUpdated:
+                        if let tid = event.threadID,
+                           let updated = try? await core.latestRelay(threadID: tid) {
+                            await MainActor.run {
+                                self.activeRelayByThread[tid] = updated
+                            }
                         }
                     case .stateUpdated:
                         // N8: Detect revision gaps (even if EventBus dropped events under bufferingNewest)
@@ -1349,7 +1367,21 @@ final class AppStore {
               let threadID = selectedThreadID,
               let core = runtimeCore else { return }
 
+        // P0-3 / R5 / R15: Human chime-in while a relay is active interrupts & hands back deterministically
+        if let activeRelay = currentThreadRelay, activeRelay.status == .running {
+            await interruptAndResumeRelay(humanPrompt: rawTrimmed, threadID: threadID, core: core)
+            return
+        }
+
         stopStreaming()
+
+        // Natural-language lightweight relay detection (e.g. "开发登录模块，Codex 实现，Claude Code 审阅")
+        let onlineEngines = engines.filter { $0.status == .ready }.map(\.id)
+        let candidateEngines = onlineEngines.isEmpty ? EngineID.allCases : onlineEngines
+        if let relayPlan = RelayLifecycle.parseIntent(from: rawTrimmed, availableEngines: candidateEngines) {
+            await runNaturalLanguageRelay(plan: relayPlan, rawPrompt: rawTrimmed, threadID: threadID, core: core)
+            return
+        }
 
         let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(in: rawTrimmed)
         if multiMentionedEngines.count > 1 {
@@ -1784,13 +1816,259 @@ final class AppStore {
                     PrototypeMessage(
                         id: rec.id,
                         role: rec.role,
-                        authorName: rec.role == .user ? "你" : (thread.engineID?.displayName ?? "Rita"),
+                        authorName: rec.role == .user ? L10n.t("composer.you") : (thread.engineID?.displayName ?? "Rita"),
                         engineID: rec.role == .assistant ? thread.engineID : nil,
                         content: rec.content,
                         timestamp: rec.createdAt
                     )
                 }
             }
+            if let relay = try? await core.latestRelay(threadID: thread.id) {
+                activeRelayByThread[thread.id] = relay
+            }
+        }
+    }
+
+    // MARK: - Lightweight Multi-Agent Relay Workflow (Desktop Integration)
+
+    func pauseCurrentRelay() async {
+        guard let threadID = selectedThreadID, let core = runtimeCore else { return }
+        activeStreamTask?.cancel()
+        activeStreamTask = nil
+        isStreaming = false
+        runningThreadIDs.remove(threadID)
+        if let paused = try? await core.interruptRelay(threadID: threadID) {
+            activeRelayByThread[threadID] = paused
+        }
+    }
+
+    func mergeCurrentRelayWorktree() async {
+        guard let threadID = selectedThreadID,
+              let relay = activeRelayByThread[threadID],
+              let wt = relay.worktreePath,
+              let br = relay.branchName,
+              let core = runtimeCore else { return }
+        do {
+            let res = try await core.mergeIsolatedWorker(
+                projectID: relay.projectID,
+                worktreePath: wt,
+                branchName: br,
+                removeAfterMerge: true
+            )
+            if res.merged {
+                relayMergeIsError = false
+                relayMergeStatusMessage = L10n.pick("已安全合回主分支 \(res.targetBranch) 并清理隔离 Worktree。", "Merged cleanly into \(res.targetBranch) and cleaned up worktree.")
+                var updated = relay
+                updated.worktreePath = nil
+                updated.branchName = nil
+                try? await core.store.updateRelayRun(updated)
+                try? await core.store.setThreadWorktreePath(threadID: threadID, worktreePath: nil)
+                activeRelayByThread[threadID] = updated
+            } else {
+                relayMergeIsError = true
+                relayMergeStatusMessage = res.conflictSummary ?? L10n.pick("合回被拒绝，主分支保持原样。", "Merge refused; main branch untouched.")
+            }
+        } catch {
+            relayMergeIsError = true
+            relayMergeStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func runNaturalLanguageRelay(
+        plan: RelayIntentPlan,
+        rawPrompt: String,
+        threadID: String,
+        core: RitaRuntimeCore
+    ) async {
+        guard let projectID = selectedProjectID else { return }
+        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt)
+        messagesByThread[threadID, default: []].append(userMsg)
+        composerText = ""
+        quotedMessage = nil
+        pendingAttachments = []
+        lastErrorMessage = nil
+        relayMergeStatusMessage = nil
+
+        _ = try? await core.insertMessage(MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: rawPrompt))
+        let participantEngines = plan.participants.compactMap(\.engineID)
+        if !participantEngines.isEmpty {
+            await ensureRoomMembers(participantEngines, in: threadID)
+        }
+
+        do {
+            let relay = try await core.relayCoordinator.beginRelay(
+                threadID: threadID,
+                projectID: projectID,
+                repoPath: selectedProject?.rootPath,
+                plan: plan,
+                createIsolatedWorktree: true
+            )
+            activeRelayByThread[threadID] = relay
+            executeRelayLoop(initialRun: relay, threadID: threadID, core: core)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func interruptAndResumeRelay(
+        humanPrompt: String,
+        threadID: String,
+        core: RitaRuntimeCore
+    ) async {
+        activeStreamTask?.cancel()
+        activeStreamTask = nil
+        _ = try? await core.interruptRelay(threadID: threadID)
+
+        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: humanPrompt)
+        messagesByThread[threadID, default: []].append(userMsg)
+        composerText = ""
+        quotedMessage = nil
+        pendingAttachments = []
+
+        do {
+            let resumed = try await core.resumeRelay(
+                threadID: threadID,
+                humanPrompt: humanPrompt,
+                target: .humanThenPrevious
+            )
+            activeRelayByThread[threadID] = resumed
+            executeRelayLoop(initialRun: resumed, threadID: threadID, core: core)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func executeRelayLoop(
+        initialRun: RelayRunRecord,
+        threadID: String,
+        core: RitaRuntimeCore
+    ) {
+        isStreaming = true
+        runningThreadIDs.insert(threadID)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            var currentRun = initialRun
+            var spokenKeys = Set<String>()
+
+            defer {
+                Task { @MainActor in
+                    self.isStreaming = false
+                    self.runningThreadIDs.remove(threadID)
+                }
+            }
+
+            while currentRun.status == .running && !Task.isCancelled {
+                guard let participant = currentRun.activeParticipant,
+                      let engineID = participant.engineID else {
+                    break
+                }
+
+                let placeholderID = UUID().uuidString
+                await MainActor.run {
+                    self.messagesByThread[threadID, default: []].append(PrototypeMessage(
+                        id: placeholderID,
+                        role: .assistant,
+                        authorName: participant.displayName,
+                        engineID: engineID,
+                        content: ""
+                    ))
+                }
+
+                let workDir = currentRun.worktreePath ?? self.selectedProject?.rootPath
+                let gitDiff = workDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
+                let priorMsgs = await MainActor.run {
+                    (self.messagesByThread[threadID] ?? [])
+                        .dropLast()
+                        .suffix(6)
+                        .map { "\($0.authorName): \($0.content.prefix(800))" }
+                        .joined(separator: "\n\n")
+                }
+
+                let relayPrompt = RelayLifecycle.buildRelayPromptHarness(
+                    run: currentRun,
+                    participant: participant,
+                    deltaContext: priorMsgs,
+                    gitDiffStat: gitDiff
+                )
+
+                // Codex read-only reviewer enforces `--sandbox read-only` via `.ask` permission mode
+                let permMode: BotPermissionMode = participant.isReadOnlyReviewer ? .ask : .acceptEdits
+
+                do {
+                    let result = try await core.relayCoordinator.executeSerializedRound(
+                        runID: currentRun.id,
+                        threadID: threadID,
+                        roundTimeoutSeconds: 180,
+                        spokenParticipantKeys: spokenKeys
+                    ) { _, _ in
+                        var acc = ""
+                        let stream = await core.streamEngineEvents(
+                            engine: engineID,
+                            prompt: relayPrompt,
+                            workingDirectory: workDir,
+                            resumeSessionID: nil,
+                            model: nil,
+                            permissionMode: permMode
+                        )
+                        for try await event in stream {
+                            if Task.isCancelled { break }
+                            if case .text(let chunk) = event {
+                                acc.append(chunk)
+                                let snap = acc
+                                await MainActor.run {
+                                    if let idx = self.messagesByThread[threadID]?.firstIndex(where: { $0.id == placeholderID }) {
+                                        self.messagesByThread[threadID]?[idx].content = snap
+                                    }
+                                }
+                            }
+                        }
+                        return acc
+                    }
+
+                    spokenKeys.insert(participant.participantKey)
+                    currentRun = result.run
+                    await MainActor.run {
+                        self.activeRelayByThread[threadID] = result.run
+                        if let idx = self.messagesByThread[threadID]?.firstIndex(where: { $0.id == placeholderID }) {
+                            self.messagesByThread[threadID]?[idx].content = result.cleanedOutput
+                        }
+                    }
+                    if !result.cleanedOutput.isEmpty {
+                        _ = try? await core.insertMessage(MessageRecord(
+                            id: placeholderID,
+                            threadID: threadID,
+                            role: .assistant,
+                            content: result.cleanedOutput
+                        ))
+                    }
+
+                    switch result.action {
+                    case .dispatch(let nextKey, _, let reason):
+                        let nextName = currentRun.participants.first(where: { $0.participantKey == nextKey })?.displayName ?? nextKey
+                        let dividerText = "↳ \(L10n.pick("交接给", "Handoff to")) \(nextName)  \(reason)"
+                        await MainActor.run {
+                            self.messagesByThread[threadID, default: []].append(PrototypeMessage(
+                                role: .system,
+                                authorName: "Rita",
+                                content: dividerText
+                            ))
+                        }
+                    case .waitForUser, .complete, .discardStale:
+                        return
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.lastErrorMessage = error.localizedDescription
+                    }
+                    return
+                }
+            }
+        }
+
+        activeStreamTask = task
+        Task {
+            await core.relayCoordinator.registerActiveTask(task, for: threadID)
         }
     }
 }

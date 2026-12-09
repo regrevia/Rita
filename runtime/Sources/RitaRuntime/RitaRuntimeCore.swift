@@ -15,6 +15,7 @@ public actor RitaRuntimeCore {
     public let botHomeManager: BotHomeManager
     public let workerDispatcher: WorkerDispatcher
     public let turnSerializer: ParticipantTurnSerializer
+    public let relayCoordinator: RelayCoordinator
     public nonisolated let worktreeManager: WorktreeManager
     public let prober: EngineProber
     public let cliRunner: CLIRunner
@@ -34,7 +35,8 @@ public actor RitaRuntimeCore {
         let db = try SQLiteStore(path: config.dbPath)
         let secrets = secretStore ?? MacOSKeychainStore(service: config.keychainService)
         self.store = db
-        self.eventBus = EventBus()
+        let bus = EventBus()
+        self.eventBus = bus
         self.secretStore = secrets
         self.secretBroker = SecretBroker(secretStore: secrets)
         let host = PluginHost(store: db)
@@ -44,13 +46,49 @@ public actor RitaRuntimeCore {
         let wt = WorktreeManager(dataDir: config.dataDir)
         self.worktreeManager = wt
         self.workerDispatcher = WorkerDispatcher(store: db, worktreeManager: wt)
-        self.turnSerializer = ParticipantTurnSerializer()
+        let serializer = ParticipantTurnSerializer()
+        self.turnSerializer = serializer
+        self.relayCoordinator = RelayCoordinator(
+            store: db,
+            worktreeManager: wt,
+            turnSerializer: serializer,
+            eventBus: bus
+        )
         self.prober = prober
         self.cliRunner = CLIRunner(prober: prober)
         self.apiBotRunner = APIBotRunner()
         self.codexQuotaFetcher = CodexQuotaFetcher()
         self.antigravityQuotaFetcher = AntigravityQuotaFetcher(prober: prober)
         self.startedAt = Date()
+    }
+
+    // MARK: - Lightweight Relay Workflow
+
+    /// P0-1 / R11: Call at app/server startup to recover any stale `status = 'running'` relays from prior crashes.
+    @discardableResult
+    public func recoverStaleRelays(staleThresholdSeconds: TimeInterval = 120, now: Date = Date()) async throws -> [RelayRunRecord] {
+        try await relayCoordinator.recoverStaleRelays(staleThresholdSeconds: staleThresholdSeconds, now: now)
+    }
+
+    public func latestRelay(threadID: String) async throws -> RelayRunRecord? {
+        try await relayCoordinator.latestRelay(threadID: threadID)
+    }
+
+    public func activeRelay(threadID: String) async throws -> RelayRunRecord? {
+        try await relayCoordinator.activeRelay(threadID: threadID)
+    }
+
+    @discardableResult
+    public func interruptRelay(threadID: String) async throws -> RelayRunRecord? {
+        try await relayCoordinator.interruptRelay(threadID: threadID)
+    }
+
+    public func resumeRelay(
+        threadID: String,
+        humanPrompt: String? = nil,
+        target: RelayResumeTarget = .humanThenPrevious
+    ) async throws -> RelayRunRecord {
+        try await relayCoordinator.resumeRelay(threadID: threadID, humanPrompt: humanPrompt, target: target)
     }
 
     // MARK: - Health

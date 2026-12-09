@@ -23,10 +23,10 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(mode.lowercased(), "wal")
 
         let tables = try await store.tableNames()
-        XCTAssertEqual(tables.count, 14)
+        XCTAssertEqual(tables.count, 15)
         XCTAssertEqual(
             Set(tables),
-            Set(["projects", "threads", "messages", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules"])
+            Set(["projects", "threads", "messages", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules", "relay_runs"])
         )
 
         let project = try await store.createProject(ProjectRecord(name: "Rita", rootPath: "/tmp/rita-demo"))
@@ -156,7 +156,7 @@ final class RitaRuntimeTests: XCTestCase {
         let health = try RitaJSON.makeDecoder().decode(HealthResponse.self, from: data)
         XCTAssertEqual(health.status, "ok")
         XCTAssertEqual(health.dbJournalMode.lowercased(), "wal")
-        XCTAssertEqual(health.dbTableCount, 14)
+        XCTAssertEqual(health.dbTableCount, 15)
     }
 
     func testCLIAndAPISSEParmers() {
@@ -1621,5 +1621,260 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(mainContent, "main change\n", "Conflict preflight must leave main working tree untouched")
 
         try? await core.removeWorktree(repoPath: repoDir.path, worktreePath: worker2.worktreePath, force: true)
+    }
+
+    func testRelayLifecyclePureRulesR1R3R4R6R7R12R15() {
+        // R1: Natural language role parsing & implementer-first ordering
+        let plan = RelayLifecycle.parseIntent(from: "开发登录模块，Claude Code 审阅，Codex 开发")
+        XCTAssertNotNil(plan)
+        XCTAssertEqual(plan?.participants.map(\.engineID), [.codex, .claude])
+        XCTAssertEqual(plan?.participants.first?.isReadOnlyReviewer, false)
+        XCTAssertEqual(plan?.participants.last?.isReadOnlyReviewer, true)
+
+        // R1: Comparison false-positive rejection
+        XCTAssertNil(RelayLifecycle.parseIntent(from: "用 Codex 和 Claude 比较一下哪个好"))
+        XCTAssertNil(RelayLifecycle.parseIntent(from: "@Claude @Codex 各自评价一下这段代码"))
+
+        // R12: Fenced code block `[DONE]` MUST be ignored; real last-line marker MUST be stripped
+        let fencedText = """
+        Here is an example:
+        ```
+        [DONE]
+        ```
+        """
+        let pList = [
+            RelayParticipant(engineID: .codex, role: "开发实现"),
+            RelayParticipant(engineID: .claude, role: "代码审阅", isReadOnlyReviewer: true)
+        ]
+        let fencedParsed = RelayLifecycle.parseSignalAndStrip(from: fencedText, allowedParticipants: pList)
+        XCTAssertEqual(fencedParsed.signal, .none)
+
+        let handoffText = "已完成登录接口。\n[HANDOFF: @claude 审阅本次鉴权改动]"
+        let handoffParsed = RelayLifecycle.parseSignalAndStrip(from: handoffText, allowedParticipants: pList)
+        XCTAssertEqual(handoffParsed.signal, .handoff(targetParticipantKey: "engine:claude", reason: "审阅本次鉴权改动"))
+        XCTAssertEqual(handoffParsed.cleanedText, "已完成登录接口。")
+        XCTAssertFalse(handoffParsed.cleanedText.contains("[HANDOFF:"))
+
+        // R3 + R4: Round handoff & hard maxRounds cap
+        let run1 = RelayRunRecord(
+            threadID: "t1",
+            projectID: "p1",
+            goal: "Login",
+            participants: pList,
+            status: .running,
+            currentRound: 1,
+            maxRounds: 3,
+            activeParticipantKey: "engine:codex",
+            generation: 1
+        )
+        let d1 = RelayLifecycle.decide(
+            run: run1,
+            capturedGeneration: 1,
+            signal: handoffParsed.signal,
+            currentProgressHash: "hash-a",
+            spokenParticipantKeys: ["engine:codex"]
+        )
+        XCTAssertEqual(d1, .dispatch(participantKey: "engine:claude", nextRound: 2, handoffReason: "审阅本次鉴权改动"))
+
+        var runCap = run1
+        runCap.currentRound = 3
+        let dCap = RelayLifecycle.decide(
+            run: runCap,
+            capturedGeneration: 1,
+            signal: handoffParsed.signal,
+            currentProgressHash: "hash-b",
+            spokenParticipantKeys: ["engine:codex", "engine:claude"]
+        )
+        XCTAssertEqual(dCap, .complete(stopReason: .maxRounds))
+
+        // R6: Ping-pong guard after 3 consecutive unchanged progressHash rounds
+        var runStall = run1
+        runStall.currentRound = 2
+        runStall.progressHash = "same-hash"
+        runStall.noProgressStreak = 2
+        let dStall = RelayLifecycle.decide(
+            run: runStall,
+            capturedGeneration: 1,
+            signal: handoffParsed.signal,
+            currentProgressHash: "same-hash",
+            spokenParticipantKeys: ["engine:codex", "engine:claude"]
+        )
+        if case .waitForUser(_, let reason) = dStall {
+            XCTAssertEqual(reason, .pingPongGuard)
+        } else {
+            XCTFail("Expected pingPongGuard waitForUser, got \(dStall)")
+        }
+
+        // R7: Conservative `.none` fallback (1-shot to unspoken teammate on round 1, else implicitStop)
+        let dNone1 = RelayLifecycle.decide(
+            run: run1,
+            capturedGeneration: 1,
+            signal: .none,
+            currentProgressHash: nil,
+            spokenParticipantKeys: ["engine:codex"]
+        )
+        if case .dispatch(let key, let nextRound, _) = dNone1 {
+            XCTAssertEqual(key, "engine:claude")
+            XCTAssertEqual(nextRound, 2)
+        } else {
+            XCTFail("Expected 1-shot dispatch to unspoken teammate")
+        }
+        var run2 = run1
+        run2.currentRound = 2
+        let dNone2 = RelayLifecycle.decide(
+            run: run2,
+            capturedGeneration: 1,
+            signal: .none,
+            currentProgressHash: nil,
+            spokenParticipantKeys: ["engine:codex", "engine:claude"]
+        )
+        XCTAssertEqual(dNone2, .complete(stopReason: .implicitStop))
+
+        // R15: Deterministic next participant after human interrupt
+        let nextAfterHuman = RelayLifecycle.nextParticipantAfterHumanInterrupt(run: run1, target: .humanThenPrevious)
+        XCTAssertEqual(nextAfterHuman?.engineID, .codex)
+    }
+
+    func testRelaySQLiteAndCoordinatorR2R5R9R10R11R13R16() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-relay-\(UUID().uuidString)")
+        let repoDir = dir.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func git(_ args: [String], in cwd: URL) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = cwd
+            p.environment = [
+                "PATH": "/usr/bin:/bin",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null"
+            ]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+        }
+        git(["init", "-b", "main"], in: repoDir)
+        git(["config", "user.email", "test@rita.app"], in: repoDir)
+        git(["config", "user.name", "Rita Test"], in: repoDir)
+        git(["config", "commit.gpgsign", "false"], in: repoDir)
+        git(["config", "core.hooksPath", "/dev/null"], in: repoDir)
+        try "hello\n".write(to: repoDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        git(["add", "."], in: repoDir)
+        git(["commit", "-m", "init"], in: repoDir)
+
+        let cfg = RuntimeConfig(dataDir: dir, dbPath: dir.appendingPathComponent("rita.db").path, socketPath: nil, tcpAddress: nil, authToken: "t")
+        let core = try RitaRuntimeCore(config: cfg)
+        let project = try await core.createProject(CreateProjectRequest(name: "RelayRepo", rootPath: repoDir.path))
+        let thread = try await core.createThread(CreateThreadRequest(projectID: project.id, title: "Relay", engineID: .codex))
+
+        let participants = [
+            RelayParticipant(engineID: .codex, role: "开发实现"),
+            RelayParticipant(apiBotID: "bot_reviewer", displayName: "DeepSeek Reviewer", role: "代码审阅", isReadOnlyReviewer: true)
+        ]
+        let plan = RelayIntentPlan(goal: "Implement & review", participants: participants, maxRounds: 4)
+
+        // R9: beginRelay pins threads.worktree_path ONCE
+        let run = try await core.relayCoordinator.beginRelay(
+            threadID: thread.id,
+            projectID: project.id,
+            repoPath: repoDir.path,
+            plan: plan,
+            createIsolatedWorktree: true
+        )
+        XCTAssertNotNil(run.worktreePath)
+        let updatedThread = try await core.store.listThreads(projectID: project.id).first(where: { $0.id == thread.id })
+        XCTAssertEqual(updatedThread?.worktreePath, run.worktreePath)
+
+        // R2: Second `status = 'running'` relay on same thread MUST fail unique index
+        do {
+            _ = try await core.store.createRelayRun(
+                RelayRunRecord(threadID: thread.id, projectID: project.id, goal: "Dup", participants: participants, status: .running)
+            )
+            XCTFail("Expected UNIQUE constraint failure on ux_active_relay_per_thread")
+        } catch {
+            // Expected
+        }
+
+        // R10: Per-round timeout transitions to waiting_user + releases active lock
+        let timeoutRes = try await core.relayCoordinator.executeSerializedRound(
+            runID: run.id,
+            threadID: thread.id,
+            roundTimeoutSeconds: 0.08,
+            spokenParticipantKeys: []
+        ) { _, _ in
+            try await Task.sleep(nanoseconds: 500_000_000)
+            return "too late"
+        }
+        XCTAssertEqual(timeoutRes.run.status, .waitingUser)
+        XCTAssertEqual(timeoutRes.run.stopReason, .timedOut)
+
+        // R15: Resume with human prompt does NOT consume maxRounds (currentRound stays 1)
+        let resumed = try await core.resumeRelay(threadID: thread.id, humanPrompt: "请用简洁实现", target: .humanThenPrevious)
+        XCTAssertEqual(resumed.status, .running)
+        XCTAssertEqual(resumed.currentRound, 1)
+
+        // R16 + R5: Human interrupt while executing discards stale output & bumps generation
+        let interruptedRes = try await core.relayCoordinator.executeSerializedRound(
+            runID: resumed.id,
+            threadID: thread.id,
+            roundTimeoutSeconds: 5,
+            spokenParticipantKeys: []
+        ) { _, _ in
+            _ = try await core.interruptRelay(threadID: thread.id)
+            return "stale reply\n[HANDOFF: @claude 审阅]"
+        }
+        XCTAssertEqual(interruptedRes.action, .discardStale)
+
+        // R11: Startup stale recovery aborts stale `running` rows and inserts system message
+        let staleRun = RelayRunRecord(
+            threadID: thread.id,
+            projectID: project.id,
+            goal: "Crashed relay",
+            participants: participants,
+            status: .running,
+            currentRound: 2,
+            heartbeatAt: Date().addingTimeInterval(-300)
+        )
+        _ = try await core.store.createRelayRun(staleRun)
+        let recovered = try await core.recoverStaleRelays(staleThresholdSeconds: 120)
+        XCTAssertEqual(recovered.count, 1)
+        XCTAssertEqual(recovered.first?.status, .aborted)
+        XCTAssertEqual(recovered.first?.stopReason, .staleRecovered)
+        let msgs = try await core.listMessages(threadID: thread.id)
+        XCTAssertTrue(msgs.contains(where: { $0.role == .system && $0.content.contains("异常中断") }))
+
+        // R13: Dirty main working tree MUST be refused cleanly with NO MERGE_HEAD
+        if let wt = run.worktreePath, let br = run.branchName {
+            let wtURL = URL(fileURLWithPath: wt)
+            try "relay feature\n".write(to: wtURL.appendingPathComponent("relay_out.txt"), atomically: true, encoding: .utf8)
+            git(["add", "relay_out.txt"], in: wtURL)
+            git(["commit", "-m", "relay work"], in: wtURL)
+
+            // Dirty main repo with uncommitted edit
+            try "uncommitted local edit\n".write(to: repoDir.appendingPathComponent("dirty.txt"), atomically: true, encoding: .utf8)
+            let dirtyMerge = try await core.mergeIsolatedWorker(
+                projectID: project.id,
+                worktreePath: wt,
+                branchName: br,
+                removeAfterMerge: true
+            )
+            XCTAssertFalse(dirtyMerge.merged)
+            XCTAssertNotNil(dirtyMerge.conflictSummary)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent(".git/MERGE_HEAD").path))
+
+            // Clean main repo -> merge succeeds cleanly
+            try FileManager.default.removeItem(at: repoDir.appendingPathComponent("dirty.txt"))
+            let cleanMerge = try await core.mergeIsolatedWorker(
+                projectID: project.id,
+                worktreePath: wt,
+                branchName: br,
+                removeAfterMerge: true
+            )
+            XCTAssertTrue(cleanMerge.merged)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("relay_out.txt").path))
+        }
     }
 }

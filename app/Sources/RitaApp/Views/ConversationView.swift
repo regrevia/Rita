@@ -10,10 +10,7 @@ import RitaProtocol
 struct ConversationView: View {
     @Bindable var store: AppStore
     @FocusState private var composerFocused: Bool
-    @State private var showModelPopover = false
     @State private var showInvitePopover = false
-    @State private var showCustomModelSheet = false
-    @State private var customModelDraft = ""
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -23,6 +20,11 @@ struct ConversationView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 22) {
+                        if let relay = store.currentThreadRelay,
+                           relay.status == .running || relay.status == .waitingUser || (relay.status == .done && relay.worktreePath != nil) {
+                            relayStatusStrip(relay)
+                        }
+
                         if let threadID = store.selectedThreadID,
                            let thread = store.threads.first(where: { $0.id == threadID }),
                            !store.isDirectBotThread(thread) {
@@ -366,141 +368,71 @@ struct ConversationView: View {
                     .ritaGlassCapsule(interactive: true)
                     .help(L10n.t("composer.mention_help"))
 
-                    // Unified Liquid Glass Model Picker Popover
-                    Button {
-                        showModelPopover.toggle()
-                    } label: {
-                        HStack(spacing: RitaTokens.Space.xs) {
-                            Text(store.activeModel ?? store.discoveredDefaultModelForActiveTarget ?? L10n.t("composer.model_default"))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.secondary.opacity(0.8))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .ritaGlassCapsule(interactive: true)
-                    .help(L10n.t("composer.model_pref"))
-                    .popover(isPresented: $showModelPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
-                        RitaMenuList(width: 264) {
-                            RitaMenuSectionHeader(L10n.t("composer.model_pref"))
-                            RitaMenuRow(
-                                title: L10n.t("composer.follow_default"),
-                                isSelected: store.activeModel == nil,
-                                action: {
-                                    showModelPopover = false
-                                    Task { await store.setActiveModel(nil) }
-                                },
-                                leading: { EmptyView() },
-                                trailing: {
-                                    if let defModel = store.discoveredDefaultModelForActiveTarget {
-                                        Text(defModel)
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                            )
-
-                            if !store.discoveredModelsForActiveTarget.isEmpty {
-                                RitaMenuDivider()
-                                ForEach(store.discoveredModelsForActiveTarget) { model in
-                                    let rowTitle = model.displayName ?? model.id
-                                    RitaMenuRow(
-                                        title: rowTitle,
-                                        isSelected: store.activeModel == model.id,
-                                        action: {
-                                            showModelPopover = false
-                                            Task { await store.setActiveModel(model.id) }
-                                        },
-                                        leading: { EmptyView() },
-                                        trailing: {
-                                            if let firstEffort = model.reasoningEfforts.last, !firstEffort.isEmpty {
-                                                Text(firstEffort)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.tertiary)
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-
-                            RitaMenuDivider()
-
-                            RitaMenuRow(title: L10n.t("composer.custom_model")) {
-                                showModelPopover = false
-                                customModelDraft = store.activeModel ?? ""
-                                showCustomModelSheet = true
-                            } leading: {
-                                RitaSymbolIcon("slider.horizontal.3", slotSize: RitaTokens.Icon.sm)
-                            }
-                        }
-                    }
-
-                    // Compact Git Ground-Truth Context Toggle (Synced with Web)
-                    Button {
-                        store.includeGitContext.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(L10n.pick("Git 状态", "Git Context"))
-                                .font(.caption.weight(store.includeGitContext ? .semibold : .regular))
-                        }
-                        .foregroundStyle(store.includeGitContext ? .primary : .secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .ritaGlassCapsule(interactive: true)
-                    .help(L10n.pick("发送时附带当前工作区 Git 状态与 Diff 统计", "Attach current workspace Git status & diff summary"))
-
                     Spacer()
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .ritaGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false, elevated: true)
-            .sheet(isPresented: $showCustomModelSheet) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(L10n.t("composer.custom_model_title"))
-                        .font(.headline)
+        }
+    }
 
-                    TextField(L10n.pick("模型 ID（留空则跟随 CLI 默认）", "Model ID (leave blank for CLI default)"), text: $customModelDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            Task {
-                                await store.setActiveModel(customModelDraft)
-                                showCustomModelSheet = false
-                            }
-                        }
+    private func relayStatusStrip(_ relay: RelayRunRecord) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                if relay.status == .running {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Circle()
+                        .fill(relay.status == .done ? RitaPalette.statusReady : RitaPalette.statusWarning)
+                        .frame(width: 7, height: 7)
+                }
 
-                    HStack {
-                        Spacer()
-                        Button(L10n.t("sidebar.cancel")) {
-                            showCustomModelSheet = false
+                HStack(spacing: 6) {
+                    ForEach(Array(relay.participants.enumerated()), id: \.element.id) { index, p in
+                        if index > 0 {
+                            Text("→")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
                         }
-                        .keyboardShortcut(.cancelAction)
-
-                        Button(L10n.t("sidebar.save")) {
-                            Task {
-                                await store.setActiveModel(customModelDraft)
-                                showCustomModelSheet = false
-                            }
-                        }
-                        .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.borderedProminent)
+                        let isActive = (relay.status == .running && relay.activeParticipantKey == p.participantKey)
+                        Text(p.displayName)
+                            .font(.caption.weight(isActive ? .semibold : .regular))
+                            .foregroundStyle(isActive ? .primary : .secondary)
                     }
                 }
-                .padding(18)
-                .frame(width: 340)
+
+                Text(L10n.pick("第 \(relay.currentRound) 轮（共 \(relay.maxRounds) 轮上限）", "Round \(relay.currentRound) of \(relay.maxRounds)"))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: 8)
+
+                if relay.status == .running {
+                    Button(L10n.pick("暂停", "Pause")) {
+                        Task { await store.pauseCurrentRelay() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                } else if relay.worktreePath != nil, relay.branchName != nil {
+                    Button(L10n.pick("预检并合回主分支", "Preflight & Merge")) {
+                        Task { await store.mergeCurrentRelayWorktree() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+            }
+
+            if let mergeMsg = store.relayMergeStatusMessage {
+                Text(mergeMsg)
+                    .font(.caption)
+                    .foregroundStyle(store.relayMergeIsError ? RitaPalette.statusError : .secondary)
             }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .ritaGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous), interactive: false, elevated: false)
     }
 
     private func pickAttachments() {
@@ -538,6 +470,12 @@ private struct MessageRowView: View {
         Group {
             if message.role == .user {
                 userBubbleRow
+            } else if message.role == .system {
+                Text(message.content)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 8)
+                    .padding(.vertical, 2)
             } else {
                 assistantEditorialRow
             }

@@ -239,6 +239,30 @@ public actor SQLiteStore {
             last_run_at TEXT,
             next_run_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS relay_runs (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            goal TEXT NOT NULL,
+            participants_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            current_round INTEGER NOT NULL DEFAULT 0,
+            max_rounds INTEGER NOT NULL DEFAULT 6,
+            active_participant_key TEXT,
+            worktree_path TEXT,
+            branch_name TEXT,
+            generation INTEGER NOT NULL DEFAULT 1,
+            progress_hash TEXT,
+            no_progress_streak INTEGER NOT NULL DEFAULT 0,
+            last_handoff_reason TEXT,
+            stop_reason TEXT,
+            heartbeat_at TEXT NOT NULL,
+            round_deadline_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_active_relay_per_thread
+            ON relay_runs(thread_id) WHERE status = 'running';
         """
         try exec(db, sql: schemaSQL)
 
@@ -2412,6 +2436,252 @@ public actor SQLiteStore {
             sqlite3_free(errMsg)
             throw SQLiteStoreError.executeFailed(msg)
         }
+    }
+
+    // MARK: - Lightweight Relay Runs (v5)
+
+    /// Pins `threads.worktree_path` once at relay start so `SessionLifecycle` drifts at most once
+    /// on Round 1 and stays stable for all subsequent rounds (R9).
+    public func setThreadWorktreePath(threadID: String, worktreePath: String?) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = "UPDATE threads SET worktree_path = ?, updated_at = ? WHERE id = ?;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindOptionalText(stmt, 1, worktreePath)
+        bindText(stmt, 2, formatDate(Date()))
+        bindText(stmt, 3, threadID)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw SQLiteStoreError.stepFailed(lastError(db))
+        }
+    }
+
+    public func createRelayRun(_ run: RelayRunRecord) throws -> RelayRunRecord {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        INSERT INTO relay_runs (
+            id, thread_id, project_id, goal, participants_json, status,
+            current_round, max_rounds, active_participant_key, worktree_path, branch_name,
+            generation, progress_hash, no_progress_streak, last_handoff_reason, stop_reason,
+            heartbeat_at, round_deadline_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        let participantsJSON = (try? String(data: JSONEncoder().encode(run.participants), encoding: .utf8)) ?? "[]"
+        bindText(stmt, 1, run.id)
+        bindText(stmt, 2, run.threadID)
+        bindText(stmt, 3, run.projectID)
+        bindText(stmt, 4, run.goal)
+        bindText(stmt, 5, participantsJSON)
+        bindText(stmt, 6, run.status.rawValue)
+        sqlite3_bind_int(stmt, 7, Int32(run.currentRound))
+        sqlite3_bind_int(stmt, 8, Int32(run.maxRounds))
+        bindOptionalText(stmt, 9, run.activeParticipantKey)
+        bindOptionalText(stmt, 10, run.worktreePath)
+        bindOptionalText(stmt, 11, run.branchName)
+        sqlite3_bind_int(stmt, 12, Int32(run.generation))
+        bindOptionalText(stmt, 13, run.progressHash)
+        sqlite3_bind_int(stmt, 14, Int32(run.noProgressStreak))
+        bindOptionalText(stmt, 15, run.lastHandoffReason)
+        bindOptionalText(stmt, 16, run.stopReason?.rawValue)
+        bindText(stmt, 17, formatDate(run.heartbeatAt))
+        bindOptionalText(stmt, 18, run.roundDeadlineAt.map { formatDate($0) })
+        bindText(stmt, 19, formatDate(run.createdAt))
+        bindText(stmt, 20, formatDate(run.updatedAt))
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw SQLiteStoreError.stepFailed(lastError(db))
+        }
+        return run
+    }
+
+    public func updateRelayRun(_ run: RelayRunRecord) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        UPDATE relay_runs SET
+            status = ?, current_round = ?, active_participant_key = ?,
+            worktree_path = ?, branch_name = ?, generation = ?,
+            progress_hash = ?, no_progress_streak = ?, last_handoff_reason = ?,
+            stop_reason = ?, heartbeat_at = ?, round_deadline_at = ?, updated_at = ?
+        WHERE id = ?;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindText(stmt, 1, run.status.rawValue)
+        sqlite3_bind_int(stmt, 2, Int32(run.currentRound))
+        bindOptionalText(stmt, 3, run.activeParticipantKey)
+        bindOptionalText(stmt, 4, run.worktreePath)
+        bindOptionalText(stmt, 5, run.branchName)
+        sqlite3_bind_int(stmt, 6, Int32(run.generation))
+        bindOptionalText(stmt, 7, run.progressHash)
+        sqlite3_bind_int(stmt, 8, Int32(run.noProgressStreak))
+        bindOptionalText(stmt, 9, run.lastHandoffReason)
+        bindOptionalText(stmt, 10, run.stopReason?.rawValue)
+        bindText(stmt, 11, formatDate(run.heartbeatAt))
+        bindOptionalText(stmt, 12, run.roundDeadlineAt.map { formatDate($0) })
+        bindText(stmt, 13, formatDate(Date()))
+        bindText(stmt, 14, run.id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw SQLiteStoreError.stepFailed(lastError(db))
+        }
+    }
+
+    public func getActiveRelayRun(threadID: String) throws -> RelayRunRecord? {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        SELECT id, thread_id, project_id, goal, participants_json, status,
+               current_round, max_rounds, active_participant_key, worktree_path, branch_name,
+               generation, progress_hash, no_progress_streak, last_handoff_reason, stop_reason,
+               heartbeat_at, round_deadline_at, created_at, updated_at
+        FROM relay_runs
+        WHERE thread_id = ? AND status = 'running'
+        LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindText(stmt, 1, threadID)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return decodeRelayRow(stmt)
+    }
+
+    public func getLatestRelayRun(threadID: String) throws -> RelayRunRecord? {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        SELECT id, thread_id, project_id, goal, participants_json, status,
+               current_round, max_rounds, active_participant_key, worktree_path, branch_name,
+               generation, progress_hash, no_progress_streak, last_handoff_reason, stop_reason,
+               heartbeat_at, round_deadline_at, created_at, updated_at
+        FROM relay_runs
+        WHERE thread_id = ?
+        ORDER BY updated_at DESC
+        LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindText(stmt, 1, threadID)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return decodeRelayRow(stmt)
+    }
+
+    /// P0-3 / R5: Atomically increments `generation` and transitions an active relay to `waiting_user`
+    /// with `stop_reason = 'human_interrupt'`, releasing the `status = 'running'` unique index.
+    @discardableResult
+    public func interruptActiveRelay(threadID: String, now: Date = Date()) throws -> RelayRunRecord? {
+        guard var active = try getActiveRelayRun(threadID: threadID) else { return nil }
+        active.generation += 1
+        active.status = .waitingUser
+        active.stopReason = .humanInterrupt
+        active.heartbeatAt = now
+        active.updatedAt = now
+        try updateRelayRun(active)
+        return active
+    }
+
+    /// P0-1 / R11: Scans for stale `status = 'running'` relay rows whose `heartbeat_at` is older than
+    /// `staleThresholdSeconds` (default 120s), transitions them to `aborted` (`stale_recovered`),
+    /// releases the unique active index, and appends a system notice message to each affected thread.
+    @discardableResult
+    public func recoverStaleRelayRuns(staleThresholdSeconds: TimeInterval = 120, now: Date = Date()) throws -> [RelayRunRecord] {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        SELECT id, thread_id, project_id, goal, participants_json, status,
+               current_round, max_rounds, active_participant_key, worktree_path, branch_name,
+               generation, progress_hash, no_progress_streak, last_handoff_reason, stop_reason,
+               heartbeat_at, round_deadline_at, created_at, updated_at
+        FROM relay_runs
+        WHERE status = 'running';
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        var staleRuns: [RelayRunRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let run = decodeRelayRow(stmt),
+               now.timeIntervalSince(run.heartbeatAt) >= staleThresholdSeconds {
+                staleRuns.append(run)
+            }
+        }
+        var recovered: [RelayRunRecord] = []
+        for var run in staleRuns {
+            run.status = .aborted
+            run.stopReason = .staleRecovered
+            run.generation += 1
+            run.updatedAt = now
+            try updateRelayRun(run)
+            let notice = MessageRecord(
+                threadID: run.threadID,
+                role: .system,
+                content: "检测到上次多 Agent 接力（第 \(run.currentRound)/\(run.maxRounds) 轮）异常中断，已自动恢复并释放接力锁。"
+            )
+            _ = try? insertMessage(notice)
+            recovered.append(run)
+        }
+        return recovered
+    }
+
+    private func decodeRelayRow(_ stmt: OpaquePointer?) -> RelayRunRecord? {
+        guard let id = columnText(stmt, 0),
+              let threadID = columnText(stmt, 1),
+              let projectID = columnText(stmt, 2),
+              let goal = columnText(stmt, 3),
+              let participantsJSON = columnText(stmt, 4),
+              let statusRaw = columnText(stmt, 5),
+              let status = RelayStatus(rawValue: statusRaw) else {
+            return nil
+        }
+        let participants = (try? JSONDecoder().decode([RelayParticipant].self, from: Data(participantsJSON.utf8))) ?? []
+        let currentRound = Int(sqlite3_column_int(stmt, 6))
+        let maxRounds = Int(sqlite3_column_int(stmt, 7))
+        let activeKey = columnText(stmt, 8)
+        let wtPath = columnText(stmt, 9)
+        let branch = columnText(stmt, 10)
+        let generation = Int(sqlite3_column_int(stmt, 11))
+        let progressHash = columnText(stmt, 12)
+        let noProgressStreak = Int(sqlite3_column_int(stmt, 13))
+        let lastHandoff = columnText(stmt, 14)
+        let stopReason = columnText(stmt, 15).flatMap { RelayStopReason(rawValue: $0) }
+        let heartbeatAt = columnText(stmt, 16).map { parseDate($0) } ?? Date()
+        let roundDeadlineAt = columnText(stmt, 17).map { parseDate($0) }
+        let createdAt = columnText(stmt, 18).map { parseDate($0) } ?? Date()
+        let updatedAt = columnText(stmt, 19).map { parseDate($0) } ?? Date()
+        return RelayRunRecord(
+            id: id,
+            threadID: threadID,
+            projectID: projectID,
+            goal: goal,
+            participants: participants,
+            status: status,
+            currentRound: currentRound,
+            maxRounds: maxRounds,
+            activeParticipantKey: activeKey,
+            worktreePath: wtPath,
+            branchName: branch,
+            generation: generation,
+            progressHash: progressHash,
+            noProgressStreak: noProgressStreak,
+            lastHandoffReason: lastHandoff,
+            stopReason: stopReason,
+            heartbeatAt: heartbeatAt,
+            roundDeadlineAt: roundDeadlineAt,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
     }
 
     private func lastError(_ db: OpaquePointer) -> String {

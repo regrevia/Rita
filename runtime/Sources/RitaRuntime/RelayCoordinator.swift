@@ -1,0 +1,324 @@
+import Foundation
+import RitaProtocol
+
+/// Coordinates Lightweight Relay Workflows across multiple local CLI engines & API Bots:
+/// - Single authoritative state in SQLite (`relay_runs`) with partial unique index (`status = 'running'`)
+/// - Relay-scoped serialization via `ParticipantTurnSerializer` covering BOTH CLI engines and API Bots (R16)
+/// - Pins `threads.worktree_path` ONCE at relay start so `SessionLifecycle` stays stable across rounds (R9)
+/// - Per-round wall-clock deadline + heartbeat refresh + startup stale recovery (P0-1 / R10 / R11)
+/// - Instant human interrupt (`generation += 1` + task cancellation) & deterministic resume without consuming `maxRounds` (P0-3 / R5 / R15)
+public actor RelayCoordinator {
+    private let store: SQLiteStore
+    private let worktreeManager: WorktreeManager
+    private let turnSerializer: ParticipantTurnSerializer
+    private let eventBus: EventBus
+
+    /// Active in-flight Swift tasks keyed by `threadID` so human interrupt immediately cancels the running subprocess.
+    private var activeTasks: [String: Task<Void, Never>] = [:]
+
+    public init(
+        store: SQLiteStore,
+        worktreeManager: WorktreeManager,
+        turnSerializer: ParticipantTurnSerializer,
+        eventBus: EventBus
+    ) {
+        self.store = store
+        self.worktreeManager = worktreeManager
+        self.turnSerializer = turnSerializer
+        self.eventBus = eventBus
+    }
+
+    /// P0-1 / R11: Called at runtime bootstrap to recover any `status = 'running'` rows left by a prior crash.
+    @discardableResult
+    public func recoverStaleRelays(staleThresholdSeconds: TimeInterval = 120, now: Date = Date()) async throws -> [RelayRunRecord] {
+        let recovered = try await store.recoverStaleRelayRuns(staleThresholdSeconds: staleThresholdSeconds, now: now)
+        for run in recovered {
+            await publishRelayEvent(run)
+        }
+        return recovered
+    }
+
+    public func activeRelay(threadID: String) async throws -> RelayRunRecord? {
+        try await store.getActiveRelayRun(threadID: threadID)
+    }
+
+    public func latestRelay(threadID: String) async throws -> RelayRunRecord? {
+        try await store.getLatestRelayRun(threadID: threadID)
+    }
+
+    /// Starts a new relay run in `threadID`, pinning a single shared worktree on `threads.worktree_path`
+    /// if the project is a git repository and the thread does not already have a pinned worktree (R9).
+    public func beginRelay(
+        threadID: String,
+        projectID: String,
+        repoPath: String?,
+        plan: RelayIntentPlan,
+        createIsolatedWorktree: Bool = true
+    ) async throws -> RelayRunRecord {
+        var pinnedWorktree: String? = nil
+        var pinnedBranch: String? = nil
+
+        if let thread = try await store.listThreads(projectID: projectID).first(where: { $0.id == threadID }),
+           let existingWT = thread.worktreePath,
+           !existingWT.isEmpty,
+           FileManager.default.fileExists(atPath: existingWT) {
+            // Reuse already-pinned thread worktree (R9: never create a second worktree)
+            pinnedWorktree = existingWT
+        } else if createIsolatedWorktree, let repoPath, FileManager.default.fileExists(atPath: "\(repoPath)/.git") {
+            let wtID = "relay-\(UUID().uuidString.prefix(8).lowercased())"
+            if let info = try? worktreeManager.createWorktree(repoPath: repoPath, threadID: wtID) {
+                pinnedWorktree = info.path
+                pinnedBranch = info.branch
+                try await store.setThreadWorktreePath(threadID: threadID, worktreePath: info.path)
+            }
+        }
+
+        let initialHash = pinnedWorktree.map { worktreeManager.computeProgressHash(in: $0) }
+        let now = Date()
+        let run = RelayRunRecord(
+            threadID: threadID,
+            projectID: projectID,
+            goal: plan.goal,
+            participants: plan.participants,
+            status: .running,
+            currentRound: 1,
+            maxRounds: plan.maxRounds,
+            activeParticipantKey: plan.participants.first?.participantKey,
+            worktreePath: pinnedWorktree,
+            branchName: pinnedBranch,
+            generation: 1,
+            progressHash: initialHash,
+            noProgressStreak: 0,
+            lastHandoffReason: nil,
+            stopReason: nil,
+            heartbeatAt: now,
+            roundDeadlineAt: now.addingTimeInterval(180),
+            createdAt: now,
+            updatedAt: now
+        )
+        let saved = try await store.createRelayRun(run)
+        await publishRelayEvent(saved)
+        return saved
+    }
+
+    /// Executes a single relay turn serialized under `"relay:\(run.id)"` (protects BOTH CLI engines & API Bots — R16),
+    /// enforces per-round timeout (R10), parses & strips protocol markers (R12), updates `progressHash` (R6),
+    /// and returns the next deterministic `RelayNextAction`.
+    public func executeSerializedRound(
+        runID: String,
+        threadID: String,
+        roundTimeoutSeconds: TimeInterval = 180,
+        spokenParticipantKeys: Set<String>,
+        runner: @escaping @Sendable (RelayRunRecord, RelayParticipant) async throws -> String
+    ) async throws -> (run: RelayRunRecord, cleanedOutput: String, action: RelayNextAction) {
+        return try await turnSerializer.withLock(key: "relay:\(runID)") { [store, worktreeManager] in
+            guard var current = try await store.getActiveRelayRun(threadID: threadID),
+                  current.id == runID,
+                  let participant = current.activeParticipant else {
+                throw NSError(domain: "RitaRelay", code: 409, userInfo: [NSLocalizedDescriptionKey: "接力已结束或被中断"])
+            }
+
+            let capturedGeneration = current.generation
+            let roundStart = Date()
+            current.heartbeatAt = roundStart
+            current.roundDeadlineAt = roundStart.addingTimeInterval(roundTimeoutSeconds)
+            try await store.updateRelayRun(current)
+            await self.publishRelayEvent(current)
+
+            // Execute round with wall-clock deadline (R10)
+            let runSnapshot = current
+            let rawOutput: String
+            do {
+                rawOutput = try await withThrowingTaskGroup(of: String.self) { group in
+                    group.addTask {
+                        try await runner(runSnapshot, participant)
+                    }
+                    group.addTask {
+                        try await Task.sleep(nanoseconds: UInt64(max(0.05, roundTimeoutSeconds) * 1_000_000_000))
+                        throw NSError(domain: "RitaRelay", code: 408, userInfo: [NSLocalizedDescriptionKey: "本轮接力超时（超过 \(Int(roundTimeoutSeconds))s）"])
+                    }
+                    guard let first = try await group.next() else {
+                        throw NSError(domain: "RitaRelay", code: 500, userInfo: [NSLocalizedDescriptionKey: "接力轮次未返回结果"])
+                    }
+                    group.cancelAll()
+                    return first
+                }
+            } catch {
+                // Re-read to see if human interrupted while running
+                let latest = try await store.getLatestRelayRun(threadID: threadID) ?? current
+                if latest.generation != capturedGeneration || latest.status != .running {
+                    return (latest, "", .discardStale)
+                }
+                var timedOutRun = latest
+                let isTimeout = (error as NSError).code == 408
+                timedOutRun.status = .waitingUser
+                timedOutRun.stopReason = isTimeout ? .timedOut : .engineError
+                timedOutRun.generation += 1
+                timedOutRun.updatedAt = Date()
+                try await store.updateRelayRun(timedOutRun)
+                await self.publishRelayEvent(timedOutRun)
+                return (
+                    timedOutRun,
+                    "",
+                    .waitForUser(question: error.localizedDescription, stopReason: timedOutRun.stopReason ?? .engineError)
+                )
+            }
+
+            // Re-read authoritative row after slow execution for Freshness Check (R5)
+            guard var fresh = try await store.getLatestRelayRun(threadID: threadID), fresh.id == runID else {
+                return (current, "", .discardStale)
+            }
+
+            let (signal, cleaned) = RelayLifecycle.parseSignalAndStrip(
+                from: rawOutput,
+                allowedParticipants: fresh.participants
+            )
+
+            let nextHash = fresh.worktreePath.map { worktreeManager.computeProgressHash(in: $0) }
+            var spoken = spokenParticipantKeys
+            spoken.insert(participant.participantKey)
+
+            let action = RelayLifecycle.decide(
+                run: fresh,
+                capturedGeneration: capturedGeneration,
+                signal: signal,
+                currentProgressHash: nextHash,
+                spokenParticipantKeys: spoken
+            )
+
+            let now = Date()
+            fresh.heartbeatAt = now
+            fresh.updatedAt = now
+            if let nextHash {
+                if fresh.progressHash == nextHash {
+                    fresh.noProgressStreak += 1
+                } else {
+                    fresh.progressHash = nextHash
+                    fresh.noProgressStreak = 0
+                }
+            }
+
+            switch action {
+            case .discardStale:
+                return (fresh, "", .discardStale)
+            case .dispatch(let nextKey, let nextRound, let reason):
+                fresh.activeParticipantKey = nextKey
+                fresh.currentRound = nextRound
+                fresh.lastHandoffReason = reason
+                fresh.roundDeadlineAt = now.addingTimeInterval(roundTimeoutSeconds)
+                try await store.updateRelayRun(fresh)
+                await self.publishRelayEvent(fresh)
+            case .waitForUser(let question, let stopReason):
+                fresh.status = .waitingUser
+                fresh.stopReason = stopReason
+                fresh.lastHandoffReason = question
+                try await store.updateRelayRun(fresh)
+                _ = try? await store.createNeedsYouItem(
+                    NeedsYouItem(
+                        threadID: threadID,
+                        title: "接力需要你确认",
+                        question: question
+                    )
+                )
+                await self.publishRelayEvent(fresh)
+            case .complete(let stopReason):
+                fresh.status = .done
+                fresh.stopReason = stopReason
+                // Lazy cleanup: if worktree has zero changes (pure discussion), clean it quietly
+                if let wt = fresh.worktreePath,
+                   worktreeManager.isWorkingTreeClean(in: wt),
+                   let project = try? await store.listProjects().first(where: { $0.id == fresh.projectID }) {
+                    try? worktreeManager.removeWorktree(repoPath: project.rootPath, worktreePath: wt, force: true)
+                    try? await store.setThreadWorktreePath(threadID: threadID, worktreePath: nil)
+                    fresh.worktreePath = nil
+                    fresh.branchName = nil
+                }
+                try await store.updateRelayRun(fresh)
+                await self.publishRelayEvent(fresh)
+            }
+
+            return (fresh, cleaned, action)
+        }
+    }
+
+    /// P0-3 / R5: Human chime-in or pause button immediately cancels the active task & bumps `generation += 1`.
+    @discardableResult
+    public func interruptRelay(threadID: String) async throws -> RelayRunRecord? {
+        if let task = activeTasks.removeValue(forKey: threadID) {
+            task.cancel()
+        }
+        guard let paused = try await store.interruptActiveRelay(threadID: threadID) else {
+            return nil
+        }
+        await publishRelayEvent(paused)
+        return paused
+    }
+
+    /// P0-3 / R15: Resumes a waiting relay after human chime-in without consuming `maxRounds`,
+    /// deterministically selecting the next participant via `RelayResumeTarget`.
+    public func resumeRelay(
+        threadID: String,
+        humanPrompt: String?,
+        target: RelayResumeTarget = .humanThenPrevious
+    ) async throws -> RelayRunRecord {
+        guard var latest = try await store.getLatestRelayRun(threadID: threadID) else {
+            throw NSError(domain: "RitaRelay", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前会话没有可恢复的接力"])
+        }
+        if let prompt = humanPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+            _ = try await store.insertMessage(
+                MessageRecord(threadID: threadID, role: .user, content: prompt)
+            )
+        }
+        let nextParticipant = RelayLifecycle.nextParticipantAfterHumanInterrupt(run: latest, target: target)
+        latest.status = .running
+        latest.stopReason = nil
+        latest.activeParticipantKey = nextParticipant?.participantKey ?? latest.participants.first?.participantKey
+        latest.generation += 1
+        latest.heartbeatAt = Date()
+        latest.roundDeadlineAt = Date().addingTimeInterval(180)
+        latest.updatedAt = Date()
+        // Notice: `currentRound` is NOT incremented for the human round (R15)!
+        try await store.updateRelayRun(latest)
+        await publishRelayEvent(latest)
+        return latest
+    }
+
+    public func registerActiveTask(_ task: Task<Void, Never>, for threadID: String) {
+        activeTasks[threadID]?.cancel()
+        activeTasks[threadID] = task
+    }
+
+    public func clearActiveTask(for threadID: String) {
+        activeTasks.removeValue(forKey: threadID)
+    }
+
+    private func publishRelayEvent(_ run: RelayRunRecord) async {
+        var payload: [String: JSONValue] = [
+            "relay_id": .string(run.id),
+            "thread_id": .string(run.threadID),
+            "status": .string(run.status.rawValue),
+            "current_round": .int(Int64(run.currentRound)),
+            "max_rounds": .int(Int64(run.maxRounds)),
+            "generation": .int(Int64(run.generation))
+        ]
+        if let active = run.activeParticipantKey {
+            payload["active_participant_key"] = .string(active)
+        }
+        if let activeName = run.activeParticipant?.displayName {
+            payload["active_display_name"] = .string(activeName)
+        }
+        if let reason = run.lastHandoffReason {
+            payload["handoff_reason"] = .string(reason)
+        }
+        if let stop = run.stopReason {
+            payload["stop_reason"] = .string(stop.rawValue)
+        }
+        if let wt = run.worktreePath {
+            payload["worktree_path"] = .string(wt)
+        }
+        if let br = run.branchName {
+            payload["branch_name"] = .string(br)
+        }
+        await eventBus.publish(topic: .relayUpdated, threadID: run.threadID, payload: .object(payload))
+    }
+}

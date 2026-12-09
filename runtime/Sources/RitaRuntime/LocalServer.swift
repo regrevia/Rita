@@ -553,6 +553,45 @@ public final class LocalServer: @unchecked Sendable {
                 )
                 sendEncodable(fd: fd, status: res.merged ? 200 : 409, statusText: res.merged ? "OK" : "Conflict", value: res)
 
+            case ("GET", "/v1/relay"):
+                guard let threadID = request.queryItems["thread_id"], !threadID.isEmpty else {
+                    sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "missing_thread_id"])
+                    return
+                }
+                if let rec = try await core.latestRelay(threadID: threadID) {
+                    sendEncodable(fd: fd, status: 200, statusText: "OK", value: rec)
+                } else {
+                    sendRawResponse(fd: fd, status: 200, statusText: "OK", body: Data("null".utf8))
+                }
+
+            case ("POST", "/v1/relay/pause"):
+                struct PauseReq: Decodable {
+                    let threadID: String
+                    enum CodingKeys: String, CodingKey { case threadID = "thread_id" }
+                }
+                let req = try RitaJSON.makeDecoder().decode(PauseReq.self, from: request.body)
+                if let paused = try await core.interruptRelay(threadID: req.threadID) {
+                    sendEncodable(fd: fd, status: 200, statusText: "OK", value: paused)
+                } else {
+                    sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["paused": "false"])
+                }
+
+            case ("POST", "/v1/relay/resume"):
+                struct ResumeReq: Decodable {
+                    let threadID: String
+                    let prompt: String?
+                    let targetEngineID: EngineID?
+                    enum CodingKeys: String, CodingKey {
+                        case threadID = "thread_id"
+                        case prompt
+                        case targetEngineID = "target_engine_id"
+                    }
+                }
+                let req = try RitaJSON.makeDecoder().decode(ResumeReq.self, from: request.body)
+                let target: RelayResumeTarget = req.targetEngineID.map { .specific($0) } ?? .humanThenPrevious
+                let resumed = try await core.resumeRelay(threadID: req.threadID, humanPrompt: req.prompt, target: target)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: resumed)
+
             case ("GET", "/v1/session-info"):
                 guard let threadID = request.queryItems["thread_id"], !threadID.isEmpty,
                       let participantKey = request.queryItems["participant_key"], !participantKey.isEmpty else {
