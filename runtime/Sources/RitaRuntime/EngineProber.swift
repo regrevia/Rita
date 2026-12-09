@@ -59,6 +59,7 @@ public struct EngineProber: Sendable {
     public func probe(_ engine: EngineID) async -> EngineRecord {
         let now = Date()
         let codexInspection: CodexConfigInspection? = (engine == .codex) ? inspectCodexConfig() : nil
+        let metadataJSON = buildEngineMetadataJSON(for: engine, codexInspection: codexInspection)
 
         guard let execPath = resolveExecutable(for: engine) else {
             return EngineRecord(
@@ -68,7 +69,7 @@ public struct EngineProber: Sendable {
                 executablePath: nil,
                 version: nil,
                 codexChannelMode: codexInspection?.channelMode,
-                quotaMetadataJSON: codexInspection?.toMetadataJSON(),
+                quotaMetadataJSON: metadataJSON,
                 lastError: nil,
                 probedAt: now
             )
@@ -84,7 +85,7 @@ public struct EngineProber: Sendable {
                 executablePath: execPath,
                 version: version,
                 codexChannelMode: codexInspection?.channelMode,
-                quotaMetadataJSON: codexInspection?.toMetadataJSON(),
+                quotaMetadataJSON: metadataJSON,
                 lastError: nil,
                 probedAt: now
             )
@@ -96,11 +97,230 @@ public struct EngineProber: Sendable {
                 executablePath: execPath,
                 version: nil,
                 codexChannelMode: codexInspection?.channelMode,
-                quotaMetadataJSON: codexInspection?.toMetadataJSON(),
+                quotaMetadataJSON: metadataJSON,
                 lastError: error.localizedDescription,
                 probedAt: now
             )
         }
+    }
+
+    // MARK: - Local Engine Configured Model Discovery (Zero Secret Read)
+
+    private func buildEngineMetadataJSON(for engine: EngineID, codexInspection: CodexConfigInspection?) -> String? {
+        var dict: [String: Any] = [:]
+        if let codex = codexInspection {
+            dict["channel_mode"] = codex.channelMode.rawValue
+            if let mp = codex.modelProvider { dict["model_provider"] = mp }
+            if let url = codex.providerBaseURL { dict["provider_base_url"] = url }
+            dict["has_auth_json"] = codex.hasAuthJSON
+            dict["official_quota_supported"] = codex.officialQuotaSupported
+        }
+
+        let (defaultModel, models) = discoverConfiguredModels(for: engine)
+        if let defaultModel, !defaultModel.isEmpty {
+            dict["default_model"] = defaultModel
+        }
+        if !models.isEmpty {
+            dict["configured_models"] = models.map { m -> [String: Any] in
+                var entry: [String: Any] = ["id": m.id]
+                if let name = m.displayName, !name.isEmpty { entry["name"] = name }
+                if !m.reasoningEfforts.isEmpty { entry["reasoning_efforts"] = m.reasoningEfforts }
+                return entry
+            }
+        }
+
+        guard !dict.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else {
+            return codexInspection?.toMetadataJSON()
+        }
+        return str
+    }
+
+    /// Reads only non-secret model IDs / display names from each engine's local config files.
+    public func discoverConfiguredModels(for engine: EngineID) -> (defaultModel: String?, models: [DiscoveredEngineModel]) {
+        switch engine {
+        case .dsh:
+            return discoverDSHConfiguredModels()
+        case .codex:
+            return discoverCodexConfiguredModels()
+        case .claude:
+            return discoverClaudeConfiguredModels()
+        case .antigravity, .workbuddy:
+            return (nil, [])
+        }
+    }
+
+    private func discoverDSHConfiguredModels() -> (String?, [DiscoveredEngineModel]) {
+        let candidates = [
+            (homeDirectory as NSString).appendingPathComponent(".dsh/profiles/desktop/cordis.patch.yml"),
+            (homeDirectory as NSString).appendingPathComponent(".dsh/settings.yaml.imported")
+        ]
+
+        var defaultModel: String? = nil
+        var models: [DiscoveredEngineModel] = []
+        var seenIDs: Set<String> = []
+
+        for path in candidates {
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            let lines = text.components(separatedBy: .newlines)
+
+            var section: String = ""
+            var inModelsBlock = false
+            var modelsIndent = 0
+            var currentModelID: String? = nil
+            var currentModelName: String? = nil
+            var currentEfforts: [String] = []
+            var inReasoningEfforts = false
+            var reasoningIndent = 0
+
+            func flushCurrentModel() {
+                if let id = currentModelID, !id.isEmpty, !seenIDs.contains(id) {
+                    seenIDs.insert(id)
+                    models.append(DiscoveredEngineModel(
+                        id: id,
+                        displayName: currentModelName,
+                        reasoningEfforts: currentEfforts
+                    ))
+                }
+                currentModelID = nil
+                currentModelName = nil
+                currentEfforts = []
+                inReasoningEfforts = false
+            }
+
+            for rawLine in lines {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                let indent = rawLine.prefix { $0 == " " }.count
+
+                // Detect plugin section transitions
+                if trimmed.contains("dsh-agent-default-model") || trimmed == "agent-default-model:" {
+                    flushCurrentModel()
+                    inModelsBlock = false
+                    section = "default-model"
+                    continue
+                }
+                if trimmed.contains("dsh-llm-pi-ai") {
+                    flushCurrentModel()
+                    inModelsBlock = false
+                    section = "llm"
+                    continue
+                }
+                if indent <= 2 && trimmed.hasPrefix("- id:") && !trimmed.contains("dsh-llm") {
+                    flushCurrentModel()
+                    inModelsBlock = false
+                    section = ""
+                    continue
+                }
+
+                // Extract default model
+                if section == "default-model" && trimmed.hasPrefix("model:") {
+                    let val = stripYAMLQuotes(String(trimmed.dropFirst("model:".count)))
+                    if defaultModel == nil, !val.isEmpty {
+                        defaultModel = val
+                    }
+                    continue
+                }
+
+                // Enter/exit `models:` block (works in both cordis.patch.yml and settings.yaml.imported)
+                if trimmed == "models:" {
+                    flushCurrentModel()
+                    inModelsBlock = true
+                    modelsIndent = indent
+                    continue
+                }
+
+                if inModelsBlock {
+                    if indent < modelsIndent || (indent == modelsIndent && !trimmed.hasPrefix("- id:")) {
+                        flushCurrentModel()
+                        inModelsBlock = false
+                        continue
+                    }
+
+                    if trimmed.hasPrefix("- id:") {
+                        flushCurrentModel()
+                        currentModelID = stripYAMLQuotes(String(trimmed.dropFirst("- id:".count)))
+                        continue
+                    }
+
+                    if currentModelID != nil {
+                        if inReasoningEfforts {
+                            if indent <= reasoningIndent {
+                                inReasoningEfforts = false
+                            } else if let colon = trimmed.firstIndex(of: ":") {
+                                let key = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+                                let val = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                                if !key.isEmpty && val != "null" {
+                                    currentEfforts.append(key)
+                                }
+                                continue
+                            }
+                        }
+
+                        if trimmed.hasPrefix("name:") {
+                            currentModelName = stripYAMLQuotes(String(trimmed.dropFirst("name:".count)))
+                        } else if trimmed == "reasoningEfforts:" {
+                            inReasoningEfforts = true
+                            reasoningIndent = indent
+                        }
+                    }
+                }
+            }
+            flushCurrentModel()
+            if !models.isEmpty { break }
+        }
+
+        // Ensure defaultModel appears first if discovered
+        if let def = defaultModel, !seenIDs.contains(def) {
+            models.insert(DiscoveredEngineModel(id: def), at: 0)
+        } else if let def = defaultModel, let idx = models.firstIndex(where: { $0.id == def }), idx > 0 {
+            let item = models.remove(at: idx)
+            models.insert(item, at: 0)
+        }
+
+        return (defaultModel, models)
+    }
+
+    private func discoverCodexConfiguredModels() -> (String?, [DiscoveredEngineModel]) {
+        let configPath = (homeDirectory as NSString).appendingPathComponent(".codex/config.toml")
+        guard let text = try? String(contentsOfFile: configPath, encoding: .utf8) else { return (nil, []) }
+        var defaultModel: String? = nil
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("model") && line.contains("=") && !line.hasPrefix("model_") {
+                let rhs = line.split(separator: "=", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+                let val = stripYAMLQuotes(rhs)
+                if !val.isEmpty {
+                    defaultModel = val
+                    break
+                }
+            }
+        }
+        guard let def = defaultModel else { return (nil, []) }
+        return (def, [DiscoveredEngineModel(id: def)])
+    }
+
+    private func discoverClaudeConfiguredModels() -> (String?, [DiscoveredEngineModel]) {
+        let settingsPath = (homeDirectory as NSString).appendingPathComponent(".claude/settings.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: settingsPath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let model = obj["model"] as? String,
+              !model.isEmpty else {
+            return (nil, [])
+        }
+        return (model, [DiscoveredEngineModel(id: model)])
+    }
+
+    private func stripYAMLQuotes(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hashIdx = s.firstIndex(of: "#"), !s.hasPrefix("\""), !s.hasPrefix("'") {
+            s = String(s[..<hashIdx]).trimmingCharacters(in: .whitespaces)
+        }
+        if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
+            s = String(s.dropFirst().dropLast())
+        }
+        return s.trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: - Executable Resolution

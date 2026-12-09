@@ -96,6 +96,44 @@ public struct EngineRecord: Codable, Sendable, Identifiable, Equatable {
         case lastError = "last_error"
         case probedAt = "probed_at"
     }
+
+    public var discoveredDefaultModel: String? {
+        guard let raw = quotaMetadataJSON,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let model = obj["default_model"] as? String,
+              !model.isEmpty else {
+            return nil
+        }
+        return model
+    }
+
+    public var discoveredModels: [DiscoveredEngineModel] {
+        guard let raw = quotaMetadataJSON,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["configured_models"] as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { item in
+            guard let id = item["id"] as? String, !id.isEmpty else { return nil }
+            let name = item["name"] as? String
+            let efforts = item["reasoning_efforts"] as? [String] ?? []
+            return DiscoveredEngineModel(id: id, displayName: name, reasoningEfforts: efforts)
+        }
+    }
+}
+
+public struct DiscoveredEngineModel: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let displayName: String?
+    public let reasoningEfforts: [String]
+
+    public init(id: String, displayName: String? = nil, reasoningEfforts: [String] = []) {
+        self.id = id
+        self.displayName = displayName
+        self.reasoningEfforts = reasoningEfforts
+    }
 }
 
 public struct QuotaWindow: Codable, Sendable, Equatable {
@@ -121,6 +159,46 @@ public struct QuotaWindow: Codable, Sendable, Equatable {
     }
 }
 
+public struct QuotaBucketDetail: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let label: String
+    public let remainingRatio: Double
+    public let resetAfterSeconds: Int?
+
+    public init(id: String, label: String, remainingRatio: Double, resetAfterSeconds: Int? = nil) {
+        self.id = id
+        self.label = label
+        self.remainingRatio = max(0, min(1, remainingRatio))
+        self.resetAfterSeconds = resetAfterSeconds
+    }
+
+    public var formattedResetCountdown: String? {
+        guard let seconds = resetAfterSeconds, seconds > 0 else { return nil }
+        let days = seconds / 86400
+        let hours = (seconds % 86400) / 3600
+        let minutes = (seconds % 3600) / 60
+        if days > 0 {
+            return "\(days) 天 \(hours) 小时后重置"
+        } else if hours > 0 {
+            return "\(hours) 小时 \(minutes) 分钟后重置"
+        } else {
+            return "\(max(1, minutes)) 分钟后重置"
+        }
+    }
+}
+
+public struct QuotaGroupDetail: Codable, Sendable, Equatable, Identifiable {
+    public let name: String
+    public let buckets: [QuotaBucketDetail]
+
+    public var id: String { name }
+
+    public init(name: String, buckets: [QuotaBucketDetail]) {
+        self.name = name
+        self.buckets = buckets
+    }
+}
+
 public struct EngineQuotaInfo: Codable, Sendable, Equatable, Identifiable {
     public let engineID: EngineID
     public let accountLabel: String?
@@ -131,6 +209,7 @@ public struct EngineQuotaInfo: Codable, Sendable, Equatable, Identifiable {
     public let resetAt: Date?
     public let primaryWindow: QuotaWindow?
     public let secondaryWindow: QuotaWindow?
+    public let groups: [QuotaGroupDetail]
     public let channelNote: String?
     public let fetchedAt: Date
 
@@ -146,6 +225,7 @@ public struct EngineQuotaInfo: Codable, Sendable, Equatable, Identifiable {
         resetAt: Date? = nil,
         primaryWindow: QuotaWindow? = nil,
         secondaryWindow: QuotaWindow? = nil,
+        groups: [QuotaGroupDetail] = [],
         channelNote: String? = nil,
         fetchedAt: Date = Date()
     ) {
@@ -158,6 +238,7 @@ public struct EngineQuotaInfo: Codable, Sendable, Equatable, Identifiable {
         self.resetAt = resetAt
         self.primaryWindow = primaryWindow
         self.secondaryWindow = secondaryWindow
+        self.groups = groups
         self.channelNote = channelNote
         self.fetchedAt = fetchedAt
     }

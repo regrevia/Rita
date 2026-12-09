@@ -84,6 +84,27 @@ public struct CodexQuotaFetcher: Sendable {
         let isExhausted = limitReached || !allowed || remainingRatio <= 0.001
         let channelNote: String? = (channelMode == .officialChatGPTViaCustom) ? "ccswitch" : nil
 
+        var codexBuckets: [QuotaBucketDetail] = []
+        if let primary {
+            let label = primary.limitWindowSeconds >= 86400 ? "每周限额" : "窗口限额"
+            codexBuckets.append(QuotaBucketDetail(
+                id: "codex-primary",
+                label: label,
+                remainingRatio: isExhausted ? 0.0 : primary.remainingRatio,
+                resetAfterSeconds: primary.resetAfterSeconds
+            ))
+        }
+        if let secondary {
+            let label = secondary.limitWindowSeconds >= 86400 ? "每周限额" : "5 小时限额"
+            codexBuckets.append(QuotaBucketDetail(
+                id: "codex-secondary",
+                label: label,
+                remainingRatio: secondary.remainingRatio,
+                resetAfterSeconds: secondary.resetAfterSeconds
+            ))
+        }
+        let groups = codexBuckets.isEmpty ? [] : [QuotaGroupDetail(name: email ?? "Codex", buckets: codexBuckets)]
+
         return EngineQuotaInfo(
             engineID: .codex,
             accountLabel: email,
@@ -94,6 +115,7 @@ public struct CodexQuotaFetcher: Sendable {
             resetAt: constrained?.resetAt,
             primaryWindow: primary,
             secondaryWindow: secondary,
+            groups: groups,
             channelNote: channelNote,
             fetchedAt: Date()
         )
