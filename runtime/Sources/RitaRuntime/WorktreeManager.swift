@@ -200,8 +200,9 @@ public struct WorktreeManager: Sendable {
         _ = try runGit(args: ["checkout", checkpoint, "--", "."], in: repoPath)
     }
 
-    /// Non-destructive 3-way merge preflight (`git merge-tree --write-tree`) followed by clean merge-back
-    /// into the main repository's current branch and optional worktree + branch cleanup.
+    /// Non-destructive 3-way merge preflight (`git merge-tree --write-tree`) + dirty main-tree refusal
+    /// + automatic `git merge --abort` rollback on merge failure so the main repository is never left
+    /// in a half-merged state.
     public func mergeWorktree(
         repoPath: String,
         worktreePath: String,
@@ -211,7 +212,20 @@ public struct WorktreeManager: Sendable {
         let targetBranch = (try? runGit(args: ["rev-parse", "--abbrev-ref", "HEAD"], in: repoPath))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "HEAD"
 
-        // 1. Non-destructive conflict preflight (leaves main working tree 100% untouched on conflict!)
+        // 0. Refuse if main working tree is dirty (prevents MERGE_HEAD / index pollution — R13)
+        let dirtyCheck = runGitRaw(args: ["status", "--porcelain"], in: repoPath)
+        if dirtyCheck.status == 0,
+           !dirtyCheck.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return WorktreeMergeResult(
+                merged: false,
+                branchName: branchName,
+                targetBranch: targetBranch,
+                cleanedWorktree: false,
+                conflictSummary: "主工作区存在未提交改动，已拒绝合回以保护主分支。请先 commit 或 stash 后重试。"
+            )
+        }
+
+        // 1. Non-destructive conflict preflight (leaves main working tree 100% untouched on conflict)
         let preflight = runGitRaw(args: ["merge-tree", "--write-tree", "HEAD", branchName], in: repoPath)
         if preflight.status != 0 {
             let detail = preflight.stdout.isEmpty ? preflight.stderr : preflight.stdout
@@ -225,11 +239,26 @@ public struct WorktreeManager: Sendable {
             )
         }
 
-        // 2. Clean merge into current main branch
-        _ = try runGit(
+        // 2. Clean merge into current main branch with automatic `git merge --abort` recovery (R14)
+        let mergeRun = runGitRaw(
             args: ["merge", "--no-ff", branchName, "-m", "Merge worker branch \(branchName)"],
             in: repoPath
         )
+        if mergeRun.status != 0 {
+            // Always abort any partial merge state so MERGE_HEAD / index never lingers
+            _ = runGitRaw(args: ["merge", "--abort"], in: repoPath)
+            let detail = mergeRun.stderr.isEmpty ? mergeRun.stdout : mergeRun.stderr
+            let summary = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return WorktreeMergeResult(
+                merged: false,
+                branchName: branchName,
+                targetBranch: targetBranch,
+                cleanedWorktree: false,
+                conflictSummary: summary.isEmpty
+                    ? "合并失败，已自动执行 git merge --abort 恢复主分支。"
+                    : "合并失败（已自动 abort 恢复）：\(summary)"
+            )
+        }
 
         var cleaned = false
         if removeAfterMerge {
@@ -245,6 +274,23 @@ public struct WorktreeManager: Sendable {
             cleanedWorktree: cleaned,
             conflictSummary: nil
         )
+    }
+
+    /// Computes a deterministic SHA-256 progress fingerprint over uncommitted changes and diff stats vs HEAD.
+    /// Used by `RelayCoordinator` to detect real ping-pong stalls (R6).
+    public func computeProgressHash(in directory: String) -> String {
+        let status = runGitRaw(args: ["status", "--porcelain"], in: directory).stdout
+        let diffStat = runGitRaw(args: ["diff", "--stat", "HEAD"], in: directory).stdout
+        let head = runGitRaw(args: ["rev-parse", "HEAD"], in: directory).stdout
+        let combined = "\(head)\n---\n\(status)\n---\n\(diffStat)"
+        let digest = SHA256.hash(data: Data(combined.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Returns true if the repository/worktree has no uncommitted changes (`git status --porcelain` is empty).
+    public func isWorkingTreeClean(in directory: String) -> Bool {
+        let res = runGitRaw(args: ["status", "--porcelain"], in: directory)
+        return res.status == 0 && res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func runGitRaw(args: [String], in directory: String) -> (status: Int32, stdout: String, stderr: String) {
