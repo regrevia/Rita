@@ -8,8 +8,10 @@ xcuserdata/
 
 # macOS
 .DS_Store
+Icon?
 *.swp
 *~
+.agents/
 
 # Local runtime artifacts & test DBs
 *.db

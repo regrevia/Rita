@@ -12,7 +12,7 @@
 | **数据目录** | `~/Library/Application Support/Rita/`（SQLite + 附件 + 日志） |
 | **密钥存储** | macOS Keychain（Service: `app.rita.desktop`） |
 | **视觉调性** | 深石板靛蓝（Deep Slate-Indigo）+ 暖珠光银（Warm Pearl-Silver）+ 语义状态绿/橙/红；克制的 Apple Liquid Glass；零网页圆角卡片堆砌 |
-| **图标意象** | 极简几何光带构成的抽象「R」轨道环，象征多 Agent 平滑编排与精准秩序（详见 `brand/rita-icon.jpg`） |
+| **图标意象** | 极简折叠光带构成的黑白立体「R」圆角方标，象征多 Agent 平滑编排与精准秩序（详见 `brand/rita-icon.png`） |
 
 ---
 
@@ -52,7 +52,7 @@
 
 ## 4. 分阶段开发路线图
 
-- **Phase 0（已完成）**：独立目录 `/Users/apple/Desktop/2027/Rita`、品牌与图标方案、净室边界与四层 UI 规范落盘。
+- **Phase 0（已完成）**：独立仓净室边界、品牌与图标方案、四层 UI 规范落盘。
 - **Phase 1（单机内核 MVP）**：搭建 `runtime/`（SQLite WAL + In-Process EventBus + 5 大 CLI 探测与执行 + API Bot 双协议 Runner + 本地 Unix Socket/HTTP 通信）。
 - **Phase 2（原生 macOS 26/27 壳）**：搭建 `app/`（SwiftUI `NavigationSplitView`、全高侧栏、820pt 居中阅读流、悬停操作、环形额度圈、`ccswitch` Codex 适配、API Bot 配置面板）。
 - **Phase 3（插件与并发安全）**：接入按需 Git Worktree 隔离、Diff 批注审阅插件、Monotonic Tool Guard。

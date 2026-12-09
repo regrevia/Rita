@@ -1,7 +1,7 @@
 # Rita 开发约定
 
 ## 1. 项目边界
-- Rita 是完全独立的个人开源 macOS 原生项目（`/Users/apple/Desktop/2027/Rita`），采用**净室开发（Clean-Room）**，不引入任何外部团队版企业多租户代码、Docker 编排或旧品牌标识。
+- Rita 是完全独立的个人开源 macOS 原生项目，采用**净室开发（Clean-Room）**，不引入任何外部团队版企业多租户代码、Docker 编排或旧品牌标识。
 - 环境变量统一使用 `RITA_*`，Bundle ID 为 `app.rita.desktop`，本机安装路径唯一为 `~/Applications/Rita.app`。
 
 ## 2. 四层协同 UI 规范（所有界面改动必须遵守）

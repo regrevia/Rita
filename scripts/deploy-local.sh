@@ -15,6 +15,9 @@ for arg in "$@"; do
   esac
 done
 
+echo "==> [0/5] Running UI-Guard & RitaTokens lint..."
+"${REPO_ROOT}/scripts/ui-guard-lint.sh"
+
 echo "==> [1/5] Building ${APP_NAME} & rita CLI (release)..."
 cd "${REPO_ROOT}"
 swift build -c release --product RitaApp
@@ -37,7 +40,7 @@ mkdir -p "${STAGE_APP}/Contents/MacOS" "${STAGE_APP}/Contents/Resources"
 echo "==> [2/5] Generating AppIcon.icns..."
 ICON_SRC="${REPO_ROOT}/brand/rita-icon-clean.png"
 if [[ ! -f "${ICON_SRC}" ]]; then
-  ICON_SRC="${REPO_ROOT}/brand/rita-icon.jpg"
+  ICON_SRC="${REPO_ROOT}/brand/rita-icon.png"
 fi
 if [[ -f "${ICON_SRC}" ]]; then
   ICONSET="${STAGING_ROOT}/AppIcon.iconset"
@@ -53,6 +56,12 @@ fi
 echo "==> [3/5] Assembling bundle (${BUNDLE_ID})..."
 cp "${BIN_PATH}" "${STAGE_APP}/Contents/MacOS/${APP_NAME}"
 chmod +x "${STAGE_APP}/Contents/MacOS/${APP_NAME}"
+if [[ -d "${REPO_ROOT}/app/Sources/RitaApp/Resources" ]]; then
+  cp -R "${REPO_ROOT}/app/Sources/RitaApp/Resources/"*.lproj "${STAGE_APP}/Contents/Resources/" 2>/dev/null || true
+fi
+if [[ -d "${BIN_DIR}/Rita_RitaApp.bundle" ]]; then
+  cp -R "${BIN_DIR}/Rita_RitaApp.bundle" "${STAGE_APP}/Contents/Resources/"
+fi
 
 cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

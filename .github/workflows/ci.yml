@@ -1,0 +1,32 @@
+name: Rita CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: UI-Guard & Design Token Lint
+        run: ./scripts/ui-guard-lint.sh
+
+      - name: Web JS Syntax Check
+        run: node --check web/app.js
+
+      - name: Stateless & Hygiene Scan (Zero Hardcoded Personal Paths)
+        run: |
+          if grep -rnE "/Users/[a-zA-Z0-9._-]+/Desktop" app runtime web scripts --exclude-dir=.build; then
+            echo "Found hardcoded personal Desktop path!"
+            exit 1
+          fi
+
+      - name: Swift Test
+        run: swift test
+
+      - name: Swift Build
+        run: swift build
