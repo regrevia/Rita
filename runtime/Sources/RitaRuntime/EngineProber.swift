@@ -282,23 +282,174 @@ public struct EngineProber: Sendable {
         return (defaultModel, models)
     }
 
-    private func discoverCodexConfiguredModels() -> (String?, [DiscoveredEngineModel]) {
+    public static func isPlaceholderModel(_ model: String?) -> Bool {
+        guard let m = model?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty else { return false }
+        return m.hasPrefix("__") && m.hasSuffix("__") && m.count > 4
+    }
+
+    public struct CodexCustomProviderConfig: Sendable {
+        public let defaultModel: String?
+        public let providerID: String?
+        public let baseURL: String?
+        public let bearerToken: String?
+    }
+
+    public func readCodexProviderConfig() -> CodexCustomProviderConfig {
         let configPath = (homeDirectory as NSString).appendingPathComponent(".codex/config.toml")
-        guard let text = try? String(contentsOfFile: configPath, encoding: .utf8) else { return (nil, []) }
+        guard let text = try? String(contentsOfFile: configPath, encoding: .utf8) else {
+            return CodexCustomProviderConfig(defaultModel: nil, providerID: nil, baseURL: nil, bearerToken: nil)
+        }
         var defaultModel: String? = nil
+        var providerID: String? = nil
+        var currentSection: String = ""
+        var providerBaseURLs: [String: String] = [:]
+        var providerTokens: [String: String] = [:]
+
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("model") && line.contains("=") && !line.hasPrefix("model_") {
-                let rhs = line.split(separator: "=", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
-                let val = stripYAMLQuotes(rhs)
-                if !val.isEmpty {
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                currentSection = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            guard let eqIdx = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            let val = stripYAMLQuotes(String(line[line.index(after: eqIdx)...]))
+
+            if currentSection.isEmpty {
+                if key == "model", defaultModel == nil, !val.isEmpty {
                     defaultModel = val
-                    break
+                } else if key == "model_provider", providerID == nil, !val.isEmpty {
+                    providerID = val
+                }
+            } else if currentSection.hasPrefix("model_providers.") {
+                let prov = String(currentSection.dropFirst("model_providers.".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                if key == "base_url", !val.isEmpty {
+                    providerBaseURLs[prov] = val
+                } else if key == "experimental_bearer_token", !val.isEmpty {
+                    providerTokens[prov] = val
                 }
             }
         }
-        guard let def = defaultModel else { return (nil, []) }
-        return (def, [DiscoveredEngineModel(id: def)])
+
+        let activeProv = providerID
+        let baseURL = activeProv.flatMap { providerBaseURLs[$0] }
+        var token = activeProv.flatMap { providerTokens[$0] }
+        if token == nil {
+            let authPath = (homeDirectory as NSString).appendingPathComponent(".codex/auth.json")
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: authPath)),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let apiKey = obj["OPENAI_API_KEY"] as? String,
+               !apiKey.isEmpty {
+                token = apiKey
+            }
+        }
+        return CodexCustomProviderConfig(
+            defaultModel: defaultModel,
+            providerID: activeProv,
+            baseURL: baseURL,
+            bearerToken: token
+        )
+    }
+
+    /// Resolves a real executable model for `codex exec` when CC-Switch / third-party `custom` providers
+    /// leave a pending-catalog placeholder (such as `__tokenmart_pending_catalog__`) in `~/.codex/config.toml`.
+    /// Resolution order:
+    /// 1. Explicit non-placeholder model
+    /// 2. Live `GET <base_url>/models` against the active custom provider (2.5s timeout, token never logged)
+    /// 3. First `visibility == "list"` model in `~/.codex/models_cache.json`
+    /// 4. Immediate fail-fast error (avoids 12s 5x403 retry loop)
+    public func resolveEffectiveCodexModel(explicitModel: String?) async -> (model: String?, failFastError: String?) {
+        let trimmedExplicit = explicitModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let m = trimmedExplicit, !m.isEmpty, !Self.isPlaceholderModel(m) {
+            return (m, nil)
+        }
+
+        let cfg = readCodexProviderConfig()
+        // Normal real model in config.toml -> let codex CLI use it directly
+        if let def = cfg.defaultModel, !def.isEmpty, !Self.isPlaceholderModel(def) {
+            return (nil, nil)
+        }
+        // Only intervene when config.toml contains a placeholder like `__tokenmart_pending_catalog__`
+        guard let placeholder = cfg.defaultModel, Self.isPlaceholderModel(placeholder) else {
+            return (nil, nil)
+        }
+
+        // Step A: Query `<base_url>/models` live for third-party API keys with model allowlists
+        if let baseURL = cfg.baseURL, !baseURL.isEmpty {
+            let normalizedBase = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+            if let url = URL(string: "\(normalizedBase)/models") {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 2.5
+                if let token = cfg.bearerToken, !token.isEmpty {
+                    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                }
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let list = obj["data"] as? [[String: Any]] {
+                    let ids = list.compactMap { $0["id"] as? String }.filter { !$0.isEmpty && !Self.isPlaceholderModel($0) }
+                    if let firstAllowed = ids.first {
+                        return (firstAllowed, nil)
+                    }
+                }
+            }
+        }
+
+        // Step B: Fallback to `~/.codex/models_cache.json` (same cache Codex Desktop uses)
+        let cachedModels = readCodexModelsCache()
+        if let firstCached = cachedModels.first {
+            return (firstCached.id, nil)
+        }
+
+        // Step C: Fail fast instead of letting Codex CLI retry 5x403 for 12+ seconds
+        return (
+            nil,
+            "当前 Codex 第三方渠道配置为待同步占位模型（\(placeholder)），且未能从渠道 /models 或本地 models_cache.json 解析出可用模型。请在 CC-Switch 切换有效模型后重试。"
+        )
+    }
+
+    private func readCodexModelsCache() -> [DiscoveredEngineModel] {
+        let cachePath = (homeDirectory as NSString).appendingPathComponent(".codex/models_cache.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: cachePath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["models"] as? [[String: Any]] else {
+            return []
+        }
+        var visible: [DiscoveredEngineModel] = []
+        var hidden: [DiscoveredEngineModel] = []
+        for item in list {
+            guard let id = (item["slug"] as? String) ?? (item["id"] as? String),
+                  !id.isEmpty,
+                  !Self.isPlaceholderModel(id) else { continue }
+            let display = item["display_name"] as? String
+            let model = DiscoveredEngineModel(id: id, displayName: display)
+            if (item["visibility"] as? String) == "list" {
+                visible.append(model)
+            } else {
+                hidden.append(model)
+            }
+        }
+        return visible.isEmpty ? hidden : visible
+    }
+
+    private func discoverCodexConfiguredModels() -> (String?, [DiscoveredEngineModel]) {
+        let cfg = readCodexProviderConfig()
+        let cached = readCodexModelsCache()
+        if let def = cfg.defaultModel, !def.isEmpty, !Self.isPlaceholderModel(def) {
+            var all = cached
+            if !all.contains(where: { $0.id == def }) {
+                all.insert(DiscoveredEngineModel(id: def), at: 0)
+            }
+            return (def, all)
+        }
+        // Placeholder in config.toml: expose real models from models_cache.json instead of `__*__`
+        if let first = cached.first {
+            return (first.id, cached)
+        }
+        return (nil, [])
     }
 
     private func discoverClaudeConfiguredModels() -> (String?, [DiscoveredEngineModel]) {

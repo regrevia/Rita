@@ -1877,4 +1877,47 @@ final class RitaRuntimeTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("relay_out.txt").path))
         }
     }
+
+    func testCodexCCSwitchCustomPlaceholderModelResolution() async throws {
+        XCTAssertTrue(EngineProber.isPlaceholderModel("__tokenmart_pending_catalog__"))
+        XCTAssertFalse(EngineProber.isPlaceholderModel("gpt-6.2-sol"))
+        XCTAssertFalse(EngineProber.isPlaceholderModel(nil))
+
+        let fakeHome = FileManager.default.temporaryDirectory.appendingPathComponent("rita-codex-home-\(UUID().uuidString)")
+        let codexDir = fakeHome.appendingPathComponent(".codex", isDirectory: true)
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+
+        let configTOML = """
+        model_provider = "custom"
+        model = "__tokenmart_pending_catalog__"
+
+        [model_providers.custom]
+        name = "third-party"
+        base_url = "http://127.0.0.1:1/v1"
+        """
+        try configTOML.write(to: codexDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+
+        let prober = EngineProber(homeDirectory: fakeHome.path)
+
+        // 1. No models_cache + unreachable /models -> fail-fast immediately (no 12s 5x403 retry)
+        let failRes = await prober.resolveEffectiveCodexModel(explicitModel: nil)
+        XCTAssertNil(failRes.model)
+        XCTAssertNotNil(failRes.failFastError)
+
+        // 2. With models_cache.json -> auto-resolves first `visibility == "list"` model
+        let cacheJSON = """
+        {
+          "models": [
+            {"slug": "hidden-model", "visibility": "hide"},
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list"}
+          ]
+        }
+        """
+        try cacheJSON.write(to: codexDir.appendingPathComponent("models_cache.json"), atomically: true, encoding: .utf8)
+
+        let cacheRes = await prober.resolveEffectiveCodexModel(explicitModel: nil)
+        XCTAssertEqual(cacheRes.model, "gpt-6.2-sol")
+        XCTAssertNil(cacheRes.failFastError)
+    }
 }

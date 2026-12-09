@@ -379,6 +379,47 @@ public actor RitaRuntimeCore {
         )
     }
 
+    /// Creates a Codex-Desktop-style dated standalone workspace directory:
+    /// `~/Documents/Rita/<agent-slug>/YYYY-MM-DD/<short-id>`
+    /// so standalone Agent chats have a clean, isolated working directory on disk without requiring a repo.
+    public static func createDatedDirectWorkspaceDirectory(
+        agentSlug: String,
+        baseDirectory: URL? = nil,
+        now: Date = Date()
+    ) -> String? {
+        let safeSlug = agentSlug
+            .lowercased()
+            .replacingOccurrences(of: "[^a-z0-9_-]", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let folderSlug = safeSlug.isEmpty ? "agent" : safeSlug
+
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        let dateStr = fmt.string(from: now)
+        let shortID = String(UUID().uuidString.prefix(8).lowercased())
+
+        let root: URL
+        if let baseDirectory {
+            root = baseDirectory
+        } else {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents", isDirectory: true)
+            root = docs.appendingPathComponent("Rita", isDirectory: true)
+        }
+        let target = root
+            .appendingPathComponent(folderSlug, isDirectory: true)
+            .appendingPathComponent(dateStr, isDirectory: true)
+            .appendingPathComponent(shortID, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            return target.path
+        } catch {
+            return nil
+        }
+    }
+
     public func getSessionBinding(threadID: String, participantKey: String) async throws -> ThreadSessionBinding? {
         let bindings = try await store.getSessionBindings(threadID: threadID)
         return bindings[participantKey]
@@ -511,13 +552,26 @@ public actor RitaRuntimeCore {
         resumeSessionID: String? = nil,
         model: String? = nil,
         permissionMode: BotPermissionMode = .ask
-    ) -> AsyncThrowingStream<CLIStreamEvent, Error> {
-        cliRunner.streamEvents(
+    ) async -> AsyncThrowingStream<CLIStreamEvent, Error> {
+        var effectiveModel = model
+        if engine == .codex {
+            let resolved = await prober.resolveEffectiveCodexModel(explicitModel: model)
+            if let failMsg = resolved.failFastError {
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.error(failMsg))
+                    continuation.finish()
+                }
+            }
+            if let resolvedModel = resolved.model {
+                effectiveModel = resolvedModel
+            }
+        }
+        return cliRunner.streamEvents(
             engine: engine,
             prompt: prompt,
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
-            model: model,
+            model: effectiveModel,
             permissionMode: permissionMode
         )
     }
