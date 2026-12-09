@@ -8,6 +8,7 @@ public enum EventTopic: String, Codable, Sendable, CaseIterable {
     case quotaUpdated = "quota.updated"
     case worktreeChanged = "worktree.changed"
     case pluginSlotUpdated = "plugin.slot_updated"
+    case stateUpdated = "state.updated"
 }
 
 public enum JSONValue: Codable, Sendable, Equatable {
