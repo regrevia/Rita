@@ -16,6 +16,7 @@ struct SidebarView: View {
     @State private var pendingDeleteThread: ThreadRecord?
     @State private var renameDraft: String = ""
     @State private var hoveredProjectID: String?
+    @State private var hoveredBotID: String?
     @State private var isPinnedCollapsed: Bool = false
     @State private var showAllPluginTopItems: Bool = false
     @State private var isNewChatHovered: Bool = false
@@ -102,39 +103,48 @@ struct SidebarView: View {
                 }
             }
 
-            // MARK: - Agents
+            // MARK: - Agents (Collapsible Multi-Chat Standalone Sessions)
             Section {
                 ForEach(store.bots) { bot in
-                    HStack(spacing: RitaTokens.Space.sm) {
-                        Circle()
-                            .fill(bot.isOnline ? RitaPalette.statusReady : Color.secondary.opacity(0.32))
-                            .frame(width: RitaTokens.StatusDot.size, height: RitaTokens.StatusDot.size)
+                    agentHeaderRow(bot)
 
-                        EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
-                            .opacity(bot.isOnline ? 1.0 : 0.45)
+                    if store.expandedAgentIDs.contains(bot.id) {
+                        let allDirect = store.directThreads(for: bot)
+                        let isListExpanded = store.expandedAgentThreadListIDs.contains(bot.id)
+                        let visibleDirect = isListExpanded
+                            ? allDirect
+                            : Array(allDirect.prefix(maxVisibleThreadsPerWorkspace))
 
-                        Text(bot.name)
-                            .font(.body)
-                            .foregroundStyle(bot.isOnline ? .primary : .secondary)
-                            .lineLimit(1)
+                        if visibleDirect.isEmpty {
+                            Button {
+                                Task { await store.createDirectThread(for: bot) }
+                            } label: {
+                                Text(L10n.t("sidebar.no_threads"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.leading, 22)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            ForEach(visibleDirect) { thread in
+                                directThreadRow(thread)
+                            }
 
-                        Spacer(minLength: 0)
-                    }
-                    .tag(SidebarSelection.bot(bot.id))
-                    .contextMenu {
-                        Button(L10n.t("sidebar.open_direct_chat")) {
-                            store.sidebarSelection = .bot(bot.id)
-                        }
-                        Button(L10n.t("sidebar.rename")) {
-                            renamingBot = bot
-                            renameDraft = bot.name
-                        }
-                        Divider()
-                        Button(L10n.t("sidebar.reprobe")) {
-                            Task { await store.probeEngines() }
-                        }
-                        Button(L10n.t("sidebar.clear_direct_chat"), role: .destructive) {
-                            Task { await store.clearDirectChat(for: bot) }
+                            if allDirect.count > maxVisibleThreadsPerWorkspace {
+                                Button {
+                                    store.toggleAgentThreadsListExpanded(id: bot.id)
+                                } label: {
+                                    Text(isListExpanded ? L10n.t("sidebar.collapse") : L10n.t("sidebar.expand"))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.leading, 22)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
                 }
@@ -419,6 +429,138 @@ struct SidebarView: View {
             Button(L10n.t("sidebar.delete_thread"), role: .destructive) {
                 pendingDeleteThread = thread
             }
+        }
+    }
+
+    // MARK: - Agent Header & Standalone Direct Thread Rows
+
+    private func agentHeaderRow(_ bot: RitaBotProfile) -> some View {
+        let isExpanded = store.expandedAgentIDs.contains(bot.id)
+        let isHovered = hoveredBotID == bot.id
+        let count = store.directThreads(for: bot).count
+
+        return HStack(spacing: 6) {
+            Button {
+                let willExpand = !isExpanded
+                store.toggleAgentExpanded(id: bot.id)
+                if willExpand {
+                    Task { await store.openDirectChat(with: bot) }
+                }
+            } label: {
+                HStack(spacing: RitaTokens.Space.sm) {
+                    Circle()
+                        .fill(bot.isOnline ? RitaPalette.statusReady : Color.secondary.opacity(0.32))
+                        .frame(width: RitaTokens.StatusDot.size, height: RitaTokens.StatusDot.size)
+
+                    EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+                        .opacity(bot.isOnline ? 1.0 : 0.45)
+
+                    Text(bot.name)
+                        .font(.body)
+                        .foregroundStyle(bot.isOnline ? .primary : .secondary)
+                        .lineLimit(1)
+
+                    if count > 0 {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            RitaIconButton("square.and.pencil", help: L10n.fmt("sidebar.new_thread_in", bot.name)) {
+                Task { await store.createDirectThread(for: bot) }
+            }
+            .opacity(isHovered || isExpanded ? 1 : 0.0)
+        }
+        .onHover { hovering in
+            hoveredBotID = hovering ? bot.id : (hoveredBotID == bot.id ? nil : hoveredBotID)
+        }
+        .contextMenu {
+            Button(L10n.pick("新建独立对话", "New Standalone Chat")) {
+                Task { await store.createDirectThread(for: bot) }
+            }
+            Button(L10n.pick("新建对话并指定目录…", "New Chat in Folder…")) {
+                chooseDirectoryForNewDirectChat(bot)
+            }
+            Divider()
+            Button(L10n.t("sidebar.rename")) {
+                renamingBot = bot
+                renameDraft = bot.name
+            }
+            Button(L10n.t("sidebar.reprobe")) {
+                Task { await store.probeEngines() }
+            }
+        }
+    }
+
+    private func directThreadRow(_ thread: ThreadRecord) -> some View {
+        HStack(spacing: RitaTokens.Space.xs) {
+            Text(thread.title)
+                .font(.subheadline)
+                .lineLimit(1)
+            Spacer(minLength: RitaTokens.Space.xxs)
+            if store.runningThreadIDs.contains(thread.id) {
+                ProgressView()
+                    .controlSize(.mini)
+            } else if store.unreadThreadIDs.contains(thread.id) {
+                Circle()
+                    .fill(RitaPalette.statusReady)
+                    .frame(width: 6, height: 6)
+            }
+        }
+        .padding(.leading, 22)
+        .tag(SidebarSelection.thread(thread.id))
+        .contextMenu {
+            Button(L10n.t("sidebar.rename_thread_ellipsis")) {
+                renamingThread = thread
+                renameDraft = thread.title
+            }
+            Button(L10n.pick("绑定工作目录…", "Choose Working Folder…")) {
+                chooseWorkingDirectory(for: thread)
+            }
+            if let dir = thread.worktreePath, !dir.isEmpty, dir != "__direct_bot__" {
+                Button(L10n.t("sidebar.reveal_finder")) {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+                }
+            }
+            Divider()
+            Button(L10n.t("sidebar.clear_messages"), role: .destructive) {
+                Task { await store.clearCurrentThread(threadID: thread.id) }
+            }
+            Button(L10n.t("sidebar.delete_thread"), role: .destructive) {
+                pendingDeleteThread = thread
+            }
+        }
+    }
+
+    private func chooseDirectoryForNewDirectChat(_ bot: RitaBotProfile) {
+        let panel = NSOpenPanel()
+        panel.title = L10n.pick("选择此对话的工作目录", "Choose Working Directory")
+        panel.prompt = L10n.pick("新建对话", "New Chat")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await store.createDirectThread(for: bot, workingDirectory: url.path) }
+        }
+    }
+
+    private func chooseWorkingDirectory(for thread: ThreadRecord) {
+        let panel = NSOpenPanel()
+        panel.title = L10n.pick("为会话指定工作目录", "Assign Working Directory")
+        panel.prompt = L10n.t("sidebar.save")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await store.assignWorkingDirectory(url, toThreadID: thread.id) }
         }
     }
 

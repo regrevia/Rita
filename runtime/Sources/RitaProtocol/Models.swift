@@ -299,7 +299,8 @@ public struct ThreadRecord: Codable, Sendable, Identifiable, Equatable {
     public let title: String
     public let engineID: EngineID?
     public let apiBotID: String?
-    public let worktreePath: String?
+    public let botID: String?
+    public var worktreePath: String?
     public let createdAt: Date
     public let updatedAt: Date
 
@@ -309,6 +310,7 @@ public struct ThreadRecord: Codable, Sendable, Identifiable, Equatable {
         title: String,
         engineID: EngineID? = nil,
         apiBotID: String? = nil,
+        botID: String? = nil,
         worktreePath: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -318,6 +320,7 @@ public struct ThreadRecord: Codable, Sendable, Identifiable, Equatable {
         self.title = title
         self.engineID = engineID
         self.apiBotID = apiBotID
+        self.botID = botID
         self.worktreePath = worktreePath
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -328,6 +331,7 @@ public struct ThreadRecord: Codable, Sendable, Identifiable, Equatable {
         case projectID = "project_id"
         case engineID = "engine_id"
         case apiBotID = "api_bot_id"
+        case botID = "bot_id"
         case worktreePath = "worktree_path"
         case createdAt = "created_at"
         case updatedAt = "updated_at"

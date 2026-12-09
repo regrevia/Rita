@@ -253,6 +253,8 @@ final class AppStore {
     var showCommandPalette = false
     var showInspector = false
     var inspectorTab: InspectorTab = .files
+    var expandedAgentIDs: Set<String> = []
+    var expandedAgentThreadListIDs: Set<String> = []
     var activeRelayByThread: [String: RelayRunRecord] = [:]
     var relayMergeStatusMessage: String?
     var relayMergeIsError: Bool = false
@@ -440,16 +442,45 @@ final class AppStore {
         }
     }
 
-    /// Returns true if a thread is a 1v1 direct chat backing a top-level Bot contact
-    /// (so it stays represented by the Bot row and is never duplicated under Project threads).
+    /// Returns true if a thread is a standalone direct chat belonging to an Agent under `Agents`
+    /// (so it lives under its Agent's collapsible list and is never duplicated under Workspace folders).
     func isDirectBotThread(_ thread: ThreadRecord) -> Bool {
+        if let bid = thread.botID, !bid.isEmpty {
+            return true
+        }
         if thread.worktreePath == "__direct_bot__" {
             return true
         }
-        // Also hide legacy direct threads created with exact Bot display name or default engine name
         var botNames = Set(bots.map(\.name))
         for eng in EngineID.allCases { botNames.insert(eng.displayName) }
         return botNames.contains(thread.title)
+    }
+
+    /// Returns all standalone direct threads belonging to `bot`, newest first.
+    func directThreads(for bot: RitaBotProfile) -> [ThreadRecord] {
+        threads.filter { thread in
+            guard isDirectBotThread(thread) else { return false }
+            if let bid = thread.botID, !bid.isEmpty {
+                return bid == bot.id
+            }
+            return thread.engineID == bot.engineID && thread.apiBotID == bot.apiBotID
+        }
+    }
+
+    func toggleAgentExpanded(id: String) {
+        if expandedAgentIDs.contains(id) {
+            expandedAgentIDs.remove(id)
+        } else {
+            expandedAgentIDs.insert(id)
+        }
+    }
+
+    func toggleAgentThreadsListExpanded(id: String) {
+        if expandedAgentThreadListIDs.contains(id) {
+            expandedAgentThreadListIDs.remove(id)
+        } else {
+            expandedAgentThreadListIDs.insert(id)
+        }
     }
 
     func handleSidebarSelectionChange(_ selection: SidebarSelection?) async {
@@ -463,7 +494,9 @@ final class AppStore {
             selectedThreadID = threadID
             unreadThreadIDs.remove(threadID)
             if let thread = threads.first(where: { $0.id == threadID }) {
-                selectedProjectID = thread.projectID
+                if !isDirectBotThread(thread) {
+                    selectedProjectID = thread.projectID
+                }
                 if let apiID = thread.apiBotID {
                     activeAPIBotID = apiID
                 } else if let eng = thread.engineID {
@@ -483,31 +516,86 @@ final class AppStore {
             activeAPIBotID = nil
             activeEngineID = engine
         }
+        expandedAgentIDs.insert(bot.id)
 
-        // Reuse existing direct chat with this Bot if present
-        if let existing = threads.first(where: { thread in
-            isDirectBotThread(thread)
-                && thread.engineID == bot.engineID
-                && thread.apiBotID == bot.apiBotID
-                && thread.title == bot.name
-        }) {
+        // Open most recent direct chat for this Agent if one exists
+        if let existing = directThreads(for: bot).first {
             selectedThreadID = existing.id
+            sidebarSelection = .thread(existing.id)
             return
         }
 
-        guard let core = runtimeCore, let projectID = selectedProjectID else { return }
+        await createDirectThread(for: bot, workingDirectory: nil)
+    }
+
+    /// Creates a brand new independent standalone chat under `bot`, 1:1 mapped to its own runtime session.
+    /// If `workingDirectory` is nil, automatically provisions a Codex-style dated directory:
+    /// `~/Documents/Rita/<agent>/YYYY-MM-DD/<short-id>`.
+    func createDirectThread(for bot: RitaBotProfile, workingDirectory: String? = nil) async {
+        guard let core = runtimeCore else { return }
+        if let apiID = bot.apiBotID {
+            activeAPIBotID = apiID
+        } else if let engine = bot.engineID {
+            activeAPIBotID = nil
+            activeEngineID = engine
+        }
+
+        // Ensure a backing project exists for SQLite FK even if user hasn't added any code workspace yet
+        let projectID: String
+        if let pid = selectedProjectID ?? projects.first?.id {
+            projectID = pid
+        } else {
+            let docsRoot = (FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.path ?? NSHomeDirectory()) + "/Rita"
+            try? FileManager.default.createDirectory(atPath: docsRoot, withIntermediateDirectories: true)
+            guard let fallbackProj = try? await core.createProject(CreateProjectRequest(name: "Rita", rootPath: docsRoot)) else { return }
+            projects.append(fallbackProj)
+            selectedProjectID = fallbackProj.id
+            projectID = fallbackProj.id
+        }
+
+        let resolvedWorkDir: String?
+        if let dir = workingDirectory, !dir.isEmpty {
+            resolvedWorkDir = dir
+        } else {
+            let slug = bot.engineID?.rawValue ?? bot.name
+            resolvedWorkDir = RitaRuntimeCore.createDatedDirectWorkspaceDirectory(agentSlug: slug)
+        }
+
+        let title: String
+        if let dir = workingDirectory, !dir.isEmpty {
+            title = URL(fileURLWithPath: dir).lastPathComponent
+        } else {
+            title = L10n.t("composer.new_session")
+        }
+
         do {
-            let created = try await core.createThread(
-                CreateThreadRequest(
+            let created = try await core.store.createThread(
+                ThreadRecord(
                     projectID: projectID,
-                    title: bot.name,
+                    title: title,
                     engineID: bot.engineID,
-                    apiBotID: bot.apiBotID
+                    apiBotID: bot.apiBotID,
+                    botID: bot.id,
+                    worktreePath: resolvedWorkDir
                 )
             )
             threads.insert(created, at: 0)
-            selectedThreadID = created.id
             messagesByThread[created.id] = []
+            expandedAgentIDs.insert(bot.id)
+            selectedThreadID = created.id
+            sidebarSelection = .thread(created.id)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func assignWorkingDirectory(_ url: URL, toThreadID threadID: String) async {
+        guard let core = runtimeCore else { return }
+        do {
+            try await core.store.setThreadWorktreePath(threadID: threadID, worktreePath: url.path)
+            if let idx = threads.firstIndex(where: { $0.id == threadID }) {
+                threads[idx].worktreePath = url.path
+            }
         } catch {
             lastErrorMessage = error.localizedDescription
         }

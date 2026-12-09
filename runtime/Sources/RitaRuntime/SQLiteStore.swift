@@ -519,8 +519,8 @@ public actor SQLiteStore {
                 }
             }
             let sql = """
-            INSERT INTO threads (id, project_id, title, engine_id, api_bot_id, worktree_path, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            INSERT INTO threads (id, project_id, title, engine_id, api_bot_id, bot_id, worktree_path, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
@@ -532,9 +532,10 @@ public actor SQLiteStore {
             bindText(stmt, 3, thread.title)
             bindOptionalText(stmt, 4, thread.engineID?.rawValue)
             bindOptionalText(stmt, 5, thread.apiBotID)
-            bindOptionalText(stmt, 6, thread.worktreePath)
-            bindText(stmt, 7, formatDate(thread.createdAt))
-            bindText(stmt, 8, formatDate(thread.updatedAt))
+            bindOptionalText(stmt, 6, thread.botID)
+            bindOptionalText(stmt, 7, thread.worktreePath)
+            bindText(stmt, 8, formatDate(thread.createdAt))
+            bindText(stmt, 9, formatDate(thread.updatedAt))
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw SQLiteStoreError.stepFailed(lastError(db))
             }
@@ -550,12 +551,12 @@ public actor SQLiteStore {
         let sql: String
         if projectID != nil {
             sql = """
-            SELECT id, project_id, title, engine_id, api_bot_id, worktree_path, created_at, updated_at
+            SELECT id, project_id, title, engine_id, api_bot_id, bot_id, worktree_path, created_at, updated_at
             FROM threads WHERE project_id = ? ORDER BY updated_at DESC;
             """
         } else {
             sql = """
-            SELECT id, project_id, title, engine_id, api_bot_id, worktree_path, created_at, updated_at
+            SELECT id, project_id, title, engine_id, api_bot_id, bot_id, worktree_path, created_at, updated_at
             FROM threads ORDER BY updated_at DESC;
             """
         }
@@ -573,8 +574,8 @@ public actor SQLiteStore {
                 let id = columnText(stmt, 0),
                 let pid = columnText(stmt, 1),
                 let title = columnText(stmt, 2),
-                let createdAt = columnText(stmt, 6),
-                let updatedAt = columnText(stmt, 7)
+                let createdAt = columnText(stmt, 7),
+                let updatedAt = columnText(stmt, 8)
             else { continue }
             items.append(ThreadRecord(
                 id: id,
@@ -582,7 +583,8 @@ public actor SQLiteStore {
                 title: title,
                 engineID: columnText(stmt, 3).flatMap(EngineID.init(rawValue:)),
                 apiBotID: columnText(stmt, 4),
-                worktreePath: columnText(stmt, 5),
+                botID: columnText(stmt, 5),
+                worktreePath: columnText(stmt, 6),
                 createdAt: parseDate(createdAt),
                 updatedAt: parseDate(updatedAt)
             ))
