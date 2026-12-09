@@ -41,6 +41,8 @@ public final class LocalServer: @unchecked Sendable {
     private let dataDir: URL
     private let socketPath: String?
     private let tcpAddress: String?
+    private let webDir: URL?
+    private let brandDir: URL?
 
     private var udsFD: Int32 = -1
     private var tcpFD: Int32 = -1
@@ -52,12 +54,40 @@ public final class LocalServer: @unchecked Sendable {
     public private(set) var boundTCPAddress: String?
     public private(set) var runtimeFilePath: String?
 
-    public init(core: RitaRuntimeCore, config: RuntimeConfig) {
+    public init(core: RitaRuntimeCore, config: RuntimeConfig, webDir: URL? = nil) {
         self.core = core
         self.authToken = config.authToken
         self.dataDir = config.dataDir
         self.socketPath = config.socketPath
         self.tcpAddress = config.tcpAddress
+        let resolvedWeb = webDir ?? Self.resolveWebDir()
+        self.webDir = resolvedWeb
+        self.brandDir = resolvedWeb?.deletingLastPathComponent().appendingPathComponent("brand")
+    }
+
+    private static func resolveWebDir() -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let envDir = ProcessInfo.processInfo.environment["RITA_WEB_DIR"], !envDir.isEmpty {
+            candidates.append(URL(fileURLWithPath: envDir, isDirectory: true))
+        }
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+        candidates.append(cwd.appendingPathComponent("web", isDirectory: true))
+        if let execPath = CommandLine.arguments.first {
+            let execURL = URL(fileURLWithPath: execPath).standardizedFileURL
+            var dir = execURL.deletingLastPathComponent()
+            for _ in 0..<5 {
+                candidates.append(dir.appendingPathComponent("web", isDirectory: true))
+                dir = dir.deletingLastPathComponent()
+            }
+        }
+        for url in candidates {
+            let index = url.appendingPathComponent("index.html")
+            if fm.fileExists(atPath: index.path) {
+                return url.standardizedFileURL
+            }
+        }
+        return nil
     }
 
     public func start() throws -> RuntimeHandshake {
@@ -261,6 +291,9 @@ public final class LocalServer: @unchecked Sendable {
                 }
                 var noSigPipe: Int32 = 1
                 setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                // D4: Enforce 5s read timeout so a stalled local client cannot tie up a connection forever
+                var rcvTimeout = timeval(tv_sec: 5, tv_usec: 0)
+                setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
                 Task.detached { [weak self] in
                     await self?.handleClient(fd: clientFD)
                 }
@@ -274,15 +307,71 @@ public final class LocalServer: @unchecked Sendable {
         return isStopped
     }
 
+    private enum HTTPReadOutcome {
+        case parsed(ParsedHTTPRequest)
+        case payloadTooLarge
+        case failed
+    }
+
+    /// Constant-time UTF-8 comparison to prevent timing side-channels on bearer token auth (D4).
+    public static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        var diff: UInt8 = UInt8(truncatingIfNeeded: a.count ^ b.count)
+        let len = max(a.count, b.count)
+        for i in 0..<len {
+            let av: UInt8 = i < a.count ? a[i] : 0
+            let bv: UInt8 = i < b.count ? b[i] : 0
+            diff |= (av ^ bv)
+        }
+        return diff == 0 && a.count == b.count
+    }
+
+    /// Validates Host header against localhost / loopback to block DNS rebinding attacks (D4).
+    public static func isAllowedHostHeader(_ host: String?) -> Bool {
+        guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return true // UDS requests without Host header are local-only
+        }
+        let hostOnly: String
+        if raw.hasPrefix("[") {
+            hostOnly = raw.components(separatedBy: "]").first.map { $0 + "]" } ?? raw
+        } else {
+            hostOnly = raw.components(separatedBy: ":").first ?? raw
+        }
+        return hostOnly == "localhost" || hostOnly == "127.0.0.1" || hostOnly == "[::1]"
+    }
+
     private func handleClient(fd: Int32) async {
-        guard let request = readHTTPRequest(fd: fd) else {
+        let request: ParsedHTTPRequest
+        switch readHTTPRequest(fd: fd) {
+        case .parsed(let req):
+            request = req
+        case .payloadTooLarge:
+            sendJSON(fd: fd, status: 413, statusText: "Payload Too Large", payload: ["error": "payload_too_large"])
+            Darwin.close(fd)
+            return
+        case .failed:
             Darwin.close(fd)
             return
         }
 
-        // Verify bearer token
+        // D4: Block DNS rebinding via foreign Host header
+        guard Self.isAllowedHostHeader(request.headers["host"]) else {
+            sendJSON(fd: fd, status: 403, statusText: "Forbidden", payload: ["error": "forbidden_host"])
+            Darwin.close(fd)
+            return
+        }
+
+        // Static Web UI routes (served only after Host check; index.html injects ephemeral session token via <meta>)
+        if request.method == "GET" && serveStaticWebAssetIfMatched(fd: fd, path: request.path) {
+            Darwin.close(fd)
+            return
+        }
+
+        // D4: Constant-time bearer token verification
         let expectedAuth = "Bearer \(authToken)"
-        guard request.headers["authorization"] == expectedAuth else {
+        guard let providedAuth = request.headers["authorization"],
+              Self.constantTimeEqual(providedAuth, expectedAuth) else {
             sendJSON(fd: fd, status: 401, statusText: "Unauthorized", payload: ["error": "unauthorized"])
             Darwin.close(fd)
             return
@@ -290,6 +379,12 @@ public final class LocalServer: @unchecked Sendable {
 
         if request.method == "GET" && request.path == "/v1/events" {
             await handleSSE(fd: fd, request: request)
+            Darwin.close(fd)
+            return
+        }
+
+        if request.method == "POST" && request.path == "/v1/chat" {
+            await handleChatSSE(fd: fd, request: request)
             Darwin.close(fd)
             return
         }
@@ -328,6 +423,162 @@ public final class LocalServer: @unchecked Sendable {
                 let thread = try await core.createThread(req)
                 sendEncodable(fd: fd, status: 201, statusText: "Created", value: thread)
 
+            case ("GET", "/v1/bots"):
+                let bots = try await core.listBots()
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: bots)
+
+            case ("POST", "/v1/bots"):
+                let req = try RitaJSON.makeDecoder().decode(CreateBotRequest.self, from: request.body)
+                let bot = try await core.createBot(req)
+                sendEncodable(fd: fd, status: 201, statusText: "Created", value: bot)
+
+            case ("POST", "/v1/bots/memory"):
+                struct BotMemReq: Decodable {
+                    let botID: String
+                    let addLines: [String]?
+                    let removeLines: [String]?
+                    let writer: String?
+                    enum CodingKeys: String, CodingKey {
+                        case botID = "bot_id"
+                        case addLines = "add_lines"
+                        case removeLines = "remove_lines"
+                        case writer
+                    }
+                }
+                let req = try RitaJSON.makeDecoder().decode(BotMemReq.self, from: request.body)
+                let merged = try await core.applyBotMemoryChange(
+                    botID: req.botID,
+                    change: BotMemoryChange(
+                        addLines: req.addLines ?? [],
+                        removeLines: req.removeLines ?? [],
+                        writer: req.writer ?? "human"
+                    )
+                )
+                sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["memory": merged])
+
+            case ("GET", "/v1/bots/files"):
+                guard let botID = request.queryItems["bot_id"], !botID.isEmpty else {
+                    sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "missing_bot_id"])
+                    return
+                }
+                let files = try await core.readBotHomeFiles(botID: botID)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: files)
+
+            case ("POST", "/v1/bots/soul"):
+                struct SoulReq: Decodable {
+                    let botID: String
+                    let soulMarkdown: String
+                    enum CodingKeys: String, CodingKey {
+                        case botID = "bot_id"
+                        case soulMarkdown = "soul_markdown"
+                    }
+                }
+                let req = try RitaJSON.makeDecoder().decode(SoulReq.self, from: request.body)
+                try await core.updateBotSoul(botID: req.botID, soulMarkdown: req.soulMarkdown)
+                sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["ok": "true"])
+
+            case ("GET", "/v1/inbox"):
+                let statusFilter = request.queryItems["status"].flatMap(NeedsYouStatus.init(rawValue:))
+                let items = try await core.listNeedsYouItems(status: statusFilter)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: items)
+
+            case ("POST", "/v1/inbox/resolve"):
+                struct ResolveReq: Decodable {
+                    let id: String
+                    let status: NeedsYouStatus?
+                    let resolution: String?
+                }
+                let req = try RitaJSON.makeDecoder().decode(ResolveReq.self, from: request.body)
+                try await core.resolveNeedsYouItem(id: req.id, status: req.status ?? .resolved, resolution: req.resolution)
+                sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["ok": "true"])
+
+            case ("GET", "/v1/schedules"):
+                let schedules = try await core.listBotSchedules()
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: schedules)
+
+            case ("POST", "/v1/schedules"):
+                let req = try RitaJSON.makeDecoder().decode(BotScheduleRecord.self, from: request.body)
+                let saved = try await core.createBotSchedule(req)
+                sendEncodable(fd: fd, status: 201, statusText: "Created", value: saved)
+
+            case ("POST", "/v1/workers/dispatch"):
+                struct DispatchReq: Decodable {
+                    let projectID: String
+                    let title: String
+                    let brief: String
+                    let engineID: EngineID?
+                    let parentThreadID: String?
+                    let botID: String?
+                    enum CodingKeys: String, CodingKey {
+                        case title, brief
+                        case projectID = "project_id"
+                        case engineID = "engine_id"
+                        case parentThreadID = "parent_thread_id"
+                        case botID = "bot_id"
+                    }
+                }
+                let req = try RitaJSON.makeDecoder().decode(DispatchReq.self, from: request.body)
+                let result = try await core.dispatchIsolatedWorker(
+                    projectID: req.projectID,
+                    title: req.title,
+                    brief: req.brief,
+                    engineID: req.engineID ?? .claude,
+                    parentThreadID: req.parentThreadID,
+                    botID: req.botID
+                )
+                sendEncodable(fd: fd, status: 201, statusText: "Created", value: result)
+
+            case ("POST", "/v1/workers/merge"):
+                struct MergeReq: Decodable {
+                    let projectID: String
+                    let worktreePath: String
+                    let branchName: String
+                    let inboxItemID: String?
+                    let removeAfterMerge: Bool?
+                    enum CodingKeys: String, CodingKey {
+                        case projectID = "project_id"
+                        case worktreePath = "worktree_path"
+                        case branchName = "branch_name"
+                        case inboxItemID = "inbox_item_id"
+                        case removeAfterMerge = "remove_after_merge"
+                    }
+                }
+                let req = try RitaJSON.makeDecoder().decode(MergeReq.self, from: request.body)
+                let res = try await core.mergeIsolatedWorker(
+                    projectID: req.projectID,
+                    worktreePath: req.worktreePath,
+                    branchName: req.branchName,
+                    inboxItemID: req.inboxItemID,
+                    removeAfterMerge: req.removeAfterMerge ?? true
+                )
+                sendEncodable(fd: fd, status: res.merged ? 200 : 409, statusText: res.merged ? "OK" : "Conflict", value: res)
+
+            case ("GET", "/v1/session-info"):
+                guard let threadID = request.queryItems["thread_id"], !threadID.isEmpty,
+                      let participantKey = request.queryItems["participant_key"], !participantKey.isEmpty else {
+                    sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "missing_params"])
+                    return
+                }
+                let rec = try await core.activeSessionInfo(threadID: threadID, participantKey: participantKey)
+                if let rec {
+                    sendEncodable(fd: fd, status: 200, statusText: "OK", value: rec)
+                } else {
+                    sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["state": "none"])
+                }
+
+            case ("POST", "/v1/session/reset"):
+                struct ResetReq: Decodable {
+                    let threadID: String
+                    let participantKey: String
+                    enum CodingKeys: String, CodingKey {
+                        case threadID = "thread_id"
+                        case participantKey = "participant_key"
+                    }
+                }
+                let req = try RitaJSON.makeDecoder().decode(ResetReq.self, from: request.body)
+                try await core.retireActiveSession(threadID: req.threadID, participantKey: req.participantKey, reason: .manual)
+                sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["ok": "true"])
+
             case ("GET", "/v1/api-bots"):
                 let bots = try await core.listAPIBots()
                 sendEncodable(fd: fd, status: 200, statusText: "OK", value: bots)
@@ -336,6 +587,54 @@ public final class LocalServer: @unchecked Sendable {
                 let req = try RitaJSON.makeDecoder().decode(CreateAPIBotRequest.self, from: request.body)
                 let bot = try await core.createAPIBot(req)
                 sendEncodable(fd: fd, status: 201, statusText: "Created", value: bot)
+
+            case ("GET", "/v1/state"):
+                let fields: Set<String>? = request.queryItems["fields"].map { raw in
+                    Set(raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+                }
+                let sinceRev = request.queryItems["since_revision"].flatMap(Int64.init)
+                if fields != nil || sinceRev != nil {
+                    let scoped = try await core.dumpWorkspaceStateScoped(fields: fields, sinceRevision: sinceRev)
+                    sendEncodable(fd: fd, status: 200, statusText: "OK", value: scoped)
+                } else {
+                    let state = try await core.dumpWorkspaceState()
+                    sendEncodable(fd: fd, status: 200, statusText: "OK", value: state)
+                }
+
+            case ("POST", "/v1/state/patch"):
+                let dryRun = request.queryItems["dry_run"] == "1" || request.queryItems["dry_run"] == "true"
+                let actor = request.queryItems["actor"] ?? "agent"
+                let result = try await core.applyWorkspaceStatePatch(rawPatchJSON: request.body, dryRun: dryRun, actor: actor)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: result)
+
+            case ("POST", "/v1/state/undo"):
+                let actor = request.queryItems["actor"] ?? "agent"
+                let result = try await core.undoWorkspaceState(actor: actor)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: result)
+
+            case ("POST", "/v1/state/delete"):
+                let req = try RitaJSON.makeDecoder().decode(WorkspaceDeleteRequest.self, from: request.body)
+                let result = try await core.deleteWorkspaceEntity(
+                    kind: req.kind,
+                    id: req.id,
+                    confirmed: req.confirmed,
+                    actor: req.actor ?? "agent"
+                )
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: result)
+
+            case ("POST", "/v1/state/lease"):
+                let req = try RitaJSON.makeDecoder().decode(WorkspaceLeaseRequest.self, from: request.body)
+                let lease = try await core.acquireStateLease(holder: req.holder, ttlSeconds: req.ttlSeconds ?? 60)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: lease)
+
+            case ("DELETE", "/v1/state/lease"):
+                try await core.releaseStateLease(holder: request.queryItems["holder"])
+                sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["ok": "true"])
+
+            case ("GET", "/v1/state/audit"):
+                let limit = request.queryItems["limit"].flatMap(Int.init) ?? 20
+                let entries = try await core.listStateAudit(limit: limit)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: entries)
 
             case ("POST", "/v1/events/notify"):
                 let threadID = request.queryItems["thread_id"]
@@ -346,9 +645,109 @@ public final class LocalServer: @unchecked Sendable {
                 )
                 sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["ok": "true"])
 
+            case ("GET", "/v1/quotas"):
+                let quotas = try await core.fetchLiveQuotas()
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: quotas)
+
+            case ("GET", "/v1/messages"):
+                guard let threadID = request.queryItems["thread_id"], !threadID.isEmpty else {
+                    sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "missing_thread_id"])
+                    return
+                }
+                let messages = try await core.listMessages(threadID: threadID)
+                let runs = (try? await core.listRuns(threadID: threadID)) ?? []
+                let bots = (try? await core.listAPIBots()) ?? []
+                let runsByID = Dictionary(uniqueKeysWithValues: runs.map { ($0.id, $0) })
+                let botsByID = Dictionary(uniqueKeysWithValues: bots.map { ($0.id, $0) })
+                let enriched = messages.map { msg -> WebMessageRecord in
+                    let run = msg.runID.flatMap { runsByID[$0] }
+                    var authorID: String? = nil
+                    var authorName: String? = nil
+                    if msg.role == .assistant, let run {
+                        authorID = run.targetID
+                        if run.targetKind == "api_bot" {
+                            authorName = botsByID[run.targetID]?.name ?? "API Agent"
+                        } else if let eng = EngineID(rawValue: run.targetID) {
+                            authorName = eng.displayName
+                        }
+                    }
+                    return WebMessageRecord(
+                        id: msg.id,
+                        threadID: msg.threadID,
+                        role: msg.role,
+                        content: msg.content,
+                        runID: msg.runID,
+                        authorID: authorID,
+                        authorName: authorName,
+                        createdAt: msg.createdAt
+                    )
+                }
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: enriched)
+
+            case ("GET", "/v1/plugins/diagnostics"):
+                let projectRoot = request.queryItems["project_root"]
+                let plugins = await core.discoverPlugins(projectRoot: projectRoot)
+                let graph = PluginDependencyResolver.resolve(manifests: plugins.map(\.manifest))
+                let diag = WebPluginDiagnostics(
+                    pluginCount: plugins.count,
+                    enabledCount: plugins.filter(\.enabled).count,
+                    dependencyGraph: graph
+                )
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: diag)
+
+            case ("GET", "/v1/plugins"):
+                let projectRoot = request.queryItems["project_root"]
+                let plugins = await core.discoverPlugins(projectRoot: projectRoot)
+                let response = WebPluginsResponse(
+                    plugins: plugins,
+                    marketplace: PluginInstaller.defaultRegistryEntries
+                )
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: response)
+
+            case ("POST", "/v1/plugins/toggle"):
+                struct ToggleReq: Decodable { let id: String; let enabled: Bool }
+                let req = try RitaJSON.makeDecoder().decode(ToggleReq.self, from: request.body)
+                let updated = try await core.setPluginEnabled(id: req.id, enabled: req.enabled)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: updated)
+
+            case ("GET", "/v1/files"):
+                guard let projectID = request.queryItems["project_id"], !projectID.isEmpty else {
+                    sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "missing_project_id"])
+                    return
+                }
+                let subpath = request.queryItems["subpath"] ?? ""
+                let listing = try await listProjectFiles(projectID: projectID, subpath: subpath)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: listing)
+
+            case ("GET", "/v1/file"):
+                guard let projectID = request.queryItems["project_id"], !projectID.isEmpty,
+                      let relPath = request.queryItems["path"], !relPath.isEmpty else {
+                    sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "missing_params"])
+                    return
+                }
+                let filePayload = try await readProjectFile(projectID: projectID, relPath: relPath)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: filePayload)
+
+            case ("GET", "/v1/git/diff"):
+                guard let projectID = request.queryItems["project_id"], !projectID.isEmpty else {
+                    sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "missing_project_id"])
+                    return
+                }
+                let diffPayload = try await readProjectGitDiff(projectID: projectID)
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: diffPayload)
+
             default:
                 sendJSON(fd: fd, status: 404, statusText: "Not Found", payload: ["error": "not_found"])
             }
+        } catch let stateErr as WorkspaceStateError {
+            let status = stateErr.httpStatusCode
+            let statusText: String
+            switch status {
+            case 404: statusText = "Not Found"
+            case 409: statusText = "Conflict"
+            default: statusText = "Unprocessable Entity"
+            }
+            sendEncodable(fd: fd, status: status, statusText: statusText, value: stateErr.structuredPayload())
         } catch {
             sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": error.localizedDescription])
         }
@@ -395,7 +794,9 @@ public final class LocalServer: @unchecked Sendable {
 
     // MARK: - Minimal HTTP/1.1 Parser & Writer
 
-    private func readHTTPRequest(fd: Int32) -> ParsedHTTPRequest? {
+    private static let maxBodyBytes: Int = 1_048_576 // 1 MB hard cap (D4)
+
+    private func readHTTPRequest(fd: Int32) -> HTTPReadOutcome {
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         let headerDelimiter = Data([13, 10, 13, 10]) // \r\n\r\n
@@ -403,20 +804,20 @@ public final class LocalServer: @unchecked Sendable {
         var headerEndRange: Range<Data.Index>?
         while headerEndRange == nil {
             let count = Darwin.read(fd, &chunk, chunk.count)
-            if count <= 0 { return nil }
+            if count <= 0 { return .failed }
             buffer.append(chunk, count: count)
-            if buffer.count > 1_048_576 { return nil }
+            if buffer.count > 65_536 { return .payloadTooLarge }
             headerEndRange = buffer.range(of: headerDelimiter)
         }
 
-        guard let delimiterRange = headerEndRange else { return nil }
+        guard let delimiterRange = headerEndRange else { return .failed }
         let headerData = buffer[..<delimiterRange.lowerBound]
-        guard let headerString = String(data: headerData, encoding: .utf8) else { return nil }
+        guard let headerString = String(data: headerData, encoding: .utf8) else { return .failed }
 
         let lines = headerString.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard let requestLine = lines.first else { return .failed }
         let parts = requestLine.split(separator: " ", maxSplits: 2)
-        guard parts.count >= 2 else { return nil }
+        guard parts.count >= 2 else { return .failed }
         let method = String(parts[0])
         let rawTarget = String(parts[1])
 
@@ -429,12 +830,21 @@ public final class LocalServer: @unchecked Sendable {
         }
 
         let contentLength = headers["content-length"].flatMap(Int.init) ?? 0
+        if contentLength < 0 || contentLength > Self.maxBodyBytes {
+            return .payloadTooLarge
+        }
         var body = Data(buffer[delimiterRange.upperBound...])
+        if body.count > Self.maxBodyBytes {
+            return .payloadTooLarge
+        }
         while body.count < contentLength {
             let remaining = min(4096, contentLength - body.count)
             let count = Darwin.read(fd, &chunk, remaining)
             if count <= 0 { break }
             body.append(chunk, count: count)
+            if body.count > Self.maxBodyBytes {
+                return .payloadTooLarge
+            }
         }
         if body.count > contentLength {
             body = body.prefix(contentLength)
@@ -447,13 +857,13 @@ public final class LocalServer: @unchecked Sendable {
             queryItems[item.name] = item.value ?? ""
         }
 
-        return ParsedHTTPRequest(
+        return .parsed(ParsedHTTPRequest(
             method: method,
             path: path,
             queryItems: queryItems,
             headers: headers,
             body: body
-        )
+        ))
     }
 
     private func sendEncodable<T: Encodable>(fd: Int32, status: Int, statusText: String, value: T) {
@@ -466,8 +876,535 @@ public final class LocalServer: @unchecked Sendable {
         sendRawResponse(fd: fd, status: status, statusText: statusText, body: data)
     }
 
+    // MARK: - Static Web UI Serving & Web Inspector Helpers
+
+    private struct WebPluginDiagnostics: Encodable {
+        let pluginCount: Int
+        let enabledCount: Int
+        let dependencyGraph: PluginDependencyGraphResult
+
+        enum CodingKeys: String, CodingKey {
+            case pluginCount = "plugin_count"
+            case enabledCount = "enabled_count"
+            case dependencyGraph = "dependency_graph"
+        }
+    }
+
+    private struct WebPluginsResponse: Encodable {
+        let plugins: [DiscoveredPlugin]
+        let marketplace: [PluginRegistryEntry]
+    }
+
+    private struct WebFileEntry: Encodable {
+        let name: String
+        let path: String
+        let isDirectory: Bool
+    }
+
+    private struct WebFileContentResponse: Encodable {
+        let path: String
+        let content: String
+        let truncated: Bool
+    }
+
+    private struct WebGitDiffResponse: Encodable {
+        let branch: String
+        let status: String
+        let diff: String
+    }
+
+    private struct WebMessageRecord: Encodable {
+        let id: String
+        let threadID: String
+        let role: MessageRole
+        let content: String
+        let runID: String?
+        let authorID: String?
+        let authorName: String?
+        let createdAt: Date
+
+        enum CodingKeys: String, CodingKey {
+            case id, role, content
+            case threadID = "thread_id"
+            case runID = "run_id"
+            case authorID = "author_id"
+            case authorName = "author_name"
+            case createdAt = "created_at"
+        }
+    }
+
+    private struct WebChatTarget: Decodable, Sendable {
+        let engineID: String?
+        let apiBotID: String?
+        let model: String?
+
+        enum CodingKeys: String, CodingKey {
+            case engineID = "engine_id"
+            case apiBotID = "api_bot_id"
+            case model
+        }
+    }
+
+    private struct WebChatRequest: Decodable, Sendable {
+        let threadID: String
+        let prompt: String
+        let engineID: String?
+        let apiBotID: String?
+        let model: String?
+        let targets: [WebChatTarget]?
+        let includeGitContext: Bool?
+        let contextPolicy: ContextPolicy?
+        let botID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case threadID = "thread_id"
+            case prompt
+            case engineID = "engine_id"
+            case apiBotID = "api_bot_id"
+            case model
+            case targets
+            case includeGitContext = "include_git_context"
+            case contextPolicy = "context_policy"
+            case botID = "bot_id"
+        }
+    }
+
+    private func serveStaticWebAssetIfMatched(fd: Int32, path: String) -> Bool {
+        guard let webDir else { return false }
+        let fm = FileManager.default
+
+        switch path {
+        case "/", "/index.html":
+            let fileURL = webDir.appendingPathComponent("index.html")
+            guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
+                sendRawResponse(fd: fd, status: 404, statusText: "Not Found", body: Data("{\"error\":\"web_index_missing\"}".utf8))
+                return true
+            }
+            let metaTag = "<meta name=\"rita-token\" content=\"\(authToken)\">"
+            let html: String
+            if raw.contains("<!-- RITA_TOKEN_META -->") {
+                html = raw.replacingOccurrences(of: "<!-- RITA_TOKEN_META -->", with: metaTag)
+            } else {
+                html = raw.replacingOccurrences(of: "</head>", with: "  \(metaTag)\n</head>")
+            }
+            sendBinaryResponse(fd: fd, status: 200, statusText: "OK", contentType: "text/html; charset=utf-8", body: Data(html.utf8))
+            return true
+
+        case "/styles.css":
+            let fileURL = webDir.appendingPathComponent("styles.css")
+            guard let data = try? Data(contentsOf: fileURL) else { return false }
+            sendBinaryResponse(fd: fd, status: 200, statusText: "OK", contentType: "text/css; charset=utf-8", body: data)
+            return true
+
+        case "/app.js":
+            let fileURL = webDir.appendingPathComponent("app.js")
+            guard let data = try? Data(contentsOf: fileURL) else { return false }
+            sendBinaryResponse(fd: fd, status: 200, statusText: "OK", contentType: "application/javascript; charset=utf-8", body: data)
+            return true
+
+        case "/brand/rita-icon.png", "/favicon.png":
+            let candidates: [URL] = [
+                brandDir?.appendingPathComponent("rita-icon-clean.png"),
+                brandDir?.appendingPathComponent("rita-icon.png")
+            ].compactMap { $0 }
+            for url in candidates where fm.fileExists(atPath: url.path) {
+                if let data = try? Data(contentsOf: url) {
+                    sendBinaryResponse(fd: fd, status: 200, statusText: "OK", contentType: "image/png", body: data)
+                    return true
+                }
+            }
+            return false
+
+        default:
+            return false
+        }
+    }
+
+    private func buildCompactGitGroundTruth(workdir: String) -> String? {
+        RitaRuntimeCore.buildCompactGitGroundTruth(workdir: workdir)
+    }
+
+    private func handleChatSSE(fd: Int32, request: ParsedHTTPRequest) async {
+        guard let req = try? RitaJSON.makeDecoder().decode(WebChatRequest.self, from: request.body) else {
+            sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "invalid_chat_request"])
+            return
+        }
+        let prompt = req.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            sendJSON(fd: fd, status: 400, statusText: "Bad Request", payload: ["error": "empty_prompt"])
+            return
+        }
+
+        let header = """
+        HTTP/1.1 200 OK\r
+        Content-Type: text/event-stream\r
+        Cache-Control: no-cache\r
+        Connection: close\r
+        \r
+        """
+        guard writeAll(fd: fd, data: Data(header.utf8)) else { return }
+
+        let sseLock = NSLock()
+        @Sendable func emitSSE(_ obj: [String: Any]) {
+            guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                  let str = String(data: data, encoding: .utf8) else { return }
+            sseLock.lock()
+            _ = self.writeAll(fd: fd, data: Data("data: \(str)\n\n".utf8))
+            sseLock.unlock()
+        }
+
+        do {
+            let allThreads = try await core.listThreads()
+            guard let thread = allThreads.first(where: { $0.id == req.threadID }) else {
+                emitSSE(["type": "error", "message": "未找到会话"])
+                return
+            }
+            let projects = try await core.listProjects()
+            let projectRoot = projects.first(where: { $0.id == thread.projectID })?.rootPath
+            let workdir = RitaRuntimeCore.effectiveWorkingDirectory(
+                projectRoot: projectRoot,
+                threadWorktreePath: thread.worktreePath
+            ) ?? FileManager.default.currentDirectoryPath
+            let workspaceFP = RitaRuntimeCore.resolveWorkspaceFingerprint(
+                repoRoot: projectRoot,
+                worktreePath: thread.worktreePath
+            )
+            let sessionPolicy: SessionPolicy = (thread.worktreePath == "__direct_bot__") ? .directBot : .project
+
+            let priorMessages = try await core.listMessages(threadID: thread.id)
+            let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
+            _ = try await core.insertMessage(userMsg)
+            emitSSE(["type": "user_saved", "message_id": userMsg.id])
+
+            let rawTargets: [WebChatTarget]
+            if let list = req.targets, !list.isEmpty {
+                rawTargets = list
+            } else {
+                rawTargets = [WebChatTarget(engineID: req.engineID, apiBotID: req.apiBotID, model: req.model)]
+            }
+
+            let gitGroundTruth: String? = (req.includeGitContext == true || rawTargets.count > 1)
+                ? buildCompactGitGroundTruth(workdir: workdir)
+                : nil
+
+            let apiBots = (try? await core.listAPIBots()) ?? []
+            let priorRuns = (try? await core.listRuns(threadID: thread.id)) ?? []
+            let runsByID = Dictionary(uniqueKeysWithValues: priorRuns.map { ($0.id, $0) })
+
+            // Run 1 or N @mentioned agents in parallel while sharing one timeline + incremental watermark
+            await withTaskGroup(of: Void.self) { group in
+                for target in rawTargets {
+                    group.addTask {
+                        let runID = UUID().uuidString
+                        let isAPIBot = (target.apiBotID != nil && !(target.apiBotID ?? "").isEmpty)
+                        let resolvedEngine = target.engineID.flatMap { EngineID(rawValue: $0) } ?? thread.engineID ?? .claude
+                        let targetID = isAPIBot ? (target.apiBotID ?? "") : resolvedEngine.rawValue
+                        let authorName: String = isAPIBot
+                            ? (apiBots.first(where: { $0.id == targetID })?.name ?? "API Agent")
+                            : resolvedEngine.displayName
+
+                        emitSSE([
+                            "type": "agent_start",
+                            "run_id": runID,
+                            "target_id": targetID,
+                            "author_name": authorName
+                        ])
+
+                        _ = try? await self.core.insertRun(RunRecord(
+                            id: runID,
+                            threadID: thread.id,
+                            targetKind: isAPIBot ? "api_bot" : "engine",
+                            targetID: targetID,
+                            status: .running
+                        ))
+
+                        var accumulated = ""
+                        do {
+                            if isAPIBot, let bot = apiBots.first(where: { $0.id == targetID }) {
+                                var turns = priorMessages.map { ChatTurn(role: $0.role == .user ? "user" : "assistant", content: $0.content) }
+                                let effectiveUserPrompt = gitGroundTruth.map { "\($0)\n\n\(prompt)" } ?? prompt
+                                turns.append(ChatTurn(role: "user", content: effectiveUserPrompt))
+                                let stream = try await self.core.streamAPIBot(bot: bot, turns: turns, modelOverride: target.model)
+                                for try await chunk in stream {
+                                    accumulated.append(chunk)
+                                    emitSSE(["type": "delta", "run_id": runID, "target_id": targetID, "author_name": authorName, "text": chunk])
+                                }
+                            } else {
+                                let participantKey = "engine:\(resolvedEngine.rawValue)"
+                                let serializerKey = "\(thread.id):\(participantKey)"
+                                let contextPolicy = req.contextPolicy ?? .onDemand
+
+                                // P0 #3: Serialize concurrent turns targeting the same (thread, participant)
+                                try await self.core.turnSerializer.withLock(key: serializerKey) {
+                                    var turnAccumulated = ""
+                                    // P0 #1 & #2: If a first-class Bot is active, enforce RULES.md SHA-256 + receipt + permissionMode
+                                    var effectivePermissionMode: BotPermissionMode = .ask
+                                    var botPreamble: String? = nil
+                                    if let activeBotID = req.botID, !activeBotID.isEmpty,
+                                       let bot = try await self.core.listBots().first(where: { $0.id == activeBotID }) {
+                                        let receipt = try await self.core.botHomeManager.assemblePromptWithReceipt(
+                                            for: bot,
+                                            contextPolicy: contextPolicy
+                                        )
+                                        effectivePermissionMode = bot.permissionMode
+                                        botPreamble = receipt.promptPreamble
+                                        emitSSE([
+                                            "type": "bot_receipt",
+                                            "run_id": runID,
+                                            "bot_id": receipt.botID,
+                                            "rules_verified": receipt.rulesVerified,
+                                            "injected_memory_line_count": receipt.injectedMemoryLineCount
+                                        ])
+                                    }
+
+                                    let (activeSession, decision) = (try? await self.core.decideSession(
+                                        threadID: thread.id,
+                                        participantKey: participantKey,
+                                        policy: sessionPolicy,
+                                        workspace: workspaceFP
+                                    )) ?? (nil, SessionDecision(action: .startFresh, resumeSessionID: nil, nextEpoch: 1, retireReason: nil, needsDeterministicHandoff: false))
+
+                                    let priorTuples = priorMessages.map { msg -> (id: String, author: String, content: String) in
+                                        if msg.role == .user { return (msg.id, "用户", msg.content) }
+                                        let r = msg.runID.flatMap { runsByID[$0] }
+                                        let name = r.flatMap { EngineID(rawValue: $0.targetID)?.displayName } ?? resolvedEngine.displayName
+                                        return (msg.id, name, msg.content)
+                                    }
+                                    let priorRoleTuples = priorMessages.map { msg -> (role: MessageRole, author: String, content: String) in
+                                        if msg.role == .user { return (.user, "用户", msg.content) }
+                                        let r = msg.runID.flatMap { runsByID[$0] }
+                                        let name = r.flatMap { EngineID(rawValue: $0.targetID)?.displayName } ?? resolvedEngine.displayName
+                                        return (.assistant, name, msg.content)
+                                    }
+
+                                    var basePrompt: String
+                                    if contextPolicy == .off {
+                                        basePrompt = prompt
+                                    } else if decision.needsDeterministicHandoff, let reason = decision.retireReason {
+                                        let handoff = SessionHandoff.buildDeterministic(
+                                            reason: reason,
+                                            previousEpoch: activeSession?.epoch ?? max(1, decision.nextEpoch - 1),
+                                            recentMessages: priorRoleTuples,
+                                            gitGroundTruth: gitGroundTruth ?? RitaRuntimeCore.buildCompactGitGroundTruth(workdir: workdir)
+                                        )
+                                        basePrompt = "\(handoff.promptBlock)\n\n当前指令：\n\(prompt)"
+                                    } else {
+                                        let deltaPrompt = RitaRuntimeCore.buildDeltaPrompt(
+                                            prompt: prompt,
+                                            priorMessages: priorTuples,
+                                            lastSyncedMessageID: activeSession?.lastSyncedMessageID
+                                        )
+                                        basePrompt = gitGroundTruth.map { "\($0)\n\n\(deltaPrompt)" } ?? deltaPrompt
+                                    }
+                                    if let botPreamble, !botPreamble.isEmpty {
+                                        basePrompt = "\(botPreamble)\n\n\(basePrompt)"
+                                    } else if contextPolicy == .onDemand {
+                                        basePrompt += "\n\n（如需项目历史约定或踩坑记录，可按需调用 memory_context）"
+                                    }
+
+                                    var capturedSessionID = decision.resumeSessionID
+                                    var resumeToUse = decision.resumeSessionID
+                                    var didAutoHealRetry = false
+                                    var failedError: String? = nil
+
+                                    while true {
+                                        failedError = nil
+                                        let stream = await self.core.streamEngineEvents(
+                                            engine: resolvedEngine,
+                                            prompt: basePrompt,
+                                            workingDirectory: workdir,
+                                            resumeSessionID: resumeToUse,
+                                            model: target.model,
+                                            permissionMode: effectivePermissionMode
+                                        )
+                                        for try await event in stream {
+                                            switch event {
+                                            case .text(let chunk):
+                                                turnAccumulated.append(chunk)
+                                                emitSSE(["type": "delta", "run_id": runID, "target_id": targetID, "author_name": authorName, "text": chunk])
+                                            case .error(let msg):
+                                                failedError = msg
+                                            case .sessionID(let sid):
+                                                capturedSessionID = sid
+                                            }
+                                        }
+                                        // Rule 5: Auto-heal corrupted --resume session (0 emitted text -> retire with resume_failed & retry once fresh)
+                                        if failedError != nil, resumeToUse != nil, turnAccumulated.isEmpty, !didAutoHealRetry {
+                                            didAutoHealRetry = true
+                                            try? await self.core.retireActiveSession(
+                                                threadID: thread.id,
+                                                participantKey: participantKey,
+                                                reason: .resumeFailed
+                                            )
+                                            let handoff = SessionHandoff.buildDeterministic(
+                                                reason: .resumeFailed,
+                                                previousEpoch: activeSession?.epoch ?? decision.nextEpoch,
+                                                recentMessages: priorRoleTuples,
+                                                gitGroundTruth: gitGroundTruth ?? RitaRuntimeCore.buildCompactGitGroundTruth(workdir: workdir)
+                                            )
+                                            basePrompt = "\(handoff.promptBlock)\n\n当前指令：\n\(prompt)"
+                                            if let botPreamble, !botPreamble.isEmpty {
+                                                basePrompt = "\(botPreamble)\n\n\(basePrompt)"
+                                            }
+                                            resumeToUse = nil
+                                            capturedSessionID = nil
+                                            continue
+                                        }
+                                        break
+                                    }
+
+                                    if let errMsg = failedError, turnAccumulated.isEmpty {
+                                        try? await self.core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: errMsg)
+                                        emitSSE(["type": "error", "run_id": runID, "target_id": targetID, "author_name": authorName, "message": errMsg])
+                                        return
+                                    }
+
+                                    let assistantID = UUID().uuidString
+                                    var persistedAssistantID: String? = nil
+                                    if !turnAccumulated.isEmpty {
+                                        _ = try? await self.core.insertMessage(MessageRecord(
+                                            id: assistantID,
+                                            threadID: thread.id,
+                                            role: .assistant,
+                                            content: turnAccumulated,
+                                            runID: runID
+                                        ))
+                                        persistedAssistantID = assistantID
+                                    }
+                                    // Ghost Watermark Fix: NEVER record an uninserted assistantID as watermark!
+                                    let realSyncedID = persistedAssistantID ?? userMsg.id
+                                    if let sid = capturedSessionID, !sid.isEmpty {
+                                        let effectiveEpoch = didAutoHealRetry ? (decision.nextEpoch + 1) : decision.nextEpoch
+                                        try? await self.core.recordSessionTurn(
+                                            threadID: thread.id,
+                                            participantKey: participantKey,
+                                            epoch: effectiveEpoch,
+                                            sessionID: sid,
+                                            workspaceFingerprint: workspaceFP.rawValue,
+                                            lastSyncedMessageID: realSyncedID,
+                                            retirePreviousReason: didAutoHealRetry ? .resumeFailed : decision.retireReason
+                                        )
+                                        try? await self.core.saveSessionBinding(
+                                            threadID: thread.id,
+                                            binding: ThreadSessionBinding(
+                                                participantKey: participantKey,
+                                                externalSessionID: sid,
+                                                lastSyncedMessageID: realSyncedID,
+                                                worktreePath: workdir
+                                            )
+                                        )
+                                    }
+                                    try? await self.core.finishRun(id: runID, status: .completed, exitCode: 0, errorMessage: nil)
+                                    emitSSE(["type": "done", "run_id": runID, "target_id": targetID, "author_name": authorName, "message_id": persistedAssistantID ?? ""])
+                                }
+                                return
+                            }
+
+                            let assistantID = UUID().uuidString
+                            if !accumulated.isEmpty {
+                                _ = try? await self.core.insertMessage(MessageRecord(
+                                    id: assistantID,
+                                    threadID: thread.id,
+                                    role: .assistant,
+                                    content: accumulated,
+                                    runID: runID
+                                ))
+                            }
+                            try? await self.core.finishRun(id: runID, status: .completed, exitCode: 0, errorMessage: nil)
+                            emitSSE(["type": "done", "run_id": runID, "target_id": targetID, "author_name": authorName, "message_id": assistantID])
+                        } catch {
+                            try? await self.core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: error.localizedDescription)
+                            emitSSE(["type": "error", "run_id": runID, "target_id": targetID, "author_name": authorName, "message": error.localizedDescription])
+                        }
+                    }
+                }
+            }
+        } catch {
+            emitSSE(["type": "error", "message": error.localizedDescription])
+        }
+    }
+
+    private func resolveJailedProjectPath(projectID: String, relative: String) async throws -> (root: URL, target: URL) {
+        let projects = try await core.listProjects()
+        guard let project = projects.first(where: { $0.id == projectID }) else {
+            throw NSError(domain: "RitaWeb", code: 404, userInfo: [NSLocalizedDescriptionKey: "项目不存在"])
+        }
+        let rootURL = URL(fileURLWithPath: project.rootPath).standardizedFileURL
+        let cleanRel = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let targetURL = cleanRel.isEmpty
+            ? rootURL
+            : rootURL.appendingPathComponent(cleanRel).standardizedFileURL
+        let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+        guard targetURL.path == rootURL.path || targetURL.path.hasPrefix(rootPrefix) else {
+            throw NSError(domain: "RitaWeb", code: 403, userInfo: [NSLocalizedDescriptionKey: "路径越界被拒绝"])
+        }
+        return (rootURL, targetURL)
+    }
+
+    private func listProjectFiles(projectID: String, subpath: String) async throws -> [WebFileEntry] {
+        let (rootURL, targetURL) = try await resolveJailedProjectPath(projectID: projectID, relative: subpath)
+        let fm = FileManager.default
+        let items = try fm.contentsOfDirectory(at: targetURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        let ignored: Set<String> = [".git", ".build", "node_modules", ".swiftpm", "DerivedData"]
+        let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+
+        var entries: [WebFileEntry] = []
+        for url in items {
+            let name = url.lastPathComponent
+            if ignored.contains(name) { continue }
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let rel = url.standardizedFileURL.path.replacingOccurrences(of: rootPrefix, with: "")
+            entries.append(WebFileEntry(name: name, path: rel, isDirectory: isDir))
+        }
+        return entries.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private func readProjectFile(projectID: String, relPath: String) async throws -> WebFileContentResponse {
+        let (_, targetURL) = try await resolveJailedProjectPath(projectID: projectID, relative: relPath)
+        let data = try Data(contentsOf: targetURL)
+        let maxBytes = 131_072
+        let truncated = data.count > maxBytes
+        let slice = truncated ? data.prefix(maxBytes) : data
+        let content = String(data: slice, encoding: .utf8) ?? "(二进制文件，暂不支持文本预览)"
+        return WebFileContentResponse(path: relPath, content: content, truncated: truncated)
+    }
+
+    private func readProjectGitDiff(projectID: String) async throws -> WebGitDiffResponse {
+        let (rootURL, _) = try await resolveJailedProjectPath(projectID: projectID, relative: "")
+        func runGit(_ args: [String]) -> String {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            proc.arguments = args
+            proc.currentDirectoryURL = rootURL
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                return String(data: data.prefix(131_072), encoding: .utf8) ?? ""
+            } catch {
+                return ""
+            }
+        }
+        let branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let status = runGit(["status", "--short"])
+        let diff = runGit(["diff", "--no-color"])
+        return WebGitDiffResponse(branch: branch.isEmpty ? "HEAD" : branch, status: status, diff: diff)
+    }
+
+    private func sendBinaryResponse(fd: Int32, status: Int, statusText: String, contentType: String, body: Data) {
+        let header = "HTTP/1.1 \(status) \(statusText)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        _ = writeAll(fd: fd, data: Data(header.utf8))
+        _ = writeAll(fd: fd, data: body)
+    }
+
     private func sendRawResponse(fd: Int32, status: Int, statusText: String, body: Data) {
-        let header = "HTTP/1.1 \(status) \(statusText)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 \(status) \(statusText)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store, no-cache\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         _ = writeAll(fd: fd, data: Data(header.utf8))
         _ = writeAll(fd: fd, data: body)
     }

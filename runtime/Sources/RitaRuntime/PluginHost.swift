@@ -323,4 +323,198 @@ public actor PluginHost {
             }
         }
     }
+
+    // MARK: - Multi-Plugin Conflict & Compatibility Engine
+
+    public static let hostVersion = "0.2.0"
+
+    /// Statically analyzes a candidate plugin manifest & directory against all currently installed plugins
+    /// without executing any plugin code (inspired by `regrevia/dsh-install-check`).
+    public func preflightCheck(manifest: PluginManifest, directoryPath: String) -> PluginPreflightReport {
+        let existing = Array(pluginsByID.values).filter { $0.id != manifest.id }
+        let conflicts = Self.analyzeConflicts(candidate: manifest, candidateDir: directoryPath, existing: existing)
+        return PluginPreflightReport(
+            pluginID: manifest.id,
+            pluginName: manifest.name,
+            version: manifest.version,
+            conflicts: conflicts
+        )
+    }
+
+    /// Computes live conflicts across all currently enabled plugins.
+    public func activeConflicts() -> [PluginConflict] {
+        let enabled = pluginsByID.values.filter(\.enabled).sorted { $0.id < $1.id }
+        var seen: [DiscoveredPlugin] = []
+        var all: [PluginConflict] = []
+        for plugin in enabled {
+            let found = Self.analyzeConflicts(
+                candidate: plugin.manifest,
+                candidateDir: plugin.directoryPath,
+                existing: seen
+            )
+            all.append(contentsOf: found)
+            seen.append(plugin)
+        }
+        return all
+    }
+
+    public static func analyzeConflicts(
+        candidate: PluginManifest,
+        candidateDir: String,
+        existing: [DiscoveredPlugin]
+    ) -> [PluginConflict] {
+        var conflicts: [PluginConflict] = []
+
+        // 1. Entrypoint existence & directory jail check
+        let dirURL = URL(fileURLWithPath: candidateDir).resolvingSymlinksInPath()
+        let entryURL = dirURL.appendingPathComponent(candidate.entrypoint).resolvingSymlinksInPath()
+        let dirPrefix = dirURL.path.hasSuffix("/") ? dirURL.path : (dirURL.path + "/")
+        if !entryURL.path.hasPrefix(dirPrefix) {
+            conflicts.append(PluginConflict(
+                kind: .entrypointInvalid,
+                severity: "error",
+                pluginID: candidate.id,
+                resource: candidate.entrypoint,
+                message: "安全拦截：入口文件越界（\(candidate.entrypoint)）",
+                resolution: "入口文件必须位于插件目录内部，已禁止启用。"
+            ))
+        } else if !FileManager.default.fileExists(atPath: entryURL.path) {
+            conflicts.append(PluginConflict(
+                kind: .entrypointInvalid,
+                severity: "error",
+                pluginID: candidate.id,
+                resource: candidate.entrypoint,
+                message: "缺少入口文件：\(candidate.entrypoint)",
+                resolution: "请确认插件包完整后再启用。"
+            ))
+        }
+
+        // 2. Host version compatibility (`min_rita_version`)
+        if let minVer = candidate.minRitaVersion, !minVer.isEmpty,
+           compareSemVer(hostVersion, minVer) < 0 {
+            conflicts.append(PluginConflict(
+                kind: .hostVersionMismatch,
+                severity: "error",
+                pluginID: candidate.id,
+                resource: minVer,
+                message: "版本不兼容：该插件需要 Rita \(minVer)+，当前宿主为 \(hostVersion)",
+                resolution: "请先升级 Rita 后再启用此插件。"
+            ))
+        }
+
+        let enabledExisting = existing.filter(\.enabled)
+
+        // 3. Tool name collisions (deterministic namespace fallback: `<plugin_id>.<tool_name>`)
+        for tool in candidate.tools {
+            if let other = enabledExisting.first(where: { $0.manifest.tools.contains(where: { $0.name == tool.name }) }) {
+                conflicts.append(PluginConflict(
+                    kind: .toolNameCollision,
+                    severity: "warning",
+                    pluginID: candidate.id,
+                    otherPluginID: other.id,
+                    resource: tool.name,
+                    message: "工具名冲突：与 \(other.manifest.name) 共用工具名 \(tool.name)",
+                    resolution: "已自动降级为命名空间调用 \(candidate.id).\(tool.name)，避免覆盖冲突。"
+                ))
+            }
+        }
+
+        // 4. Shortcut collisions
+        let candidateShortcuts = candidate.inspectorPanels.compactMap(\.shortcutHint).filter { !$0.isEmpty }
+        for sc in candidateShortcuts {
+            if let other = enabledExisting.first(where: {
+                $0.manifest.inspectorPanels.contains(where: { $0.shortcutHint == sc })
+            }) {
+                conflicts.append(PluginConflict(
+                    kind: .shortcutCollision,
+                    severity: "warning",
+                    pluginID: candidate.id,
+                    otherPluginID: other.id,
+                    resource: sc,
+                    message: "快捷键冲突：与 \(other.manifest.name) 争用 \(sc)",
+                    resolution: "保留先装插件的快捷键，后装插件仍可通过侧栏/检查器打开。"
+                ))
+            }
+        }
+
+        // 5. Slot ID collisions (auto-namespaced `<plugin_id>:<slot_id>`)
+        for item in candidate.sidebarItems {
+            if let other = enabledExisting.first(where: {
+                $0.manifest.sidebarItems.contains(where: { $0.id == item.id })
+            }) {
+                conflicts.append(PluginConflict(
+                    kind: .slotIDCollision,
+                    severity: "warning",
+                    pluginID: candidate.id,
+                    otherPluginID: other.id,
+                    resource: "sidebar.top:\(item.id)",
+                    message: "侧栏槽位 ID 重名：与 \(other.manifest.name) 均为 \(item.id)",
+                    resolution: "Rita 已自动按命名空间叠加显示，不会互相覆盖。"
+                ))
+            }
+        }
+
+        return conflicts
+    }
+
+    private static func compareSemVer(_ lhs: String, _ rhs: String) -> Int {
+        let l = lhs.split(separator: ".").compactMap { Int($0) }
+        let r = rhs.split(separator: ".").compactMap { Int($0) }
+        let count = max(l.count, r.count)
+        for i in 0..<count {
+            let lv = i < l.count ? l[i] : 0
+            let rv = i < r.count ? r[i] : 0
+            if lv != rv { return lv < rv ? -1 : 1 }
+        }
+        return 0
+    }
+
+    // MARK: - Registered Agent Tools & Runtime Tool Invocation
+
+    public struct RegisteredPluginTool: Sendable, Equatable {
+        public let pluginID: String
+        public let pluginName: String
+        public let tool: PluginToolManifest
+        public let effectiveName: String // short name or `<plugin_id>.<name>` if collided
+    }
+
+    /// Returns all active tools registered by enabled plugins with deterministic conflict resolution.
+    public func registeredTools() -> [RegisteredPluginTool] {
+        let enabled = pluginsByID.values.filter(\.enabled).sorted { $0.id < $1.id }
+        var usedNames = Set<String>()
+        var results: [RegisteredPluginTool] = []
+        for plugin in enabled {
+            for tool in plugin.manifest.tools {
+                let effective = usedNames.contains(tool.name) ? "\(plugin.id).\(tool.name)" : tool.name
+                usedNames.insert(effective)
+                results.append(RegisteredPluginTool(
+                    pluginID: plugin.id,
+                    pluginName: plugin.manifest.name,
+                    tool: tool,
+                    effectiveName: effective
+                ))
+            }
+        }
+        return results
+    }
+
+    /// Invokes a registered plugin tool by short name or namespaced `<plugin_id>.<name>`
+    /// through Monotonic Tool Guard (`deny > ask > allow`).
+    public func invokeRegisteredTool(
+        name: String,
+        arguments: JSONValue,
+        hostRules: [ToolGuardRule] = []
+    ) async throws -> JSONValue {
+        let tools = registeredTools()
+        guard let matched = tools.first(where: { $0.effectiveName == name || "\($0.pluginID).\($0.tool.name)" == name }) else {
+            throw PluginHostError.pluginNotFound(name)
+        }
+        return try await invokeRPC(
+            pluginID: matched.pluginID,
+            method: "tool/\(matched.tool.name)",
+            params: arguments,
+            globalToolRules: hostRules,
+            timeoutSeconds: 8.0
+        )
+    }
 }

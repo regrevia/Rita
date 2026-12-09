@@ -11,7 +11,11 @@ public actor RitaRuntimeCore {
     public let secretStore: SecretStore
     public let secretBroker: SecretBroker
     public let pluginHost: PluginHost
-    public let worktreeManager: WorktreeManager
+    public let pluginInstaller: PluginInstaller
+    public let botHomeManager: BotHomeManager
+    public let workerDispatcher: WorkerDispatcher
+    public let turnSerializer: ParticipantTurnSerializer
+    public nonisolated let worktreeManager: WorktreeManager
     public let prober: EngineProber
     public let cliRunner: CLIRunner
     public let apiBotRunner: APIBotRunner
@@ -33,8 +37,14 @@ public actor RitaRuntimeCore {
         self.eventBus = EventBus()
         self.secretStore = secrets
         self.secretBroker = SecretBroker(secretStore: secrets)
-        self.pluginHost = PluginHost(store: db)
-        self.worktreeManager = WorktreeManager(dataDir: config.dataDir)
+        let host = PluginHost(store: db)
+        self.pluginHost = host
+        self.pluginInstaller = PluginInstaller(pluginHost: host)
+        self.botHomeManager = BotHomeManager(dataDir: config.dataDir)
+        let wt = WorktreeManager(dataDir: config.dataDir)
+        self.worktreeManager = wt
+        self.workerDispatcher = WorkerDispatcher(store: db, worktreeManager: wt)
+        self.turnSerializer = ParticipantTurnSerializer()
         self.prober = prober
         self.cliRunner = CLIRunner(prober: prober)
         self.apiBotRunner = APIBotRunner()
@@ -127,6 +137,10 @@ public actor RitaRuntimeCore {
         return try await store.createProject(project)
     }
 
+    public func deleteProject(id: String) async throws {
+        try await store.deleteProject(id: id)
+    }
+
     public func listThreads(projectID: String? = nil) async throws -> [ThreadRecord] {
         try await store.listThreads(projectID: projectID)
     }
@@ -151,6 +165,124 @@ public actor RitaRuntimeCore {
 
     public func clearMessages(threadID: String) async throws {
         try await store.clearMessages(threadID: threadID)
+    }
+
+    public func listBots() async throws -> [BotRecord] {
+        try await store.listBots()
+    }
+
+    public func createBot(_ req: CreateBotRequest) async throws -> BotRecord {
+        let botID = "bot-\(UUID().uuidString.lowercased())"
+        let mode = req.permissionMode ?? .ask
+        let (homePath, checksum) = try await botHomeManager.initializeHome(
+            botID: botID,
+            name: req.name,
+            purpose: req.purpose,
+            permissionMode: mode,
+            soulMarkdown: req.soulMarkdown
+        )
+        let bot = BotRecord(
+            id: botID,
+            name: req.name,
+            avatarKey: req.avatarKey,
+            purpose: req.purpose,
+            engineID: req.engineID,
+            apiBotID: req.apiBotID,
+            homePath: homePath,
+            permissionMode: mode,
+            enabled: true,
+            rulesChecksum: checksum
+        )
+        return try await store.createBot(bot)
+    }
+
+    public func applyBotMemoryChange(botID: String, change: BotMemoryChange) async throws -> String {
+        guard let bot = try await store.listBots().first(where: { $0.id == botID }) else {
+            throw BotHomeError.invalidBotID(botID)
+        }
+        return try await botHomeManager.applyMemoryChange(bot: bot, change: change)
+    }
+
+    public func readBotHomeFiles(botID: String) async throws -> BotHomeFiles {
+        guard let bot = try await store.listBots().first(where: { $0.id == botID }) else {
+            throw BotHomeError.invalidBotID(botID)
+        }
+        return await botHomeManager.readHomeFiles(for: bot)
+    }
+
+    public func updateBotSoul(botID: String, soulMarkdown: String) async throws {
+        guard let bot = try await store.listBots().first(where: { $0.id == botID }) else {
+            throw BotHomeError.invalidBotID(botID)
+        }
+        try await botHomeManager.updateSoulMarkdown(for: bot, soulMarkdown: soulMarkdown)
+    }
+
+    public func listNeedsYouItems(status: NeedsYouStatus? = nil) async throws -> [NeedsYouItem] {
+        try await store.listNeedsYouItems(status: status)
+    }
+
+    public func createNeedsYouItem(_ item: NeedsYouItem) async throws -> NeedsYouItem {
+        try await store.createNeedsYouItem(item)
+    }
+
+    public func resolveNeedsYouItem(id: String, status: NeedsYouStatus = .resolved, resolution: String?) async throws {
+        try await store.resolveNeedsYouItem(id: id, status: status, resolution: resolution)
+    }
+
+    public func listBotSchedules() async throws -> [BotScheduleRecord] {
+        try await store.listBotSchedules()
+    }
+
+    public func createBotSchedule(_ schedule: BotScheduleRecord) async throws -> BotScheduleRecord {
+        try await store.createBotSchedule(schedule)
+    }
+
+    public func dispatchIsolatedWorker(
+        projectID: String,
+        title: String,
+        brief: String,
+        engineID: EngineID,
+        parentThreadID: String? = nil,
+        botID: String? = nil
+    ) async throws -> WorkerDispatchResult {
+        guard let project = try await store.listProjects().first(where: { $0.id == projectID }) else {
+            throw NSError(domain: "RitaWorker", code: 404, userInfo: [NSLocalizedDescriptionKey: "项目不存在"])
+        }
+        return try await workerDispatcher.dispatchIsolatedWorker(
+            projectID: projectID,
+            repoPath: project.rootPath,
+            title: title,
+            brief: brief,
+            engineID: engineID,
+            parentThreadID: parentThreadID,
+            botID: botID
+        )
+    }
+
+    public func mergeIsolatedWorker(
+        projectID: String,
+        worktreePath: String,
+        branchName: String,
+        inboxItemID: String? = nil,
+        removeAfterMerge: Bool = true
+    ) async throws -> WorktreeMergeResult {
+        guard let project = try await store.listProjects().first(where: { $0.id == projectID }) else {
+            throw NSError(domain: "RitaWorker", code: 404, userInfo: [NSLocalizedDescriptionKey: "项目不存在"])
+        }
+        let res = try worktreeManager.mergeWorktree(
+            repoPath: project.rootPath,
+            worktreePath: worktreePath,
+            branchName: branchName,
+            removeAfterMerge: removeAfterMerge
+        )
+        if res.merged, let inboxID = inboxItemID {
+            try? await store.resolveNeedsYouItem(id: inboxID, status: .resolved, resolution: "merged:\(branchName)")
+        }
+        return res
+    }
+
+    public func activeSessionInfo(threadID: String, participantKey: String) async throws -> ThreadSessionRecord? {
+        try await store.activeThreadSession(threadID: threadID, participantKey: participantKey)
     }
 
     // MARK: - API Bots (Keychain-backed secrets)
@@ -194,6 +326,10 @@ public actor RitaRuntimeCore {
         try await store.insertRun(run)
     }
 
+    public func listRuns(threadID: String) async throws -> [RunRecord] {
+        try await store.listRuns(threadID: threadID)
+    }
+
     public func finishRun(id: String, status: RunStatus, exitCode: Int?, errorMessage: String?) async throws {
         try await store.finishRun(id: id, status: status, exitCode: exitCode, errorMessage: errorMessage)
         await eventBus.publish(
@@ -216,6 +352,118 @@ public actor RitaRuntimeCore {
 
     public func clearSessionBinding(threadID: String, participantKey: String) async throws {
         try await store.removeSessionBinding(threadID: threadID, participantKey: participantKey)
+        try? await store.retireActiveThreadSession(threadID: threadID, participantKey: participantKey, reason: .manual)
+    }
+
+    // MARK: - Normalized Session Lifecycle (`thread_sessions` + `SessionLifecycle.decide`)
+
+    public static func effectiveWorkingDirectory(projectRoot: String?, threadWorktreePath: String?) -> String? {
+        if let wt = threadWorktreePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !wt.isEmpty, wt != "__direct_bot__" {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: wt, isDirectory: &isDir), isDir.boolValue {
+                return wt
+            }
+        }
+        return projectRoot
+    }
+
+    public static func resolveWorkspaceFingerprint(repoRoot: String?, worktreePath: String?) -> WorkspaceFingerprint {
+        let effectiveDir = effectiveWorkingDirectory(projectRoot: repoRoot, threadWorktreePath: worktreePath)
+            ?? FileManager.default.currentDirectoryPath
+        let canonicalRepo = repoRoot.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? ""
+        let canonicalWT = URL(fileURLWithPath: effectiveDir).standardizedFileURL.path
+        var branch = ""
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["rev-parse", "--abbrev-ref", "HEAD"]
+        proc.currentDirectoryURL = URL(fileURLWithPath: effectiveDir)
+        var env = ProcessInfo.processInfo.environment
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        proc.environment = env
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        if (try? proc.run()) != nil {
+            let timeoutItem = DispatchWorkItem {
+                if proc.isRunning { proc.terminate() }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5, execute: timeoutItem)
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            timeoutItem.cancel()
+            if proc.terminationStatus == 0 {
+                branch = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return WorkspaceFingerprint(repoRoot: canonicalRepo, branch: branch, worktreePath: canonicalWT)
+    }
+
+    public func decideSession(
+        threadID: String,
+        participantKey: String,
+        policy: SessionPolicy,
+        workspace: WorkspaceFingerprint,
+        now: Date = Date()
+    ) async throws -> (active: ThreadSessionRecord?, decision: SessionDecision) {
+        let active = try await store.activeThreadSession(threadID: threadID, participantKey: participantKey)
+        let retiredMatch = try await store.latestRetiredSession(
+            threadID: threadID,
+            participantKey: participantKey,
+            matchingFingerprint: workspace.rawValue
+        )
+        let decision = SessionLifecycle.decide(
+            active: active,
+            retiredMatching: retiredMatch,
+            policy: policy,
+            now: now,
+            workspace: workspace
+        )
+        if case .reviveRetired(let epoch) = decision.action {
+            try await store.reviveRetiredThreadSession(
+                threadID: threadID,
+                participantKey: participantKey,
+                epoch: epoch,
+                now: now
+            )
+        }
+        return (active, decision)
+    }
+
+    public func recordSessionTurn(
+        threadID: String,
+        participantKey: String,
+        epoch: Int,
+        sessionID: String,
+        workspaceFingerprint: String,
+        lastSyncedMessageID: String?,
+        retirePreviousReason: SessionRetireReason? = nil,
+        now: Date = Date()
+    ) async throws {
+        try await store.recordThreadSessionTurn(
+            threadID: threadID,
+            participantKey: participantKey,
+            epoch: epoch,
+            sessionID: sessionID,
+            workspaceFingerprint: workspaceFingerprint,
+            lastSyncedMessageID: lastSyncedMessageID,
+            retirePreviousReason: retirePreviousReason,
+            now: now
+        )
+    }
+
+    public func retireActiveSession(
+        threadID: String,
+        participantKey: String,
+        reason: SessionRetireReason,
+        now: Date = Date()
+    ) async throws {
+        try await store.retireActiveThreadSession(
+            threadID: threadID,
+            participantKey: participantKey,
+            reason: reason,
+            now: now
+        )
     }
 
     public func streamEngineEvents(
@@ -223,14 +471,16 @@ public actor RitaRuntimeCore {
         prompt: String,
         workingDirectory: String?,
         resumeSessionID: String? = nil,
-        model: String? = nil
+        model: String? = nil,
+        permissionMode: BotPermissionMode = .ask
     ) -> AsyncThrowingStream<CLIStreamEvent, Error> {
         cliRunner.streamEvents(
             engine: engine,
             prompt: prompt,
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
-            model: model
+            model: model,
+            permissionMode: permissionMode
         )
     }
 
@@ -260,6 +510,64 @@ public actor RitaRuntimeCore {
             .map { "\($0.author): \($0.content)" }
             .joined(separator: "\n\n")
         return "以下是本线程中你尚未看到的增量消息上下文：\n\(contextBlock)\n\n当前指令：\n\(prompt)"
+    }
+
+    /// Parses `@Engine` mentions (e.g. `@Claude`, `@DSH`, `@Codex`, `@Antigravity`, `@WorkBuddy`)
+    /// in order of appearance, deduplicated, shared across macOS Desktop and Web.
+    public static func parseMentionedEngines(in prompt: String) -> [EngineID] {
+        guard let regex = try? NSRegularExpression(pattern: "@([A-Za-z0-9_-]+)") else { return [] }
+        let ns = prompt as NSString
+        let matches = regex.matches(in: prompt, range: NSRange(location: 0, length: ns.length))
+        var result: [EngineID] = []
+        var seen: Set<EngineID> = []
+        let aliases: [String: EngineID] = [
+            "claude": .claude, "claudecode": .claude,
+            "dsh": .dsh, "deepseek": .dsh, "deepseekharness": .dsh,
+            "codex": .codex,
+            "antigravity": .antigravity, "agy": .antigravity,
+            "workbuddy": .workbuddy
+        ]
+        for match in matches where match.numberOfRanges >= 2 {
+            let token = ns.substring(with: match.range(at: 1)).lowercased()
+            if let eng = aliases[token] ?? EngineID(rawValue: token), !seen.contains(eng) {
+                seen.insert(eng)
+                result.append(eng)
+            }
+        }
+        return result
+    }
+
+    /// Compact, token-frugal working-tree ground-truth snapshot (`branch` + `git status --short` + `git diff --stat`)
+    /// so receiving coding agents inspect exact changed files with their native tools instead of bloated chat logs.
+    public static func buildCompactGitGroundTruth(workdir: String) -> String? {
+        let rootURL = URL(fileURLWithPath: workdir)
+        func runGit(_ args: [String]) -> String {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            proc.arguments = args
+            proc.currentDirectoryURL = rootURL
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                return String(data: data.prefix(4096), encoding: .utf8) ?? ""
+            } catch {
+                return ""
+            }
+        }
+        let branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !branch.isEmpty else { return nil }
+        let status = runGit(["status", "--short"]).trimmingCharacters(in: .newlines)
+        let stat = runGit(["diff", "--stat", "--no-color"]).trimmingCharacters(in: .newlines)
+        if status.isEmpty && stat.isEmpty { return nil }
+        var lines = ["[工作区实时状态（Ground Truth）] 分支: \(branch)"]
+        if !status.isEmpty { lines.append("变更文件:\n\(status)") }
+        if !stat.isEmpty { lines.append("Diff 统计:\n\(stat)") }
+        lines.append("提示：可直接用你的本地工具读取上述文件或运行 git diff 查看细节。")
+        return lines.joined(separator: "\n")
     }
 
     public func streamAPIBot(
@@ -354,5 +662,97 @@ public actor RitaRuntimeCore {
 
     public func removeWorktree(repoPath: String, worktreePath: String, force: Bool = false) throws {
         try worktreeManager.removeWorktree(repoPath: repoPath, worktreePath: worktreePath, force: force)
+    }
+
+    // MARK: - Authoritative Workspace State (State over Action v3 + N1–N12)
+
+    public func dumpWorkspaceState() async throws -> RitaWorkspaceState {
+        try await store.dumpWorkspaceState()
+    }
+
+    public func dumpWorkspaceStateScoped(fields: Set<String>?, sinceRevision: Int64?) async throws -> JSONValue {
+        try await store.dumpWorkspaceStateScoped(fields: fields, sinceRevision: sinceRevision)
+    }
+
+    public func applyWorkspaceStatePatch(
+        rawPatchJSON: Data,
+        dryRun: Bool = false,
+        actor: String = "agent"
+    ) async throws -> WorkspaceStateApplyResult {
+        let result = try await store.applyWorkspaceStatePatch(rawPatchJSON: rawPatchJSON, dryRun: dryRun, actor: actor)
+        if !dryRun {
+            // N8: Minimal event payload (`revision` only) so subscribers detect gaps reliably
+            await eventBus.publish(
+                topic: .stateUpdated,
+                payload: .object(["revision": .int(result.revision)])
+            )
+        }
+        return result
+    }
+
+    public func undoWorkspaceState(actor: String = "agent") async throws -> WorkspaceStateApplyResult {
+        let result = try await store.undoWorkspaceState(actor: actor)
+        await eventBus.publish(
+            topic: .stateUpdated,
+            payload: .object(["revision": .int(result.revision)])
+        )
+        return result
+    }
+
+    public func deleteWorkspaceEntity(
+        kind: String,
+        id: String,
+        confirmed: Bool,
+        actor: String = "human"
+    ) async throws -> WorkspaceStateApplyResult {
+        let result = try await store.deleteWorkspaceEntity(kind: kind, id: id, confirmed: confirmed, actor: actor)
+        await eventBus.publish(
+            topic: .stateUpdated,
+            payload: .object(["revision": .int(result.revision)])
+        )
+        return result
+    }
+
+    public func acquireStateLease(holder: String, ttlSeconds: Int = 60) async throws -> WorkspaceStateLease {
+        let lease = try await store.acquireStateLease(holder: holder, ttlSeconds: ttlSeconds)
+        let rev = (try? await store.dumpWorkspaceState().revision) ?? 1
+        await eventBus.publish(
+            topic: .stateUpdated,
+            payload: .object(["revision": .int(rev)])
+        )
+        return lease
+    }
+
+    public func releaseStateLease(holder: String? = nil) async throws {
+        try await store.releaseStateLease(holder: holder)
+        let rev = (try? await store.dumpWorkspaceState().revision) ?? 1
+        await eventBus.publish(
+            topic: .stateUpdated,
+            payload: .object(["revision": .int(rev)])
+        )
+    }
+
+    public func listStateAudit(limit: Int = 20) async throws -> [StateAuditEntry] {
+        try await store.listStateAudit(limit: limit)
+    }
+
+    @discardableResult
+    public func mutateWorkspacePayload(
+        baseRevision: Int64? = nil,
+        actor: String = "human",
+        changedFields: [String] = [],
+        _ mutate: @Sendable (inout WorkspaceStatePayload) -> Void
+    ) async throws -> Int64 {
+        let nextRev = try await store.mutateWorkspacePayload(
+            baseRevision: baseRevision,
+            actor: actor,
+            changedFields: changedFields,
+            mutate
+        )
+        await eventBus.publish(
+            topic: .stateUpdated,
+            payload: .object(["revision": .int(nextRev)])
+        )
+        return nextRev
     }
 }

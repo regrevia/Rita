@@ -25,10 +25,14 @@ struct RitaCLIMain {
                 try await cmdSecret(core: core, args: Array(args.dropFirst()))
             case "plugins":
                 try await cmdPlugins(core: core, args: Array(args.dropFirst()))
+            case "state":
+                try await cmdState(core: core, args: Array(args.dropFirst()))
             case "worktree":
                 try await cmdWorktree(core: core, args: Array(args.dropFirst()))
             case "serve":
                 try await cmdServe(core: core)
+            case "web":
+                try await cmdWeb(core: core, args: Array(args.dropFirst()))
             case "-h", "--help", "help":
                 printUsage()
             default:
@@ -180,6 +184,7 @@ struct RitaCLIMain {
             print("")
 
             let assistantMsgID = UUID().uuidString
+            var persistedAssistantID: String? = nil
             if !accumulated.isEmpty {
                 _ = try await core.insertMessage(MessageRecord(
                     id: assistantMsgID,
@@ -188,14 +193,17 @@ struct RitaCLIMain {
                     content: accumulated,
                     runID: runID
                 ))
+                persistedAssistantID = assistantMsgID
             }
+            // Ghost Watermark Fix: only record an actually persisted message ID
+            let realSyncedID = persistedAssistantID ?? userMsg.id
             if let sid = capturedSessionID, !sid.isEmpty {
                 try? await core.saveSessionBinding(
                     threadID: thread.id,
                     binding: ThreadSessionBinding(
                         participantKey: participantKey,
                         externalSessionID: sid,
-                        lastSyncedMessageID: assistantMsgID,
+                        lastSyncedMessageID: realSyncedID,
                         worktreePath: workdir
                     )
                 )
@@ -285,14 +293,60 @@ struct RitaCLIMain {
         switch sub {
         case "list":
             let plugins = await core.listPlugins()
+            let conflicts = await core.pluginHost.activeConflicts()
             if plugins.isEmpty {
                 print("未发现已安装插件（扫描 ~/.config/rita/plugins 与当前项目 plugins/）")
                 return
             }
             for p in plugins {
                 let status = p.enabled ? "启用" : "禁用"
-                print("[\(status)] \(p.manifest.id) (\(p.manifest.name) v\(p.manifest.version))")
+                let slots = [
+                    p.manifest.sidebarItems.isEmpty ? nil : "sidebar(\(p.manifest.sidebarItems.count))",
+                    p.manifest.inspectorPanels.isEmpty ? nil : "inspector(\(p.manifest.inspectorPanels.count))",
+                    p.manifest.tools.isEmpty ? nil : "tools(\(p.manifest.tools.count))",
+                    p.manifest.hooks.isEmpty ? nil : "hooks(\(p.manifest.hooks.count))"
+                ].compactMap { $0 }.joined(separator: ", ")
+                print("[\(status)] \(p.manifest.id) (\(p.manifest.name) v\(p.manifest.version))\(slots.isEmpty ? "" : "  [\(slots)]")")
             }
+            if !conflicts.isEmpty {
+                print("\n冲突与兼容性提示（\(conflicts.count)）：")
+                for c in conflicts {
+                    print("  [\(c.severity.uppercased())] \(c.message) -> \(c.resolution)")
+                }
+            }
+        case "check":
+            guard args.count >= 2 else {
+                fputs("用法: rita plugins check <local_plugin_dir>\n", stderr)
+                Darwin.exit(1)
+            }
+            let report = try await core.pluginInstaller.checkLocal(path: args[1])
+            print("静态预检：\(report.pluginName) (\(report.pluginID) v\(report.version))")
+            if report.conflicts.isEmpty {
+                print("✅ 未发现冲突或兼容性问题，可安全安装。")
+            } else {
+                for c in report.conflicts {
+                    print("[\(c.severity.uppercased())] \(c.message)")
+                    print("  处理建议：\(c.resolution)")
+                }
+            }
+        case "install":
+            guard args.count >= 2 else {
+                fputs("用法: rita plugins install <local_dir | owner/repo | git_url>\n", stderr)
+                Darwin.exit(1)
+            }
+            let result = try await core.pluginInstaller.install(source: args[1], projectRoot: cwd)
+            print("✅ 已安装插件：\(result.plugin.manifest.name) (\(result.plugin.id) v\(result.plugin.manifest.version))")
+            print("   路径：\(result.installedPath)")
+            for c in result.report.conflicts {
+                print("   [\(c.severity.uppercased())] \(c.message) -> \(c.resolution)")
+            }
+        case "uninstall":
+            guard args.count >= 2 else {
+                fputs("用法: rita plugins uninstall <plugin_id>\n", stderr)
+                Darwin.exit(1)
+            }
+            try await core.pluginInstaller.uninstall(id: args[1], projectRoot: cwd)
+            print("已卸载插件：\(args[1])")
         case "enable", "disable":
             guard args.count >= 2 else {
                 fputs("用法: rita plugins \(sub) <plugin_id>\n", stderr)
@@ -301,9 +355,266 @@ struct RitaCLIMain {
             let updated = try await core.setPluginEnabled(id: args[1], enabled: sub == "enable")
             print("已\(updated.enabled ? "启用" : "禁用")插件: \(updated.id)")
         default:
-            fputs("未知 plugins 子命令: \(sub)\n", stderr)
+            fputs("未知 plugins 子命令: \(sub)（支持 list|check|install|uninstall|enable|disable）\n", stderr)
             Darwin.exit(1)
         }
+    }
+
+    private static func cmdState(core: RitaRuntimeCore, args: [String]) async throws {
+        let sub = args.first ?? "dump"
+        let config = await core.config
+
+        switch sub {
+        case "schema":
+            // N9: Machine-readable capability map with paths, writability, reject codes, and minimal valid patch
+            print("""
+            {
+              "schema_version": 1,
+              "contract": "patch-only; never deletes projects, threads, or messages",
+              "endpoints": {
+                "dump": "GET /v1/state?fields=...&since_revision=N",
+                "patch": "POST /v1/state/patch?dry_run=1",
+                "undo": "POST /v1/state/undo",
+                "delete": "POST /v1/state/delete (requires confirmed: true)",
+                "lease": "POST /v1/state/lease | DELETE /v1/state/lease",
+                "audit": "GET /v1/state/audit?limit=20"
+              },
+              "fields": [
+                {"path": "schema_version", "writable": "required_in_patch", "reject_code": 409, "note": "must equal 1"},
+                {"path": "base_revision", "writable": "required_in_patch", "reject_code": 409, "note": "optimistic lock"},
+                {"path": "add_projects", "writable": true, "reject_code": 422, "note": "existing dir; never / or ~"},
+                {"path": "update_threads", "writable": true, "reject_code": 422, "note": "title & pinned (single truth)"},
+                {"path": "collapsed_project_ids", "writable": true, "reject_code": 422},
+                {"path": "project_models", "writable": true, "reject_code": 422, "note": "JSON merge patch"},
+                {"path": "bot_aliases", "writable": true, "reject_code": 422, "note": "JSON merge patch"},
+                {"path": "agent_avatars", "writable": true, "reject_code": 422, "note": "JSON merge patch"},
+                {"path": "disable_plugins", "writable": true, "reject_code": 422, "note": "disable-only"},
+                {"path": "extra", "writable": true, "reject_code": 422, "note": "plugin extension namespace"},
+                {"path": "pinned_thread_ids", "writable": false, "reject_code": 422, "note": "derived; use update_threads[].pinned"},
+                {"path": "api_bots", "writable": false, "reject_code": 422, "note": "read-only security boundary"},
+                {"path": "enable_plugins", "writable": false, "reject_code": 422, "note": "human opt-in required"},
+                {"path": "delete_projects", "writable": false, "reject_code": 422, "note": "use POST /v1/state/delete"}
+              ],
+              "minimal_valid_patch": {
+                "schema_version": 1,
+                "base_revision": 1,
+                "project_models": {"<project_id>::engine:codex": "gpt-5.4"}
+              }
+            }
+            """)
+
+        case "dump":
+            let rest = Array(args.dropFirst())
+            var fieldsParam: String?
+            var sinceParam: Int64?
+            var idx = 0
+            while idx < rest.count {
+                if rest[idx] == "--fields" && idx + 1 < rest.count {
+                    fieldsParam = rest[idx + 1]; idx += 2
+                } else if rest[idx] == "--since-revision" && idx + 1 < rest.count {
+                    sinceParam = Int64(rest[idx + 1]); idx += 2
+                } else {
+                    idx += 1
+                }
+            }
+            var qs: [String] = []
+            if let f = fieldsParam { qs.append("fields=\(f)") }
+            if let s = sinceParam { qs.append("since_revision=\(s)") }
+            let path = qs.isEmpty ? "/v1/state" : "/v1/state?\(qs.joined(separator: "&"))"
+
+            if let live = sendUDSRequest(config: config, method: "GET", path: path, body: nil) {
+                if live.status >= 400 {
+                    fputs("状态读取失败 (HTTP \(live.status)): \(live.body)\n", stderr)
+                    Darwin.exit(1)
+                }
+                print(live.body)
+                return
+            }
+            if fieldsParam != nil || sinceParam != nil {
+                let fieldSet = fieldsParam.map { Set($0.split(separator: ",").map(String.init)) }
+                let scoped = try await core.dumpWorkspaceStateScoped(fields: fieldSet, sinceRevision: sinceParam)
+                let data = try RitaJSON.makeEncoder(prettyPrinted: true).encode(scoped)
+                if let text = String(data: data, encoding: .utf8) { print(text) }
+            } else {
+                let state = try await core.dumpWorkspaceState()
+                let data = try RitaJSON.makeEncoder(prettyPrinted: true).encode(state)
+                if let text = String(data: data, encoding: .utf8) { print(text) }
+            }
+
+        case "patch":
+            let rest = Array(args.dropFirst())
+            let dryRun = rest.contains("--dry-run")
+            let fileArg = rest.first { !$0.hasPrefix("-") || $0 == "-" }
+            let rawData: Data
+            if let fileArg, fileArg != "-" {
+                rawData = try Data(contentsOf: URL(fileURLWithPath: (fileArg as NSString).expandingTildeInPath))
+            } else {
+                rawData = FileHandle.standardInput.readDataToEndOfFile()
+            }
+
+            let udsPath = dryRun ? "/v1/state/patch?dry_run=1" : "/v1/state/patch"
+            if let live = sendUDSRequest(config: config, method: "POST", path: udsPath, body: rawData) {
+                if live.status >= 400 {
+                    fputs("状态提交被拒绝 (HTTP \(live.status)): \(live.body)\n", stderr)
+                    Darwin.exit(1)
+                }
+                print(live.body)
+                return
+            }
+
+            let result = try await core.applyWorkspaceStatePatch(rawPatchJSON: rawData, dryRun: dryRun, actor: "cli")
+            let data = try RitaJSON.makeEncoder(prettyPrinted: true).encode(result)
+            if let text = String(data: data, encoding: .utf8) { print(text) }
+
+        case "undo":
+            if let live = sendUDSRequest(config: config, method: "POST", path: "/v1/state/undo", body: Data()) {
+                if live.status >= 400 {
+                    fputs("撤回失败 (HTTP \(live.status)): \(live.body)\n", stderr)
+                    Darwin.exit(1)
+                }
+                print(live.body)
+                return
+            }
+            let result = try await core.undoWorkspaceState(actor: "cli")
+            let data = try RitaJSON.makeEncoder(prettyPrinted: true).encode(result)
+            if let text = String(data: data, encoding: .utf8) { print(text) }
+
+        case "delete":
+            let rest = Array(args.dropFirst())
+            var kind = ""
+            var targetID = ""
+            let confirmed = rest.contains("--confirm")
+            var idx = 0
+            while idx < rest.count {
+                if rest[idx] == "--kind" && idx + 1 < rest.count { kind = rest[idx + 1]; idx += 2 }
+                else if rest[idx] == "--id" && idx + 1 < rest.count { targetID = rest[idx + 1]; idx += 2 }
+                else { idx += 1 }
+            }
+            let req = WorkspaceDeleteRequest(kind: kind, id: targetID, confirmed: confirmed, actor: "cli")
+            let reqData = try RitaJSON.makeEncoder().encode(req)
+            if let live = sendUDSRequest(config: config, method: "POST", path: "/v1/state/delete", body: reqData) {
+                if live.status >= 400 {
+                    fputs("删除被拒绝 (HTTP \(live.status)): \(live.body)\n", stderr)
+                    Darwin.exit(1)
+                }
+                print(live.body)
+                return
+            }
+            let result = try await core.deleteWorkspaceEntity(kind: kind, id: targetID, confirmed: confirmed, actor: "cli")
+            let data = try RitaJSON.makeEncoder(prettyPrinted: true).encode(result)
+            if let text = String(data: data, encoding: .utf8) { print(text) }
+
+        case "lease":
+            let rest = Array(args.dropFirst())
+            var holder = "agent"
+            var ttl = 60
+            var idx = 0
+            while idx < rest.count {
+                if rest[idx] == "--holder" && idx + 1 < rest.count { holder = rest[idx + 1]; idx += 2 }
+                else if rest[idx] == "--ttl" && idx + 1 < rest.count { ttl = Int(rest[idx + 1]) ?? 60; idx += 2 }
+                else { idx += 1 }
+            }
+            let reqData = try RitaJSON.makeEncoder().encode(WorkspaceLeaseRequest(holder: holder, ttlSeconds: ttl))
+            if let live = sendUDSRequest(config: config, method: "POST", path: "/v1/state/lease", body: reqData) {
+                print(live.body)
+                return
+            }
+            let lease = try await core.acquireStateLease(holder: holder, ttlSeconds: ttl)
+            let data = try RitaJSON.makeEncoder(prettyPrinted: true).encode(lease)
+            if let text = String(data: data, encoding: .utf8) { print(text) }
+
+        case "audit":
+            let rest = Array(args.dropFirst())
+            var limit = 20
+            if let i = rest.firstIndex(of: "--limit"), i + 1 < rest.count {
+                limit = Int(rest[i + 1]) ?? 20
+            }
+            if let live = sendUDSRequest(config: config, method: "GET", path: "/v1/state/audit?limit=\(limit)", body: nil) {
+                print(live.body)
+                return
+            }
+            let entries = try await core.listStateAudit(limit: limit)
+            let data = try RitaJSON.makeEncoder(prettyPrinted: true).encode(entries)
+            if let text = String(data: data, encoding: .utf8) { print(text) }
+
+        default:
+            fputs("未知 state 子命令: \(sub)（支持 schema|dump|patch|undo|delete|lease|audit）\n", stderr)
+            Darwin.exit(1)
+        }
+    }
+
+    /// Sends an authenticated HTTP/1.1 request over Rita.app's live UDS 0600 socket when available,
+    /// ensuring CLI state patches go through Rita.app's in-process runtime and trigger instant UI refresh.
+    private static func sendUDSRequest(
+        config: RuntimeConfig,
+        method: String,
+        path: String,
+        body: Data?
+    ) -> (status: Int, body: String)? {
+        let runtimeFileURL = config.dataDir.appendingPathComponent("runtime.json")
+        guard let runtimeData = try? Data(contentsOf: runtimeFileURL),
+              let handshake = try? RitaJSON.makeDecoder().decode(RuntimeHandshake.self, from: runtimeData),
+              let socketPath = handshake.socket else {
+            return nil
+        }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        guard pathBytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: UInt8.self, capacity: pathBytes.count + 1) { dst in
+                for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
+                dst[pathBytes.count] = 0
+            }
+        }
+        let connectResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connectResult == 0 else { return nil }
+
+        let bodyData = body ?? Data()
+        var header = "\(method) \(path) HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(handshake.token)\r\nConnection: close\r\n"
+        if !bodyData.isEmpty {
+            header += "Content-Type: application/json\r\nContent-Length: \(bodyData.count)\r\n"
+        }
+        header += "\r\n"
+
+        var payload = Data(header.utf8)
+        payload.append(bodyData)
+        payload.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var total = 0
+            while total < payload.count {
+                let n = Darwin.write(fd, base.advanced(by: total), payload.count - total)
+                if n <= 0 { break }
+                total += n
+            }
+        }
+
+        var responseData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            responseData.append(contentsOf: buf[0..<n])
+        }
+        guard let rawResp = String(data: responseData, encoding: .utf8),
+              let splitRange = rawResp.range(of: "\r\n\r\n") else {
+            return nil
+        }
+        let headerPart = String(rawResp[..<splitRange.lowerBound])
+        let bodyPart = String(rawResp[splitRange.upperBound...])
+        let firstLine = headerPart.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.split(separator: " ")
+        let status = parts.count >= 2 ? (Int(parts[1]) ?? 500) : 500
+        return (status, bodyPart)
     }
 
     private static func cmdWorktree(core: RitaRuntimeCore, args: [String]) async throws {
@@ -348,9 +659,49 @@ struct RitaCLIMain {
         try await Task.sleep(for: .seconds(60 * 60 * 24 * 365))
     }
 
+    private static func cmdWeb(core: RitaRuntimeCore, args: [String]) async throws {
+        var port = 4789
+        var host = "127.0.0.1"
+        var i = 0
+        while i < args.count {
+            if (args[i] == "--port" || args[i] == "-p") && i + 1 < args.count {
+                port = Int(args[i + 1]) ?? 4789
+                i += 2
+            } else if args[i] == "--host" && i + 1 < args.count {
+                let candidate = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate == "127.0.0.1" || candidate == "localhost" {
+                    host = "127.0.0.1"
+                } else {
+                    fputs("安全限制：rita web 仅允许绑定本机回环地址 127.0.0.1\n", stderr)
+                    Darwin.exit(1)
+                }
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+
+        _ = try? await core.probeEngines()
+        let baseConfig = await core.config
+        let webConfig = RuntimeConfig(
+            dataDir: baseConfig.dataDir,
+            dbPath: baseConfig.dbPath,
+            socketPath: nil, // Keep Rita.app's UDS socket untouched so Desktop + Web coexist cleanly
+            tcpAddress: "\(host):\(port)",
+            authToken: baseConfig.authToken,
+            keychainService: baseConfig.keychainService
+        )
+        let server = LocalServer(core: core, config: webConfig)
+        let handshake = try server.start()
+        let addr = handshake.addr ?? "\(host):\(port)"
+        print("Rita Web 已启动: http://\(addr)")
+        fflush(stdout)
+        try await Task.sleep(for: .seconds(60 * 60 * 24 * 365))
+    }
+
     private static func printUsage() {
         print("""
-        Rita CLI — 原生 macOS 本地多 Agent 工作台命令行
+        Rita CLI — 原生 macOS / 跨平台本地多 Agent 工作台命令行
 
         用法:
           rita agents                              探测并查看 5 大本地 Agent 状态
@@ -359,9 +710,12 @@ struct RitaCLIMain {
           rita secret bind --ref <name> [--kind api-key|webhook|token]
                                                    原生隐藏输入框绑定凭据到 Keychain
           rita secret delete --ref <name>          删除 Keychain 凭据
-          rita plugins list|enable|disable         管理本地 JSON-RPC 2.0 插件
+          rita plugins list|check|install|uninstall|enable|disable
+                                                   管理本地 JSON-RPC 2.0 插件
+          rita state schema|dump|patch|undo        权威工作台状态引擎（乐观锁 + 单事务 + 一键撤回）
           rita worktree list|create|remove         管理按需 Git Worktree 隔离分支
           rita serve                               启动本地 UDS / HTTP+SSE 控制面
+          rita web [--port 4789]                   启动跨平台 Rita Web 工作台（macOS / Windows / Linux）
         """)
     }
 }

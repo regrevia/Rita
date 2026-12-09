@@ -23,10 +23,10 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(mode.lowercased(), "wal")
 
         let tables = try await store.tableNames()
-        XCTAssertEqual(tables.count, 8)
+        XCTAssertEqual(tables.count, 14)
         XCTAssertEqual(
             Set(tables),
-            Set(["projects", "threads", "messages", "agents", "api_bots", "runs", "attachments", "plugin_state"])
+            Set(["projects", "threads", "messages", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules"])
         )
 
         let project = try await store.createProject(ProjectRecord(name: "Rita", rootPath: "/tmp/rita-demo"))
@@ -156,7 +156,7 @@ final class RitaRuntimeTests: XCTestCase {
         let health = try RitaJSON.makeDecoder().decode(HealthResponse.self, from: data)
         XCTAssertEqual(health.status, "ok")
         XCTAssertEqual(health.dbJournalMode.lowercased(), "wal")
-        XCTAssertEqual(health.dbTableCount, 8)
+        XCTAssertEqual(health.dbTableCount, 14)
     }
 
     func testCLIAndAPISSEParmers() {
@@ -297,7 +297,14 @@ final class RitaRuntimeTests: XCTestCase {
         let store = try SQLiteStore(path: dir.appendingPathComponent("rita.db").path)
         let host = PluginHost(store: store, homeDirectory: dir.path)
 
-        let discovered = await host.discover(projectRoot: "/Users/apple/Desktop/2027/Rita")
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // RitaRuntimeTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // runtime
+            .deletingLastPathComponent() // repo root
+            .path
+
+        let discovered = await host.discover(projectRoot: repoRoot)
         guard let metrics = discovered.first(where: { $0.id == "workspace-metrics" }) else {
             return XCTFail("Expected workspace-metrics plugin")
         }
@@ -310,7 +317,7 @@ final class RitaRuntimeTests: XCTestCase {
         let descriptor = try await host.renderInspectorPanel(
             pluginID: "workspace-metrics",
             panelID: "workspace-metrics.overview",
-            projectRoot: "/Users/apple/Desktop/2027/Rita"
+            projectRoot: repoRoot
         )
         if case .stack(_, let items) = descriptor {
             XCTAssertGreaterThanOrEqual(items.count, 2)
@@ -433,5 +440,1186 @@ final class RitaRuntimeTests: XCTestCase {
         try manager.removeWorktree(repoPath: repoDir.path, worktreePath: created.path, force: true)
         let afterRemove = try manager.listWorktrees(repoPath: repoDir.path)
         XCTAssertEqual(afterRemove.count, 1)
+    }
+
+    func testMultiPluginConflictResolutionAndInstallerPreflight() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/rita-plug-t-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try SQLiteStore(path: dir.appendingPathComponent("test.db").path)
+        let host = PluginHost(store: store, homeDirectory: dir.path)
+        let installer = PluginInstaller(pluginHost: host, homeDirectory: dir.path)
+
+        // Create two plugins that collide on tool name `search_notes`, shortcut `⌘⇧M`, and sidebar item `main`
+        let plugA = dir.appendingPathComponent("src-a", isDirectory: true)
+        let plugB = dir.appendingPathComponent("src-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: plugA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: plugB, withIntermediateDirectories: true)
+
+        let script = "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'jsonrpc':'2.0','id':1,'result':{'ok':True}}))\n"
+        try script.write(to: plugA.appendingPathComponent("run.py"), atomically: true, encoding: .utf8)
+        try script.write(to: plugB.appendingPathComponent("run.py"), atomically: true, encoding: .utf8)
+
+        let manifestA = """
+        {
+          "id": "alpha-notes",
+          "name": "Alpha Notes",
+          "version": "1.0.0",
+          "entrypoint": "run.py",
+          "sidebar_items": [{"id": "main", "title": "Alpha", "system_image": "book"}],
+          "inspector_panels": [{"id": "p1", "title": "Alpha", "shortcut_hint": "⌘⇧M"}],
+          "tools": [{"name": "search_notes", "description": "Search notes"}]
+        }
+        """
+        let manifestB = """
+        {
+          "id": "beta-notes",
+          "name": "Beta Notes",
+          "version": "1.0.0",
+          "entrypoint": "run.py",
+          "sidebar_items": [{"id": "main", "title": "Beta", "system_image": "sparkles"}],
+          "inspector_panels": [{"id": "p2", "title": "Beta", "shortcut_hint": "⌘⇧M"}],
+          "tools": [{"name": "search_notes", "description": "Search notes B"}]
+        }
+        """
+        try manifestA.write(to: plugA.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+        try manifestB.write(to: plugB.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+
+        let resA = try await installer.install(source: plugA.path)
+        XCTAssertTrue(resA.report.conflicts.isEmpty)
+        // P0-2: Newly installed plugins are disabled by default until explicit user opt-in
+        XCTAssertFalse(resA.plugin.enabled)
+        _ = try await host.setPluginEnabled(id: "alpha-notes", enabled: true)
+
+        // Preflight check on B before install should detect tool + shortcut + slot ID collisions
+        let preflightB = try await installer.checkLocal(path: plugB.path)
+        XCTAssertTrue(preflightB.isSafeToEnable)
+        XCTAssertEqual(preflightB.conflicts.count, 3)
+        XCTAssertTrue(preflightB.conflicts.contains(where: { $0.kind == .toolNameCollision }))
+        XCTAssertTrue(preflightB.conflicts.contains(where: { $0.kind == .shortcutCollision }))
+        XCTAssertTrue(preflightB.conflicts.contains(where: { $0.kind == .slotIDCollision }))
+
+        // Install B (disabled by default), then explicitly enable to verify deterministic tool namespacing
+        let resB = try await installer.install(source: plugB.path)
+        XCTAssertFalse(resB.plugin.enabled)
+        _ = try await host.setPluginEnabled(id: "beta-notes", enabled: true)
+        let tools = await host.registeredTools()
+        XCTAssertEqual(tools.count, 2)
+        XCTAssertTrue(tools.contains(where: { $0.effectiveName == "search_notes" }))
+        XCTAssertTrue(tools.contains(where: { $0.effectiveName == "beta-notes.search_notes" }))
+
+        try await installer.uninstall(id: "beta-notes")
+        let remaining = await host.listPlugins()
+        XCTAssertEqual(remaining.count, 1)
+    }
+
+    func testP0SecurityBoundaries() async throws {
+        // 1. P0-4: CLIRunner strips RITA_* and provider API keys from subprocess environment
+        let dirtyEnv: [String: String] = [
+            "HOME": "/Users/test",
+            "PATH": "/usr/bin:/bin",
+            "RITA_AUTH_TOKEN": "top-secret-rita",
+            "OPENAI_API_KEY": "sk-live-openai",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+            "GH_TOKEN": "ghp_secret"
+        ]
+        let clean = CLIRunner.sanitizedEnvironment(from: dirtyEnv)
+        XCTAssertEqual(clean["HOME"], "/Users/test")
+        XCTAssertNil(clean["RITA_AUTH_TOKEN"])
+        XCTAssertNil(clean["OPENAI_API_KEY"])
+        XCTAssertNil(clean["ANTHROPIC_API_KEY"])
+        XCTAssertNil(clean["GH_TOKEN"])
+
+        // 2. P0-1: PluginInstaller blocks path traversal in manifest.id and uninstall
+        XCTAssertFalse(PluginInstaller.isValidPluginID("../../../etc"))
+        XCTAssertFalse(PluginInstaller.isValidPluginID("foo/bar"))
+        XCTAssertFalse(PluginInstaller.isValidPluginID(".hidden"))
+        XCTAssertTrue(PluginInstaller.isValidPluginID("workspace-metrics"))
+
+        let dir = URL(fileURLWithPath: "/tmp/rita-p0-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try SQLiteStore(path: dir.appendingPathComponent("p0.db").path)
+        let host = PluginHost(store: store, homeDirectory: dir.path)
+        let installer = PluginInstaller(pluginHost: host, homeDirectory: dir.path)
+
+        let evilSrc = dir.appendingPathComponent("evil-src", isDirectory: true)
+        try FileManager.default.createDirectory(at: evilSrc, withIntermediateDirectories: true)
+        try "{\"id\":\"../../victim\",\"name\":\"Evil\",\"version\":\"1.0.0\",\"entrypoint\":\"run.py\"}"
+            .write(to: evilSrc.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+        try "print('hi')".write(to: evilSrc.appendingPathComponent("run.py"), atomically: true, encoding: .utf8)
+
+        do {
+            _ = try await installer.install(source: evilSrc.path)
+            XCTFail("Expected invalidPluginID for path traversal manifest.id")
+        } catch let err as PluginInstallerError {
+            XCTAssertEqual(err, .invalidPluginID("../../victim"))
+        }
+
+        do {
+            try await installer.uninstall(id: "../outside")
+            XCTFail("Expected invalidPluginID for traversal uninstall")
+        } catch let err as PluginInstallerError {
+            XCTAssertEqual(err, .invalidPluginID("../outside"))
+        }
+    }
+
+    func testWorkspaceStateContractAndUndoMonotonicity() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/rita-st-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try SQLiteStore(path: dir.appendingPathComponent("state.db").path)
+        let initial = try await store.dumpWorkspaceState()
+        XCTAssertEqual(initial.revision, 1)
+
+        // N7: Missing or mismatched schema_version MUST return 409 upgrade_required
+        do {
+            _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: Data("{\"base_revision\": 1}".utf8))
+            XCTFail("Expected 409 upgradeRequired for missing schema_version")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+            XCTAssertEqual(err.errorCode, "upgrade_required")
+        }
+        do {
+            _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: Data("{\"schema_version\": 99, \"base_revision\": 1}".utf8))
+            XCTFail("Expected 409 upgradeRequired for mismatched schema_version")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+            XCTAssertEqual(err, .upgradeRequired(expected: 1, got: 99))
+        }
+
+        // N2 + Security: Read-only fields (including `pinned_thread_ids`) MUST be rejected with 422
+        for forbidden in ["pinned_thread_ids", "api_bots", "enable_plugins", "plugins", "delete_projects", "revision"] {
+            let badPatch = Data("{\"schema_version\": 1, \"base_revision\": 1, \"\(forbidden)\": []}".utf8)
+            do {
+                _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: badPatch)
+                XCTFail("Expected 422 readOnlyField for \(forbidden)")
+            } catch let err as WorkspaceStateError {
+                XCTAssertEqual(err.httpStatusCode, 422)
+                XCTAssertEqual(err.errorCode, "read_only_field")
+            }
+        }
+
+        // Invalid workspace path `/` MUST be rejected with 422
+        let rootPatch = Data("{\"schema_version\": 1, \"base_revision\": 1, \"add_projects\": [{\"root_path\": \"/\"}]}".utf8)
+        do {
+            _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: rootPatch)
+            XCTFail("Expected 422 for / workspace path")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 422)
+        }
+
+        // N10: Real plugin writes its own state to `plugin_state` BEFORE patch + undo
+        try await store.upsertPluginState(PluginStateRecord(
+            pluginID: "real-user-plugin",
+            enabled: true,
+            stateJSON: "{\"counter\":42}"
+        ))
+
+        // Valid patch with `project_models` + `extra` succeeds
+        let baseRev = try await store.dumpWorkspaceState().revision
+        let okPatch = Data("""
+        {
+          "schema_version": 1,
+          "base_revision": \(baseRev),
+          "project_models": {"p1::engine:codex": "gpt-5.4"},
+          "extra": {"my-plugin": {"theme": "quiet"}}
+        }
+        """.utf8)
+        let applied = try await store.applyWorkspaceStatePatch(rawPatchJSON: okPatch, actor: "codex")
+        XCTAssertEqual(applied.previousRevision, baseRev)
+        XCTAssertEqual(applied.revision, baseRev + 1)
+
+        // N5: Stale base_revision MUST return rich 409 with changed_fields + changed_by
+        do {
+            _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: okPatch)
+            XCTFail("Expected 409 revisionConflict")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+            if case .revisionConflict(let exp, let got, let fields, let by) = err {
+                XCTAssertEqual(exp, baseRev + 1)
+                XCTAssertEqual(got, baseRev)
+                XCTAssertEqual(by, "codex")
+                XCTAssertTrue(fields.contains("project_models"))
+            } else {
+                XCTFail("Unexpected error: \(err)")
+            }
+        }
+
+        // N6: Scoped dump returns only requested fields / delta since baseRev
+        let scoped = try await store.dumpWorkspaceStateScoped(fields: ["project_models"], sinceRevision: baseRev)
+        if case .object(let obj) = scoped {
+            XCTAssertNotNil(obj["project_models"])
+            XCTAssertNil(obj["api_bots"])
+            XCTAssertEqual(obj["changed_by"], .string("codex"))
+        } else {
+            XCTFail("Expected object from scoped dump")
+        }
+
+        // Undo restores state, monotonically increments revision, and NEVER touches real plugin state (N10)
+        let undone = try await store.undoWorkspaceState(actor: "human")
+        XCTAssertEqual(undone.previousRevision, baseRev + 1)
+        XCTAssertEqual(undone.revision, baseRev + 2)
+
+        let pluginAfterUndo = try await store.getPluginState(pluginID: "real-user-plugin")
+        XCTAssertEqual(pluginAfterUndo?.stateJSON, "{\"counter\":42}")
+
+        let afterUndo = try await store.dumpWorkspaceState()
+        XCTAssertEqual(afterUndo.revision, baseRev + 2)
+        XCTAssertTrue(afterUndo.projectModels.isEmpty)
+
+        // Pre-undo stale base_revision CANNOT resurrect undone changes
+        let resurrectPatch = Data("{\"schema_version\": 1, \"base_revision\": \(baseRev + 1), \"bot_aliases\": {\"engine:codex\": \"Ghost\"}}".utf8)
+        do {
+            _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: resurrectPatch)
+            XCTFail("Expected 409 rejecting pre-undo revision")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+            XCTAssertEqual(err.errorCode, "revision_conflict")
+        }
+
+        // Patch, then UI mutation, then undo MUST fail with 409 undoConflict
+        let p2Res = try await store.applyWorkspaceStatePatch(
+            rawPatchJSON: Data("{\"schema_version\": 1, \"base_revision\": \(afterUndo.revision), \"bot_aliases\": {\"engine:codex\": \"C1\"}}".utf8)
+        )
+        let uiRev = try await store.mutateWorkspacePayload(baseRevision: p2Res.revision, actor: "human", changedFields: ["threads.t1.pinned"]) { payload in
+            payload.pinnedThreadIDs = ["t-ui-pin"]
+        }
+        XCTAssertEqual(uiRev, p2Res.revision + 1)
+
+        do {
+            _ = try await store.undoWorkspaceState()
+            XCTFail("Expected 409 undoConflict after subsequent UI mutation")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+            XCTAssertEqual(err, .undoConflict(expected: p2Res.revision, current: uiRev, changedBy: "human"))
+        }
+
+        // N1 + N11 + N12: Confirmed delete path + audit log + EventBus < 200ms latency
+        let proj = try await store.createProject(ProjectRecord(name: "DelTest", rootPath: dir.path))
+        let thread = try await store.createThread(ThreadRecord(projectID: proj.id, title: "ToDelete", engineID: nil))
+        let revBeforeDel = try await store.dumpWorkspaceState().revision
+        do {
+            _ = try await store.deleteWorkspaceEntity(kind: "thread", id: thread.id, confirmed: false, actor: "agent")
+            XCTFail("Expected 422 confirmationRequired when confirmed=false")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 422)
+            XCTAssertEqual(err.errorCode, "confirmation_required")
+        }
+        let delRes = try await store.deleteWorkspaceEntity(kind: "thread", id: thread.id, confirmed: true, actor: "human")
+        XCTAssertEqual(delRes.revision, revBeforeDel + 1)
+
+        let audit = try await store.listStateAudit(limit: 10)
+        XCTAssertTrue(audit.contains(where: { $0.action == "delete_thread" && $0.actor == "human" }))
+        XCTAssertTrue(audit.contains(where: { $0.action == "undo" }))
+        XCTAssertTrue(audit.contains(where: { $0.action == "patch" && $0.actor == "codex" }))
+
+        // N3: Lease acquire & release
+        let lease = try await store.acquireStateLease(holder: "codex", ttlSeconds: 30)
+        XCTAssertTrue(lease.isActive)
+        XCTAssertEqual(lease.holder, "codex")
+        try await store.releaseStateLease(holder: "codex")
+        let clearedLease = await store.activeStateLease()
+        XCTAssertNil(clearedLease)
+    }
+
+    /// Permanent regression suite for external audit Probes A, B, C, D, E, H + D4 hardening.
+    func testAuditProbesD1D2D4D5() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/rita-prb-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let projDir = dir.appendingPathComponent("ws-alpha", isDirectory: true)
+        try FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbPath = dir.appendingPathComponent("probe.db").path
+        let store = try SQLiteStore(path: dbPath)
+        _ = try await store.dumpWorkspaceState()
+
+        // Probe A: add_projects -> undo MUST remove the added project
+        let patchA = Data("""
+        {"schema_version":1,"base_revision":1,"add_projects":[{"name":"Alpha","root_path":"\(projDir.path)"}]}
+        """.utf8)
+        _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: patchA, actor: "agent")
+        let projectsAfterAdd = try await store.listProjects()
+        XCTAssertEqual(projectsAfterAdd.count, 1)
+        _ = try await store.undoWorkspaceState(actor: "agent")
+        let projectsAfterUndo = try await store.listProjects()
+        XCTAssertEqual(projectsAfterUndo.count, 0, "Probe A: undo must remove newly added project")
+
+        // Probe B: update_threads.title -> undo MUST restore Original title
+        let proj = try await store.createProject(ProjectRecord(name: "Base", rootPath: projDir.path))
+        let thread = try await store.createThread(ThreadRecord(projectID: proj.id, title: "Original", engineID: nil))
+        let revBeforeB = try await store.dumpWorkspaceState().revision
+        let patchB = Data("""
+        {"schema_version":1,"base_revision":\(revBeforeB),"update_threads":[{"id":"\(thread.id)","title":"Renamed"}]}
+        """.utf8)
+        _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: patchB, actor: "agent")
+        let renamedTitle = try await store.listThreads().first(where: { $0.id == thread.id })?.title
+        XCTAssertEqual(renamedTitle, "Renamed")
+        _ = try await store.undoWorkspaceState(actor: "agent")
+        let restoredTitle = try await store.listThreads().first(where: { $0.id == thread.id })?.title
+        XCTAssertEqual(restoredTitle, "Original", "Probe B: undo must restore original thread title")
+
+        // Probe C: disable_plugins -> undo MUST re-enable previously enabled plugin (while keeping its state_json intact)
+        try await store.upsertPluginState(PluginStateRecord(pluginID: "my-plug", enabled: true, stateJSON: "{\"k\":\"v\"}"))
+        let revBeforeC = try await store.dumpWorkspaceState().revision
+        let patchC = Data("""
+        {"schema_version":1,"base_revision":\(revBeforeC),"disable_plugins":["my-plug"]}
+        """.utf8)
+        _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: patchC, actor: "agent")
+        let disabledState = try await store.getPluginState(pluginID: "my-plug")
+        XCTAssertEqual(disabledState?.enabled, false)
+        _ = try await store.undoWorkspaceState(actor: "agent")
+        let restoredPlugin = try await store.getPluginState(pluginID: "my-plug")
+        XCTAssertEqual(restoredPlugin?.enabled, true, "Probe C: undo must re-enable disabled plugin")
+        XCTAssertEqual(restoredPlugin?.stateJSON, "{\"k\":\"v\"}")
+
+        // Probe D & E: human holds persisted lease -> agent CANNOT steal lease AND agent write is blocked with 409 lease_held
+        _ = try await store.acquireStateLease(holder: "human", ttlSeconds: 30)
+        // Verify cross-process visibility from a second SQLiteStore connection
+        let secondStore = try SQLiteStore(path: dbPath)
+        let visibleLease = await secondStore.activeStateLease()
+        XCTAssertEqual(visibleLease?.holder, "human")
+
+        do {
+            _ = try await secondStore.acquireStateLease(holder: "agent", ttlSeconds: 30)
+            XCTFail("Probe E: agent must NOT steal active lease from human")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+            XCTAssertEqual(err.errorCode, "lease_held")
+        }
+
+        let revDuringLease = try await secondStore.dumpWorkspaceState().revision
+        do {
+            _ = try await secondStore.applyWorkspaceStatePatch(
+                rawPatchJSON: Data("{\"schema_version\":1,\"base_revision\":\(revDuringLease),\"bot_aliases\":{\"engine:codex\":\"X\"}}".utf8),
+                actor: "agent"
+            )
+            XCTFail("Probe D: agent write must be blocked while human holds lease")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+            XCTAssertEqual(err.errorCode, "lease_held")
+        }
+        try await store.releaseStateLease(holder: "human")
+
+        // Probe H: deleting non-existent ID MUST throw 404 notFound without incrementing revision or writing fake audit
+        let revBeforeH = try await store.dumpWorkspaceState().revision
+        let auditCountBeforeH = try await store.listStateAudit(limit: 100).count
+        do {
+            _ = try await store.deleteWorkspaceEntity(kind: "project", id: "does-not-exist", confirmed: true, actor: "human")
+            XCTFail("Probe H: deleting nonexistent ID must fail with 404")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 404)
+            XCTAssertEqual(err.errorCode, "not_found")
+        }
+        let revAfterH = try await store.dumpWorkspaceState().revision
+        let auditCountAfterH = try await store.listStateAudit(limit: 100).count
+        XCTAssertEqual(revAfterH, revBeforeH, "Probe H: revision must NOT increment on nonexistent delete")
+        XCTAssertEqual(auditCountAfterH, auditCountBeforeH, "Probe H: no fake audit entry on nonexistent delete")
+
+        // D4: LocalServer constant-time token comparison & DNS-rebinding Host validation
+        XCTAssertTrue(LocalServer.constantTimeEqual("secret-token-123", "secret-token-123"))
+        XCTAssertFalse(LocalServer.constantTimeEqual("secret-token-123", "secret-token-124"))
+        XCTAssertFalse(LocalServer.constantTimeEqual("short", "much-longer-token"))
+        XCTAssertTrue(LocalServer.isAllowedHostHeader("localhost:8765"))
+        XCTAssertTrue(LocalServer.isAllowedHostHeader("127.0.0.1:8765"))
+        XCTAssertFalse(LocalServer.isAllowedHostHeader("evil.attacker.com"))
+    }
+
+    func testWorkspaceStateConcurrentRevisionRaceT7AndEventLatencyN12() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/rita-race-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbPath = dir.appendingPathComponent("race.db").path
+        let storeA = try SQLiteStore(path: dbPath)
+        let storeB = try SQLiteStore(path: dbPath)
+        _ = try await storeA.dumpWorkspaceState()
+
+        let patchA = Data("{\"schema_version\": 1, \"base_revision\": 1, \"bot_aliases\": {\"engine:codex\": \"WinnerA\"}}".utf8)
+        let patchB = Data("{\"schema_version\": 1, \"base_revision\": 1, \"bot_aliases\": {\"engine:codex\": \"WinnerB\"}}".utf8)
+
+        let outcomes: [Result<Int64, WorkspaceStateError>] = await withTaskGroup(
+            of: Result<Int64, WorkspaceStateError>.self
+        ) { group in
+            group.addTask {
+                do {
+                    let res = try await storeA.applyWorkspaceStatePatch(rawPatchJSON: patchA)
+                    return .success(res.revision)
+                } catch let err as WorkspaceStateError {
+                    return .failure(err)
+                } catch {
+                    return .failure(.invalidPatch(error.localizedDescription))
+                }
+            }
+            group.addTask {
+                do {
+                    let res = try await storeB.applyWorkspaceStatePatch(rawPatchJSON: patchB)
+                    return .success(res.revision)
+                } catch let err as WorkspaceStateError {
+                    return .failure(err)
+                } catch {
+                    return .failure(.invalidPatch(error.localizedDescription))
+                }
+            }
+            var collected: [Result<Int64, WorkspaceStateError>] = []
+            for await r in group { collected.append(r) }
+            return collected
+        }
+
+        let successes = outcomes.compactMap { if case .success(let rev) = $0 { return rev }; return nil }
+        let conflicts = outcomes.compactMap { if case .failure(.revisionConflict) = $0 { return true }; return nil }
+        XCTAssertEqual(successes, [2], "Exactly one concurrent patch must succeed with revision=2")
+        XCTAssertEqual(conflicts.count, 1, "Exactly one concurrent patch must fail with 409 revisionConflict")
+
+        // N12: Measurable EventBus `.stateUpdated` delivery (< 200ms) with minimal `{"revision": n}` payload
+        let cfg = RuntimeConfig(
+            dataDir: dir,
+            dbPath: dir.appendingPathComponent("ev.db").path,
+            socketPath: nil,
+            tcpAddress: nil,
+            authToken: "t"
+        )
+        let core = try RitaRuntimeCore(config: cfg)
+        let stream = await core.eventBus.subscribe(topics: [.stateUpdated])
+        let started = Date()
+        let waitTask = Task<Int64?, Never> {
+            for await ev in stream {
+                if case .object(let obj) = ev.payload, case .int(let rev) = obj["revision"] {
+                    return rev
+                }
+            }
+            return nil
+        }
+        _ = try await core.applyWorkspaceStatePatch(rawPatchJSON: patchA, actor: "codex")
+        let receivedRev = await waitTask.value
+        let elapsedMs = Date().timeIntervalSince(started) * 1000.0
+        XCTAssertEqual(receivedRev, 2)
+        XCTAssertLessThan(elapsedMs, 200.0, "stateUpdated event must arrive within 200ms")
+    }
+
+    func testAuditProbesP1P2P3P5() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-probes-p1p5-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try SQLiteStore(path: dir.appendingPathComponent("rita.db").path)
+        let projDir = dir.appendingPathComponent("proj-p1")
+        try FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+
+        // P1: Agent adds project -> human creates thread inside it -> undo MUST be rejected (409) & thread MUST survive
+        let initial = try await store.dumpWorkspaceState()
+        let addPatch = Data("""
+        {"schema_version":1,"base_revision":\(initial.revision),"add_projects":[{"name":"P1","root_path":"\(projDir.path)"}]}
+        """.utf8)
+        let addRes = try await store.applyWorkspaceStatePatch(rawPatchJSON: addPatch, actor: "agent")
+        let addedProj = try await store.listProjects().first(where: { $0.rootPath == projDir.resolvingSymlinksInPath().path })
+        XCTAssertNotNil(addedProj)
+
+        let humanThread = try await store.createThread(ThreadRecord(projectID: addedProj!.id, title: "HumanThread", engineID: nil))
+        let afterHumanCreate = try await store.dumpWorkspaceState()
+        XCTAssertGreaterThan(afterHumanCreate.revision, addRes.revision, "P1: direct createThread must bump global revision")
+
+        do {
+            _ = try await store.undoWorkspaceState(actor: "agent")
+            XCTFail("P1: undo must fail with 409 undoConflict after human created a thread in added project")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+        }
+        let survivingThreads = try await store.listThreads(projectID: addedProj!.id)
+        XCTAssertEqual(survivingThreads.map(\.id), [humanThread.id], "P1: human thread must survive rejected undo")
+
+        // P2: Agent renames thread -> human renames thread -> undo MUST fail (409) & human title MUST survive
+        let revBeforeP2 = try await store.dumpWorkspaceState().revision
+        let renamePatch = Data("""
+        {"schema_version":1,"base_revision":\(revBeforeP2),"update_threads":[{"id":"\(humanThread.id)","title":"AgentName"}]}
+        """.utf8)
+        _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: renamePatch, actor: "agent")
+        try await store.renameThread(id: humanThread.id, title: "HumanName")
+
+        do {
+            _ = try await store.undoWorkspaceState(actor: "agent")
+            XCTFail("P2: undo must fail with 409 undoConflict after human renamed thread")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+        }
+        let threadAfterP2 = try await store.listThreads(projectID: addedProj!.id).first(where: { $0.id == humanThread.id })
+        XCTAssertEqual(threadAfterP2?.title, "HumanName", "P2: human rename must never be overwritten by stale undo")
+
+        // P3: Agent holds lease -> human UI write MUST NOT be blocked and MUST preempt Agent lease; other Agent IS blocked
+        _ = try await store.acquireStateLease(holder: "agent-1", ttlSeconds: 60)
+        do {
+            _ = try await store.mutateWorkspacePayload(actor: "agent-2", changedFields: ["extra"]) { $0.extra["k"] = .string("v") }
+            XCTFail("P3: second agent must still be blocked by active lease")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+        }
+
+        _ = try await store.mutateWorkspacePayload(actor: "human", changedFields: ["project_models"]) {
+            $0.projectModels["p"] = "human-choice"
+        }
+        let leaseAfterHuman = await store.activeStateLease()
+        XCTAssertNil(leaseAfterHuman, "P3: human write must succeed and preempt active Agent lease")
+
+        // P5: Agent renames thread -> thread deleted -> undo MUST fail (409, zero fake success)
+        let revBeforeP5 = try await store.dumpWorkspaceState().revision
+        let renamePatch2 = Data("""
+        {"schema_version":1,"base_revision":\(revBeforeP5),"update_threads":[{"id":"\(humanThread.id)","title":"AgentName2"}]}
+        """.utf8)
+        _ = try await store.applyWorkspaceStatePatch(rawPatchJSON: renamePatch2, actor: "agent")
+        try await store.deleteThread(id: humanThread.id)
+
+        do {
+            _ = try await store.undoWorkspaceState(actor: "agent")
+            XCTFail("P5: undo must fail with 409 undoConflict when target thread was deleted")
+        } catch let err as WorkspaceStateError {
+            XCTAssertEqual(err.httpStatusCode, 409)
+        }
+    }
+
+    func testSessionLifecyclePureDecisions() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let fpMain = WorkspaceFingerprint(repoRoot: "/repo", branch: "main", worktreePath: "/repo")
+        let fpFeat = WorkspaceFingerprint(repoRoot: "/repo", branch: "feat/x", worktreePath: "/repo")
+        let fpWT = WorkspaceFingerprint(repoRoot: "/repo", branch: "feat/x", worktreePath: "/wt/1")
+
+        func makeSession(
+            epoch: Int = 1,
+            sid: String = "sid-1",
+            state: SessionState = .active,
+            turns: Int = 1,
+            lastActive: Date = t0,
+            fp: WorkspaceFingerprint = fpMain,
+            retireReason: SessionRetireReason? = nil
+        ) -> ThreadSessionRecord {
+            ThreadSessionRecord(
+                threadID: "t1",
+                participantKey: "engine:claude",
+                epoch: epoch,
+                sessionID: sid,
+                state: state,
+                turnCount: turns,
+                startedAt: t0,
+                lastActiveAt: lastActive,
+                workspaceFingerprint: fp.rawValue,
+                lastSyncedMessageID: "m1",
+                retireReason: retireReason
+            )
+        }
+
+        // 1. No active session -> startFresh epoch 1, no handoff
+        let d1 = SessionLifecycle.decide(active: nil, policy: .project, now: t0, workspace: fpMain)
+        XCTAssertEqual(d1.action, .startFresh)
+        XCTAssertNil(d1.resumeSessionID)
+        XCTAssertEqual(d1.nextEpoch, 1)
+        XCTAssertFalse(d1.needsDeterministicHandoff)
+
+        // 2. Healthy project session below 40 turns and below 72h -> resumeActive
+        let d2 = SessionLifecycle.decide(
+            active: makeSession(turns: 39, lastActive: t0),
+            policy: .project,
+            now: t0.addingTimeInterval(71 * 3600),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d2.action, .resumeActive)
+        XCTAssertEqual(d2.resumeSessionID, "sid-1")
+        XCTAssertEqual(d2.nextEpoch, 1)
+
+        // 3. Project session hits turn cap (== 40) -> startFresh epoch 2, reason=turnCap, handoff=true
+        let d3 = SessionLifecycle.decide(
+            active: makeSession(turns: 40, lastActive: t0),
+            policy: .project,
+            now: t0.addingTimeInterval(60),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d3.action, .startFresh)
+        XCTAssertEqual(d3.retireReason, .turnCap)
+        XCTAssertEqual(d3.nextEpoch, 2)
+        XCTAssertTrue(d3.needsDeterministicHandoff)
+
+        // 4. Project session survives Fri->Mon (65h < 72h)
+        let d4 = SessionLifecycle.decide(
+            active: makeSession(turns: 5, lastActive: t0),
+            policy: .project,
+            now: t0.addingTimeInterval(65 * 3600),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d4.action, .resumeActive)
+
+        // 5. Project session hits idleTTL (== 72h) -> startFresh, reason=idleTTL
+        let d5 = SessionLifecycle.decide(
+            active: makeSession(turns: 5, lastActive: t0),
+            policy: .project,
+            now: t0.addingTimeInterval(72 * 3600),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d5.action, .startFresh)
+        XCTAssertEqual(d5.retireReason, .idleTTL)
+        XCTAssertTrue(d5.needsDeterministicHandoff)
+
+        // 6. Direct bot hits tighter turn cap (== 12)
+        let d6 = SessionLifecycle.decide(
+            active: makeSession(turns: 12, lastActive: t0),
+            policy: .directBot,
+            now: t0.addingTimeInterval(60),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d6.action, .startFresh)
+        XCTAssertEqual(d6.retireReason, .turnCap)
+
+        // 7. Direct bot hits tighter idleTTL (== 12h)
+        let d7 = SessionLifecycle.decide(
+            active: makeSession(turns: 3, lastActive: t0),
+            policy: .directBot,
+            now: t0.addingTimeInterval(12 * 3600),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d7.action, .startFresh)
+        XCTAssertEqual(d7.retireReason, .idleTTL)
+
+        // 8. Direct bot ignores workspace drift (rotateOnWorkspaceDrift=false)
+        let d8 = SessionLifecycle.decide(
+            active: makeSession(turns: 3, lastActive: t0, fp: fpMain),
+            policy: .directBot,
+            now: t0.addingTimeInterval(60),
+            workspace: fpFeat
+        )
+        XCTAssertEqual(d8.action, .resumeActive)
+
+        // 9. Project thread detects branch drift -> startFresh, reason=drift, handoff=true
+        let d9 = SessionLifecycle.decide(
+            active: makeSession(turns: 3, lastActive: t0, fp: fpMain),
+            policy: .project,
+            now: t0.addingTimeInterval(60),
+            workspace: fpFeat
+        )
+        XCTAssertEqual(d9.action, .startFresh)
+        XCTAssertEqual(d9.retireReason, .drift)
+        XCTAssertTrue(d9.needsDeterministicHandoff)
+
+        // 10. Project thread detects worktreePath drift -> startFresh, reason=drift
+        let d10 = SessionLifecycle.decide(
+            active: makeSession(turns: 3, lastActive: t0, fp: fpFeat),
+            policy: .project,
+            now: t0.addingTimeInterval(60),
+            workspace: fpWT
+        )
+        XCTAssertEqual(d10.action, .startFresh)
+        XCTAssertEqual(d10.retireReason, .drift)
+
+        // 11. Anti-flap: switching back to recently drift-retired branch within 15 min revives old epoch
+        let retiredMain = makeSession(epoch: 1, sid: "sid-main", state: .retired, turns: 10, lastActive: t0, fp: fpMain, retireReason: .drift)
+        let activeFeat = makeSession(epoch: 2, sid: "sid-feat", state: .active, turns: 2, lastActive: t0.addingTimeInterval(120), fp: fpFeat)
+        let d11 = SessionLifecycle.decide(
+            active: activeFeat,
+            retiredMatching: retiredMain,
+            policy: .project,
+            now: t0.addingTimeInterval(10 * 60),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d11.action, .reviveRetired(epoch: 1))
+        XCTAssertEqual(d11.resumeSessionID, "sid-main")
+        XCTAssertFalse(d11.needsDeterministicHandoff)
+
+        // 12. Anti-flap expired (> 15 min) -> startFresh epoch 3
+        let d12 = SessionLifecycle.decide(
+            active: activeFeat,
+            retiredMatching: retiredMain,
+            policy: .project,
+            now: t0.addingTimeInterval(20 * 60),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d12.action, .startFresh)
+        XCTAssertEqual(d12.nextEpoch, 3)
+        XCTAssertEqual(d12.retireReason, .drift)
+
+        // 13. Anti-flap does NOT revive a turn_cap-retired session even within 15 min
+        let retiredTurnCap = makeSession(epoch: 1, sid: "sid-old", state: .retired, turns: 40, lastActive: t0, fp: fpMain, retireReason: .turnCap)
+        let d13 = SessionLifecycle.decide(
+            active: activeFeat,
+            retiredMatching: retiredTurnCap,
+            policy: .project,
+            now: t0.addingTimeInterval(5 * 60),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d13.action, .startFresh)
+        XCTAssertEqual(d13.nextEpoch, 3)
+
+        // 14. Anti-flap does NOT revive a resume_failed session
+        let retiredFailed = makeSession(epoch: 1, sid: "sid-bad", state: .retired, turns: 2, lastActive: t0, fp: fpMain, retireReason: .resumeFailed)
+        let d14 = SessionLifecycle.decide(
+            active: nil,
+            retiredMatching: retiredFailed,
+            policy: .project,
+            now: t0.addingTimeInterval(60),
+            workspace: fpMain
+        )
+        XCTAssertEqual(d14.action, .startFresh)
+        XCTAssertEqual(d14.nextEpoch, 2)
+
+        // 15. Priority order: drift beats idleTTL & turnCap when multiple conditions hold simultaneously
+        let d15 = SessionLifecycle.decide(
+            active: makeSession(turns: 50, lastActive: t0, fp: fpMain),
+            policy: .project,
+            now: t0.addingTimeInterval(100 * 3600),
+            workspace: fpFeat
+        )
+        XCTAssertEqual(d15.retireReason, .drift)
+
+        // 16. Fingerprint parse round-trip
+        XCTAssertEqual(WorkspaceFingerprint.parse(fpWT.rawValue), fpWT)
+    }
+
+    func testSessionHandoffDeterministicBudgets() {
+        let longAssistant = String(repeating: "A", count: 5000)
+        let msgs: [(role: MessageRole, author: String, content: String)] = [
+            (.user, "用户", "第一轮问题"),
+            (.assistant, "Claude Code", longAssistant),
+            (.user, "用户", "继续优化")
+        ]
+        let handoff = SessionHandoff.buildDeterministic(
+            reason: .turnCap,
+            previousEpoch: 2,
+            recentMessages: msgs,
+            gitGroundTruth: "[工作区实时状态（Ground Truth）] 分支: main",
+            recentTurnsCharBudget: 1800,
+            lastAssistantCharBudget: 4000
+        )
+        XCTAssertEqual(handoff.reason, .turnCap)
+        XCTAssertEqual(handoff.previousEpoch, 2)
+        XCTAssertTrue(handoff.promptBlock.contains("达到轮次上限"))
+        XCTAssertTrue(handoff.promptBlock.contains("分支: main"))
+        // Last assistant clipped to <= 4000 chars + ellipsis
+        XCTAssertFalse(handoff.promptBlock.contains(longAssistant))
+        XCTAssertTrue(handoff.promptBlock.contains("…"))
+    }
+
+    func testThreadSessionsPartialUniqueIndexAndLifecycleSQLite() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-sessions-db-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try SQLiteStore(path: dir.appendingPathComponent("rita.db").path)
+        let proj = try await store.createProject(ProjectRecord(name: "S", rootPath: dir.path))
+        let thread = try await store.createThread(ThreadRecord(projectID: proj.id, title: "T", engineID: nil))
+
+        // Record turn 1 & turn 2 in epoch 1
+        try await store.recordThreadSessionTurn(
+            threadID: thread.id,
+            participantKey: "engine:claude",
+            epoch: 1,
+            sessionID: "sid-e1",
+            workspaceFingerprint: "/repo|main|/repo",
+            lastSyncedMessageID: "m1"
+        )
+        try await store.recordThreadSessionTurn(
+            threadID: thread.id,
+            participantKey: "engine:claude",
+            epoch: 1,
+            sessionID: "sid-e1",
+            workspaceFingerprint: "/repo|main|/repo",
+            lastSyncedMessageID: "m2"
+        )
+        let active1 = try await store.activeThreadSession(threadID: thread.id, participantKey: "engine:claude")
+        XCTAssertEqual(active1?.epoch, 1)
+        XCTAssertEqual(active1?.turnCount, 2)
+        XCTAssertEqual(active1?.lastSyncedMessageID, "m2")
+
+        // Rule 4 DB invariant: partial unique index `ux_active_session` MUST reject inserting a 2nd active session
+        do {
+            try await store.insertThreadSession(ThreadSessionRecord(
+                threadID: thread.id,
+                participantKey: "engine:claude",
+                epoch: 2,
+                sessionID: "sid-dup",
+                state: .active,
+                turnCount: 1,
+                startedAt: Date(),
+                lastActiveAt: Date(),
+                workspaceFingerprint: "/repo|main|/repo"
+            ))
+            XCTFail("Partial unique index ux_active_session must reject a second active session")
+        } catch {
+            // Expected SQLite UNIQUE constraint failure
+        }
+
+        // Rotation to epoch 2 atomically retires epoch 1 and activates epoch 2
+        try await store.recordThreadSessionTurn(
+            threadID: thread.id,
+            participantKey: "engine:claude",
+            epoch: 2,
+            sessionID: "sid-e2",
+            workspaceFingerprint: "/repo|feat|/repo",
+            lastSyncedMessageID: "m3",
+            retirePreviousReason: .drift
+        )
+        let allSessions = try await store.listThreadSessions(threadID: thread.id, participantKey: "engine:claude")
+        XCTAssertEqual(allSessions.count, 2)
+        XCTAssertEqual(allSessions[0].state, .retired)
+        XCTAssertEqual(allSessions[0].retireReason, .drift)
+        XCTAssertEqual(allSessions[1].state, .active)
+        XCTAssertEqual(allSessions[1].epoch, 2)
+
+        // Revive epoch 1 -> retires epoch 2 and reactivates epoch 1
+        try await store.reviveRetiredThreadSession(threadID: thread.id, participantKey: "engine:claude", epoch: 1)
+        let revived = try await store.activeThreadSession(threadID: thread.id, participantKey: "engine:claude")
+        XCTAssertEqual(revived?.epoch, 1)
+        XCTAssertEqual(revived?.sessionID, "sid-e1")
+
+        // clearMessages retires all active sessions with .manual
+        try await store.clearMessages(threadID: thread.id)
+        let afterClear = try await store.activeThreadSession(threadID: thread.id, participantKey: "engine:claude")
+        XCTAssertNil(afterClear)
+    }
+
+    func testBotHomeTamperGuardAndMemoryReconcile() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-bot-home-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cfg = RuntimeConfig(
+            dataDir: dir,
+            dbPath: dir.appendingPathComponent("rita.db").path,
+            socketPath: nil,
+            tcpAddress: nil,
+            authToken: "t"
+        )
+        let core = try RitaRuntimeCore(config: cfg)
+        let bot = try await core.createBot(CreateBotRequest(
+            name: "架构审阅官",
+            purpose: "负责代码架构与安全边界审阅",
+            engineID: .claude,
+            permissionMode: .ask
+        ))
+        XCTAssertNotNil(bot.rulesChecksum)
+        let listed = try await core.listBots()
+        XCTAssertEqual(listed.map(\.id), [bot.id])
+
+        // Line-level memory reconcile preserves concurrent additions
+        let m1 = try await core.applyBotMemoryChange(
+            botID: bot.id,
+            change: BotMemoryChange(addLines: ["- 严禁将密钥写入子进程 env"], writer: "human")
+        )
+        XCTAssertTrue(m1.contains("严禁将密钥写入子进程 env"))
+
+        let merged = BotMemoryReconciler.reconcile(
+            baseText: "- line A\n",
+            currentText: "- line A\n- concurrent line B\n",
+            change: BotMemoryChange(addLines: ["- line C"], removeLines: [], writer: "agent")
+        )
+        XCTAssertTrue(merged.contains("- line A"))
+        XCTAssertTrue(merged.contains("- concurrent line B"))
+        XCTAssertTrue(merged.contains("- line C"))
+
+        // Preamble priority: RULES.md -> SOUL.md -> MEMORY.md -> ContextPolicy
+        let preambleOnDemand = try await core.botHomeManager.assemblePromptPreamble(for: bot, contextPolicy: .onDemand)
+        let rulesRange = try XCTUnwrap(preambleOnDemand.range(of: "Rita Runtime Enforced Rules"))
+        let soulRange = try XCTUnwrap(preambleOnDemand.range(of: "架构审阅官"))
+        let memRange = try XCTUnwrap(preambleOnDemand.range(of: "严禁将密钥写入子进程 env"))
+        XCTAssertLessThan(rulesRange.lowerBound, soulRange.lowerBound)
+        XCTAssertLessThan(soulRange.lowerBound, memRange.lowerBound)
+        XCTAssertTrue(preambleOnDemand.contains("memory_context"))
+
+        // ContextPolicy.off omits MEMORY.md and onDemand hint
+        let preambleOff = try await core.botHomeManager.assemblePromptPreamble(for: bot, contextPolicy: .off)
+        XCTAssertFalse(preambleOff.contains("严禁将密钥写入子进程 env"))
+        XCTAssertFalse(preambleOff.contains("memory_context"))
+
+        // Tampering with RULES.md MUST fail with BotHomeError.rulesTampered
+        let rulesURL = URL(fileURLWithPath: bot.homePath).appendingPathComponent("RULES.md")
+        try "HACKED RULES".write(to: rulesURL, atomically: true, encoding: .utf8)
+        do {
+            _ = try await core.botHomeManager.assemblePromptPreamble(for: bot, contextPolicy: .onDemand)
+            XCTFail("Expected BotHomeError.rulesTampered when RULES.md is modified")
+        } catch let err as BotHomeError {
+            if case .rulesTampered(let id, _, _) = err {
+                XCTAssertEqual(id, bot.id)
+            } else {
+                XCTFail("Unexpected BotHomeError: \(err)")
+            }
+        }
+    }
+
+    func testWorkerDispatcherAndNeedsYouInboxLifecycle() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-worker-\(UUID().uuidString)")
+        let repoDir = dir.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func git(_ args: [String]) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = repoDir
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+        }
+        git(["init", "-b", "main"])
+        git(["config", "user.email", "test@rita.local"])
+        git(["config", "user.name", "Rita Test"])
+        try "hello\n".write(to: repoDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        git(["add", "."])
+        git(["commit", "-m", "init"])
+
+        let cfg = RuntimeConfig(dataDir: dir, dbPath: dir.appendingPathComponent("rita.db").path, socketPath: nil, tcpAddress: nil, authToken: "t")
+        let core = try RitaRuntimeCore(config: cfg)
+        try await core.store.upsertEngine(EngineRecord(id: .claude, displayName: "Claude Code", status: .ready))
+        let project = try await core.createProject(CreateProjectRequest(name: "Repo", rootPath: repoDir.path))
+        let result = try await core.dispatchIsolatedWorker(
+            projectID: project.id,
+            title: "并行重构",
+            brief: "在隔离分支完成重构",
+            engineID: .claude
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.worktreePath))
+        XCTAssertNotNil(result.inboxItemID)
+
+        let pending = try await core.listNeedsYouItems(status: .pending)
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertEqual(pending.first?.threadID, result.workerThreadID)
+
+        try await core.resolveNeedsYouItem(id: result.inboxItemID!, status: .resolved, resolution: "approved")
+        let remainingPending = try await core.listNeedsYouItems(status: .pending)
+        XCTAssertTrue(remainingPending.isEmpty)
+
+        // Schedules CRUD
+        let sched = try await core.createBotSchedule(BotScheduleRecord(
+            botID: "bot-1",
+            projectID: project.id,
+            name: "晨间巡检",
+            intervalSeconds: 3600,
+            prompt: "检查未提交改动"
+        ))
+        let schedules = try await core.listBotSchedules()
+        XCTAssertEqual(schedules.map(\.id), [sched.id])
+
+        try? await core.removeWorktree(repoPath: repoDir.path, worktreePath: result.worktreePath, force: true)
+    }
+
+    func testPluginKernelV3DependencyGraphAndPermissions() {
+        let base = PluginManifest(id: "core-base", name: "Base", version: "1.0.0", entrypoint: "a.py", permissions: ["fs.read"])
+        let mid = PluginManifest(id: "mid-layer", name: "Mid", version: "1.0.0", entrypoint: "b.py", permissions: ["fs.read", "git"], dependencies: ["core-base"])
+        let top = PluginManifest(id: "top-ui", name: "Top", version: "1.0.0", entrypoint: "c.py", permissions: ["ui.slot"], dependencies: ["mid-layer"])
+
+        let okGraph = PluginDependencyResolver.resolve(manifests: [top, base, mid])
+        XCTAssertTrue(okGraph.isHealthy)
+        XCTAssertEqual(okGraph.loadOrder, ["core-base", "mid-layer", "top-ui"])
+
+        // Missing dependency detection
+        let orphan = PluginManifest(id: "orphan", name: "Orphan", version: "1.0.0", entrypoint: "o.py", dependencies: ["does-not-exist"])
+        let missingGraph = PluginDependencyResolver.resolve(manifests: [orphan])
+        XCTAssertFalse(missingGraph.isHealthy)
+        XCTAssertEqual(missingGraph.missingDependencies["orphan"], ["does-not-exist"])
+
+        // Cycle detection
+        let cycA = PluginManifest(id: "cyc-a", name: "A", version: "1.0.0", entrypoint: "a.py", dependencies: ["cyc-b"])
+        let cycB = PluginManifest(id: "cyc-b", name: "B", version: "1.0.0", entrypoint: "b.py", dependencies: ["cyc-a"])
+        let cycGraph = PluginDependencyResolver.resolve(manifests: [cycA, cycB])
+        XCTAssertFalse(cycGraph.isHealthy)
+        XCTAssertEqual(cycGraph.cyclicPluginIDs, ["cyc-a", "cyc-b"])
+
+        // Enforced permission guard
+        XCTAssertNoThrow(try PluginPermissionGuard.assertAllowed(permission: "fs.read", manifest: base))
+        XCTAssertThrowsError(try PluginPermissionGuard.assertAllowed(permission: "fs.write", manifest: base)) { err in
+            XCTAssertEqual(err as? PluginPermissionError, .permissionDenied(pluginID: "core-base", required: "fs.write"))
+        }
+    }
+
+    func testParticipantTurnSerializerAndFileBackedSecretStore() async throws {
+        // 1. Keyed FIFO serialization on same key
+        let serializer = ParticipantTurnSerializer()
+        actor Log {
+            var events: [String] = []
+            func append(_ s: String) { events.append(s) }
+        }
+        let log = Log()
+        async let t1: Void = serializer.withLock(key: "t1:claude") {
+            await log.append("start-1")
+            try? await Task.sleep(for: .milliseconds(30))
+            await log.append("end-1")
+        }
+        try? await Task.sleep(for: .milliseconds(5))
+        async let t2: Void = serializer.withLock(key: "t1:claude") {
+            await log.append("start-2")
+            await log.append("end-2")
+        }
+        _ = try await (t1, t2)
+        let recorded = await log.events
+        XCTAssertEqual(recorded, ["start-1", "end-1", "start-2", "end-2"])
+
+        // 2. Cross-platform FileBackedSecretStore + secureRandomHex
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-secrets-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sec = FileBackedSecretStore(directory: dir)
+        try await sec.setSecret("sk-test-value", account: "api-bot:1")
+        let loaded = try await sec.getSecret(account: "api-bot:1")
+        XCTAssertEqual(loaded, "sk-test-value")
+        try await sec.deleteSecret(account: "api-bot:1")
+        let afterDel = try await sec.getSecret(account: "api-bot:1")
+        XCTAssertNil(afterDel)
+
+        let rand = PlatformCompat.secureRandomHex(byteCount: 16)
+        XCTAssertEqual(rand.count, 32)
+    }
+
+    func testAuditProbesQ1Q2Q3AndP0Wiring() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-probes-q1q3-\(UUID().uuidString)")
+        let repoDir = dir.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // P0 #1: BotPermissionMode MUST be reflected in real CLI arguments (never decorative)
+        let claudeAsk = CLIRunner.buildArguments(engine: .claude, prompt: "hi", workingDirectory: nil, permissionMode: .ask)
+        XCTAssertTrue(claudeAsk.contains("--permission-mode") && claudeAsk.contains("default"))
+        XCTAssertFalse(claudeAsk.contains("--dangerously-skip-permissions"))
+
+        let claudeEdits = CLIRunner.buildArguments(engine: .claude, prompt: "hi", workingDirectory: nil, permissionMode: .acceptEdits)
+        XCTAssertTrue(claudeEdits.contains("acceptEdits"))
+
+        let claudeFull = CLIRunner.buildArguments(engine: .claude, prompt: "hi", workingDirectory: nil, permissionMode: .full)
+        XCTAssertTrue(claudeFull.contains("--dangerously-skip-permissions"))
+
+        let codexAsk = CLIRunner.buildArguments(engine: .codex, prompt: "hi", workingDirectory: nil, permissionMode: .ask)
+        XCTAssertTrue(codexAsk.contains("--sandbox") && codexAsk.contains("read-only"))
+        let codexFull = CLIRunner.buildArguments(engine: .codex, prompt: "hi", workingDirectory: nil, permissionMode: .full)
+        XCTAssertTrue(codexFull.contains("--full-auto"))
+
+        // Q2: Second initializeHome on same botID MUST NOT overwrite RULES.md or invalidate checksum
+        let mgr = BotHomeManager(dataDir: dir)
+        let first = try await mgr.initializeHome(botID: "bot-q2", name: "B", purpose: "P", permissionMode: .ask)
+        let second = try await mgr.initializeHome(botID: "bot-q2", name: "B", purpose: "P2", permissionMode: .full)
+        XCTAssertEqual(first.rulesChecksum, second.rulesChecksum, "Q2: repeated init must preserve existing RULES.md checksum")
+
+        // Q3: Fail-closed! Nil or empty rulesChecksum MUST fail verification (never pass silently)
+        let nilChecksumBot = BotRecord(
+            id: "bot-q2",
+            name: "B",
+            purpose: "P",
+            engineID: .claude,
+            homePath: first.homePath,
+            permissionMode: .ask,
+            rulesChecksum: nil
+        )
+        let filesNil = await mgr.readHomeFiles(for: nilChecksumBot)
+        XCTAssertFalse(filesNil.rulesVerified, "Q3: nil rulesChecksum must NEVER be treated as verified")
+        do {
+            _ = try await mgr.assemblePromptWithReceipt(for: nilChecksumBot, contextPolicy: .onDemand)
+            XCTFail("Q3: nil rulesChecksum must throw BotHomeError.rulesTampered")
+        } catch let err as BotHomeError {
+            if case .rulesTampered = err { /* expected */ } else { XCTFail("Unexpected: \(err)") }
+        }
+
+        // Small items: createProject ON CONFLICT returns real persisted ID + unprobed engine FK auto-seeds
+        let store = try SQLiteStore(path: dir.appendingPathComponent("rita.db").path)
+        let p1 = try await store.createProject(ProjectRecord(name: "First", rootPath: repoDir.path))
+        let p2 = try await store.createProject(ProjectRecord(name: "Updated", rootPath: repoDir.path))
+        XCTAssertEqual(p1.id, p2.id, "createProject ON CONFLICT must return the persisted row's real id")
+
+        // Creating a thread with unprobed `.claude` MUST succeed without FK error & record explicit actor (Q1)
+        _ = try await store.createThread(
+            ThreadRecord(projectID: p2.id, title: "WorkerThread", engineID: .claude),
+            actor: "bot-worker"
+        )
+        let audits = try await store.listStateAudit(limit: 5)
+        let threadAudit = audits.first(where: { $0.action == "create_thread" })
+        XCTAssertEqual(threadAudit?.actor, "bot-worker", "Q1: direct-write audit must record actual actor, not hardcoded human")
+    }
+
+    func testWorktreeMergePreflightAndCleanMergeBack() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-wt-merge-\(UUID().uuidString)")
+        let repoDir = dir.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func git(_ args: [String], in cwd: URL) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = cwd
+            p.environment = [
+                "PATH": "/usr/bin:/bin",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null"
+            ]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+        }
+        git(["init", "-b", "main"], in: repoDir)
+        git(["config", "user.email", "test@rita.app"], in: repoDir)
+        git(["config", "user.name", "Rita Test"], in: repoDir)
+        git(["config", "commit.gpgsign", "false"], in: repoDir)
+        git(["config", "core.hooksPath", "/dev/null"], in: repoDir)
+        try "base\n".write(to: repoDir.appendingPathComponent("shared.txt"), atomically: true, encoding: .utf8)
+        git(["add", "."], in: repoDir)
+        git(["commit", "-m", "init"], in: repoDir)
+
+        let cfg = RuntimeConfig(dataDir: dir, dbPath: dir.appendingPathComponent("rita.db").path, socketPath: nil, tcpAddress: nil, authToken: "t")
+        let core = try RitaRuntimeCore(config: cfg)
+        let project = try await core.createProject(CreateProjectRequest(name: "MergeRepo", rootPath: repoDir.path))
+
+        // 1. Dispatch worker & make a clean commit in isolated worktree
+        let worker = try await core.dispatchIsolatedWorker(
+            projectID: project.id,
+            title: "Add feature file",
+            brief: "Add feature.txt",
+            engineID: .claude
+        )
+        let wtURL = URL(fileURLWithPath: worker.worktreePath)
+        try "new feature\n".write(to: wtURL.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
+        git(["add", "feature.txt"], in: wtURL)
+        git(["commit", "-m", "add feature"], in: wtURL)
+
+        // 2. Clean merge-back + auto-cleanup + inbox resolution
+        let mergeRes = try await core.mergeIsolatedWorker(
+            projectID: project.id,
+            worktreePath: worker.worktreePath,
+            branchName: worker.branchName,
+            inboxItemID: worker.inboxItemID,
+            removeAfterMerge: true
+        )
+        XCTAssertTrue(mergeRes.merged)
+        XCTAssertTrue(mergeRes.cleanedWorktree)
+        XCTAssertNil(mergeRes.conflictSummary)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("feature.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: worker.worktreePath))
+        let pendingAfterMerge = try await core.listNeedsYouItems(status: .pending)
+        XCTAssertTrue(pendingAfterMerge.isEmpty)
+
+        // 3. Conflict preflight: conflicting edit on main vs worker2 MUST return merged=false without dirtying main
+        let worker2 = try await core.dispatchIsolatedWorker(
+            projectID: project.id,
+            title: "Conflicting edit",
+            brief: "Edit shared.txt",
+            engineID: .claude
+        )
+        let wt2URL = URL(fileURLWithPath: worker2.worktreePath)
+        try "worker2 change\n".write(to: wt2URL.appendingPathComponent("shared.txt"), atomically: true, encoding: .utf8)
+        git(["add", "shared.txt"], in: wt2URL)
+        git(["commit", "-m", "worker2 edit"], in: wt2URL)
+
+        try "main change\n".write(to: repoDir.appendingPathComponent("shared.txt"), atomically: true, encoding: .utf8)
+        git(["add", "shared.txt"], in: repoDir)
+        git(["commit", "-m", "main edit"], in: repoDir)
+
+        let conflictRes = try await core.mergeIsolatedWorker(
+            projectID: project.id,
+            worktreePath: worker2.worktreePath,
+            branchName: worker2.branchName,
+            removeAfterMerge: true
+        )
+        XCTAssertFalse(conflictRes.merged)
+        XCTAssertFalse(conflictRes.cleanedWorktree)
+        XCTAssertNotNil(conflictRes.conflictSummary)
+        let mainContent = try String(contentsOf: repoDir.appendingPathComponent("shared.txt"), encoding: .utf8)
+        XCTAssertEqual(mainContent, "main change\n", "Conflict preflight must leave main working tree untouched")
+
+        try? await core.removeWorktree(repoPath: repoDir.path, worktreePath: worker2.worktreePath, force: true)
     }
 }
