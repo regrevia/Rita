@@ -24,26 +24,37 @@ struct RitaGlassModifier<S: InsettableShape>: ViewModifier {
                         )
                 )
                 .shadow(color: elevated ? Color.black.opacity(0.08) : .clear, radius: elevated ? 12 : 0, y: elevated ? 4 : 0)
-        } else if #available(macOS 26, *) {
-            Group {
-                if interactive {
-                    content.glassEffect(.regular.interactive(), in: shape)
-                } else {
-                    content.glassEffect(.regular, in: shape)
-                }
-            }
-            .shadow(color: elevated ? Color.black.opacity(0.10) : .clear, radius: elevated ? 20 : 0, y: elevated ? 8 : 0)
         } else {
-            content
-                .background(
-                    shape
-                        .fill(.ultraThinMaterial)
-                        .overlay(
-                            shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                        )
-                )
-                .shadow(color: elevated ? Color.black.opacity(0.08) : .clear, radius: elevated ? 16 : 0, y: elevated ? 6 : 0)
+            #if compiler(>=6.2)
+            if #available(macOS 26, *) {
+                Group {
+                    if interactive {
+                        content.glassEffect(.regular.interactive(), in: shape)
+                    } else {
+                        content.glassEffect(.regular, in: shape)
+                    }
+                }
+                .shadow(color: elevated ? Color.black.opacity(0.10) : .clear, radius: elevated ? 20 : 0, y: elevated ? 8 : 0)
+            } else {
+                fallbackGlassSurface(content)
+            }
+            #else
+            fallbackGlassSurface(content)
+            #endif
         }
+    }
+
+    @ViewBuilder
+    private func fallbackGlassSurface(_ content: Content) -> some View {
+        content
+            .background(
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                    )
+            )
+            .shadow(color: elevated ? Color.black.opacity(0.08) : .clear, radius: elevated ? 16 : 0, y: elevated ? 6 : 0)
     }
 }
 
@@ -59,6 +70,7 @@ struct RitaGlassContainer<Content: View>: View {
     }
 
     var body: some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             GlassEffectContainer(spacing: spacing) {
                 content()
@@ -66,16 +78,23 @@ struct RitaGlassContainer<Content: View>: View {
         } else {
             content()
         }
+        #else
+        content()
+        #endif
     }
 }
 
 struct RitaSoftScrollEdgeModifier: ViewModifier {
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             content.scrollEdgeEffectStyle(.soft, for: .all)
         } else {
             content
         }
+        #else
+        content
+        #endif
     }
 }
 
