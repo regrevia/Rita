@@ -415,12 +415,21 @@ struct ConversationView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                } else if relay.worktreePath != nil, relay.branchName != nil {
-                    Button(L10n.pick("预检并合回主分支", "Preflight & Merge")) {
-                        Task { await store.mergeCurrentRelayWorktree() }
+                } else {
+                    if relay.status == .waitingUser {
+                        Button(L10n.pick("继续", "Resume")) {
+                            Task { await store.resumeCurrentRelay() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    if relay.worktreePath != nil, relay.branchName != nil {
+                        Button(L10n.pick("预检并合回主分支", "Preflight & Merge")) {
+                            Task { await store.mergeCurrentRelayWorktree() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
                 }
             }
 

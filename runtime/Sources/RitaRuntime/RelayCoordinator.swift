@@ -220,6 +220,8 @@ public actor RelayCoordinator {
                         question: question
                     )
                 )
+                let waitNotice = "↳ 接力已暂停等待你指示：\(question)"
+                _ = try? await store.insertMessage(MessageRecord(threadID: threadID, role: .system, content: waitNotice))
                 await self.publishRelayEvent(fresh)
             case .complete(let stopReason):
                 fresh.status = .done
@@ -234,11 +236,63 @@ public actor RelayCoordinator {
                     fresh.branchName = nil
                 }
                 try await store.updateRelayRun(fresh)
+                let doneNotice = Self.humanReadableStopNotice(stopReason: stopReason, rounds: fresh.currentRound, maxRounds: fresh.maxRounds)
+                _ = try? await store.insertMessage(MessageRecord(threadID: threadID, role: .system, content: doneNotice))
                 await self.publishRelayEvent(fresh)
             }
 
             return (fresh, cleaned, action)
         }
+    }
+
+    public static func humanReadableStopNotice(stopReason: RelayStopReason, rounds: Int, maxRounds: Int) -> String {
+        switch stopReason {
+        case .done:
+            return "↳ 接力已完成（共 \(rounds) 轮）。"
+        case .maxRounds:
+            return "↳ 已达到最大轮次上限（\(maxRounds) 轮），接力自动停止。"
+        case .implicitStop:
+            return "↳ 接力已自动结束（第 \(rounds) 轮未指定下一棒）。"
+        case .pingPongGuard:
+            return "↳ 连续多轮无新增改动，已触发防空转保护并暂停。"
+        case .timedOut:
+            return "↳ 本轮接力超时，已暂停等待你指示。"
+        case .humanInterrupt:
+            return "↳ 已由你暂停接力。"
+        case .staleRecovered:
+            return "↳ 检测到上次接力异常中断，已自动恢复并释放锁。"
+        case .needsUser:
+            return "↳ 接力已暂停，等待你的答复。"
+        case .engineError:
+            return "↳ 接力因引擎异常中止，锁已释放。"
+        }
+    }
+
+    /// P1-2: Refreshes heartbeat timestamp during streaming deltas.
+    public func touchHeartbeat(runID: String) async {
+        try? await store.touchRelayHeartbeat(runID: runID)
+    }
+
+    /// P0-2: Immediately aborts an active relay and releases `ux_active_relay_per_thread`.
+    @discardableResult
+    public func abortRelay(
+        threadID: String,
+        stopReason: RelayStopReason = .engineError,
+        message: String? = nil
+    ) async throws -> RelayRunRecord? {
+        if let task = activeTasks.removeValue(forKey: threadID) {
+            task.cancel()
+        }
+        let notice = message ?? Self.humanReadableStopNotice(stopReason: stopReason, rounds: 0, maxRounds: 0)
+        guard let aborted = try await store.abortActiveRelay(
+            threadID: threadID,
+            stopReason: stopReason,
+            systemNotice: notice
+        ) else {
+            return nil
+        }
+        await publishRelayEvent(aborted)
+        return aborted
     }
 
     /// P0-3 / R5: Human chime-in or pause button immediately cancels the active task & bumps `generation += 1`.

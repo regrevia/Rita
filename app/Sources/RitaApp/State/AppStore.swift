@@ -1455,9 +1455,15 @@ final class AppStore {
               let threadID = selectedThreadID,
               let core = runtimeCore else { return }
 
-        // P0-3 / R5 / R15: Human chime-in while a relay is active interrupts & hands back deterministically
-        if let activeRelay = currentThreadRelay, activeRelay.status == .running {
-            await interruptAndResumeRelay(humanPrompt: rawTrimmed, threadID: threadID, core: core)
+        // P0-1 / P0-3 / R5 / R15: Human chime-in while a relay is running OR waiting_user resumes deterministically
+        if let activeRelay = currentThreadRelay,
+           activeRelay.status == .running || activeRelay.status == .waitingUser {
+            await interruptAndResumeRelay(
+                humanPrompt: rawTrimmed,
+                wasRunning: activeRelay.status == .running,
+                threadID: threadID,
+                core: core
+            )
             return
         }
 
@@ -1958,14 +1964,24 @@ final class AppStore {
                 removeAfterMerge: true
             )
             if res.merged {
+                let successMsg = L10n.pick("已安全合回主分支 \(res.targetBranch) 并清理隔离 Worktree。", "Merged cleanly into \(res.targetBranch) and cleaned up worktree.")
                 relayMergeIsError = false
-                relayMergeStatusMessage = L10n.pick("已安全合回主分支 \(res.targetBranch) 并清理隔离 Worktree。", "Merged cleanly into \(res.targetBranch) and cleaned up worktree.")
+                relayMergeStatusMessage = nil
                 var updated = relay
                 updated.worktreePath = nil
                 updated.branchName = nil
                 try? await core.store.updateRelayRun(updated)
                 try? await core.store.setThreadWorktreePath(threadID: threadID, worktreePath: nil)
                 activeRelayByThread[threadID] = updated
+                // P2 fix: persist & render confirmation in timeline so it stays visible after the merge bar collapses
+                let notice = MessageRecord(threadID: threadID, role: .system, content: "↳ \(successMsg)")
+                _ = try? await core.insertMessage(notice)
+                messagesByThread[threadID, default: []].append(PrototypeMessage(
+                    id: notice.id,
+                    role: .system,
+                    authorName: "Rita",
+                    content: notice.content
+                ))
             } else {
                 relayMergeIsError = true
                 relayMergeStatusMessage = res.conflictSummary ?? L10n.pick("合回被拒绝，主分支保持原样。", "Merge refused; main branch untouched.")
@@ -1973,6 +1989,22 @@ final class AppStore {
         } catch {
             relayMergeIsError = true
             relayMergeStatusMessage = error.localizedDescription
+        }
+    }
+
+    /// P0-1: One-click "继续 / Resume" button from the Relay Strip when `status == .waitingUser`.
+    func resumeCurrentRelay() async {
+        guard let threadID = selectedThreadID, let core = runtimeCore else { return }
+        do {
+            let resumed = try await core.resumeRelay(
+                threadID: threadID,
+                humanPrompt: nil,
+                target: .humanThenPrevious
+            )
+            activeRelayByThread[threadID] = resumed
+            executeRelayLoop(initialRun: resumed, threadID: threadID, core: core)
+        } catch {
+            lastErrorMessage = error.localizedDescription
         }
     }
 
@@ -2014,12 +2046,15 @@ final class AppStore {
 
     private func interruptAndResumeRelay(
         humanPrompt: String,
+        wasRunning: Bool,
         threadID: String,
         core: RitaRuntimeCore
     ) async {
-        activeStreamTask?.cancel()
-        activeStreamTask = nil
-        _ = try? await core.interruptRelay(threadID: threadID)
+        if wasRunning {
+            activeStreamTask?.cancel()
+            activeStreamTask = nil
+            _ = try? await core.interruptRelay(threadID: threadID)
+        }
 
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: humanPrompt)
         messagesByThread[threadID, default: []].append(userMsg)
@@ -2061,12 +2096,37 @@ final class AppStore {
             }
 
             while currentRun.status == .running && !Task.isCancelled {
+                // P0-2: Never silently `break` leaving `status = 'running'` & unique index locked!
                 guard let participant = currentRun.activeParticipant,
                       let engineID = participant.engineID else {
+                    let msg = "↳ 当前接力参与者不支持桌面端 CLI 接力执行，已自动中止并释放接力锁。"
+                    if let aborted = try? await core.relayCoordinator.abortRelay(
+                        threadID: threadID,
+                        stopReason: .engineError,
+                        message: msg
+                    ) {
+                        await MainActor.run {
+                            self.activeRelayByThread[threadID] = aborted
+                            self.messagesByThread[threadID, default: []].append(PrototypeMessage(
+                                role: .system,
+                                authorName: "Rita",
+                                content: msg
+                            ))
+                        }
+                    }
                     break
                 }
 
+                let runRecordID = UUID().uuidString
                 let placeholderID = UUID().uuidString
+                _ = try? await core.insertRun(RunRecord(
+                    id: runRecordID,
+                    threadID: threadID,
+                    targetKind: "engine",
+                    targetID: engineID.rawValue,
+                    status: .running
+                ))
+
                 await MainActor.run {
                     self.messagesByThread[threadID, default: []].append(PrototypeMessage(
                         id: placeholderID,
@@ -2079,12 +2139,13 @@ final class AppStore {
 
                 let workDir = currentRun.worktreePath ?? self.selectedProject?.rootPath
                 let gitDiff = workDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
+                // P1-4: Give the most recent prior turn up to 3600 chars so reviewers read the full summary
                 let priorMsgs = await MainActor.run {
-                    (self.messagesByThread[threadID] ?? [])
-                        .dropLast()
-                        .suffix(6)
-                        .map { "\($0.authorName): \($0.content.prefix(800))" }
-                        .joined(separator: "\n\n")
+                    let recent = Array((self.messagesByThread[threadID] ?? []).dropLast().suffix(6))
+                    return recent.enumerated().map { idx, m in
+                        let budget = (idx == recent.count - 1) ? 3600 : 900
+                        return "\(m.authorName): \(m.content.prefix(budget))"
+                    }.joined(separator: "\n\n")
                 }
 
                 let relayPrompt = RelayLifecycle.buildRelayPromptHarness(
@@ -2096,15 +2157,17 @@ final class AppStore {
 
                 // Codex read-only reviewer enforces `--sandbox read-only` via `.ask` permission mode
                 let permMode: BotPermissionMode = participant.isReadOnlyReviewer ? .ask : .acceptEdits
+                let activeRunID = currentRun.id
 
                 do {
                     let result = try await core.relayCoordinator.executeSerializedRound(
-                        runID: currentRun.id,
+                        runID: activeRunID,
                         threadID: threadID,
                         roundTimeoutSeconds: 180,
                         spokenParticipantKeys: spokenKeys
                     ) { _, _ in
                         var acc = ""
+                        var lastHeartbeat = Date()
                         let stream = await core.streamEngineEvents(
                             engine: engineID,
                             prompt: relayPrompt,
@@ -2123,6 +2186,11 @@ final class AppStore {
                                         self.messagesByThread[threadID]?[idx].content = snap
                                     }
                                 }
+                                // P1-2: Refresh DB heartbeat every 15s during long streaming turns
+                                if Date().timeIntervalSince(lastHeartbeat) >= 15 {
+                                    lastHeartbeat = Date()
+                                    await core.relayCoordinator.touchHeartbeat(runID: activeRunID)
+                                }
                             }
                         }
                         return acc
@@ -2130,13 +2198,23 @@ final class AppStore {
 
                     spokenKeys.insert(participant.participantKey)
                     currentRun = result.run
+                    try? await core.finishRun(
+                        id: runRecordID,
+                        status: result.action == .discardStale ? .cancelled : .completed,
+                        exitCode: 0,
+                        errorMessage: nil
+                    )
+
                     await MainActor.run {
                         self.activeRelayByThread[threadID] = result.run
-                        if let idx = self.messagesByThread[threadID]?.firstIndex(where: { $0.id == placeholderID }) {
+                        if result.action == .discardStale || result.cleanedOutput.isEmpty {
+                            // P1-1: Remove empty ghost placeholder bubble on stale discard / empty output
+                            self.messagesByThread[threadID]?.removeAll(where: { $0.id == placeholderID && $0.content.isEmpty })
+                        } else if let idx = self.messagesByThread[threadID]?.firstIndex(where: { $0.id == placeholderID }) {
                             self.messagesByThread[threadID]?[idx].content = result.cleanedOutput
                         }
                     }
-                    if !result.cleanedOutput.isEmpty {
+                    if result.action != .discardStale, !result.cleanedOutput.isEmpty {
                         _ = try? await core.insertMessage(MessageRecord(
                             id: placeholderID,
                             threadID: threadID,
@@ -2156,11 +2234,42 @@ final class AppStore {
                                 content: dividerText
                             ))
                         }
-                    case .waitForUser, .complete, .discardStale:
+                    case .waitForUser(let question, _):
+                        await MainActor.run {
+                            self.messagesByThread[threadID, default: []].append(PrototypeMessage(
+                                role: .system,
+                                authorName: "Rita",
+                                content: "↳ \(L10n.pick("接力已暂停等待你指示：", "Relay paused waiting for you: "))\(question)"
+                            ))
+                        }
+                        return
+                    case .complete(let stopReason):
+                        let notice = RelayCoordinator.humanReadableStopNotice(
+                            stopReason: stopReason,
+                            rounds: currentRun.currentRound,
+                            maxRounds: currentRun.maxRounds
+                        )
+                        await MainActor.run {
+                            self.messagesByThread[threadID, default: []].append(PrototypeMessage(
+                                role: .system,
+                                authorName: "Rita",
+                                content: notice
+                            ))
+                        }
+                        return
+                    case .discardStale:
                         return
                     }
-                } catch {
+                } catch is CancellationError {
+                    try? await core.finishRun(id: runRecordID, status: .cancelled, exitCode: nil, errorMessage: nil)
                     await MainActor.run {
+                        self.messagesByThread[threadID]?.removeAll(where: { $0.id == placeholderID && $0.content.isEmpty })
+                    }
+                    return
+                } catch {
+                    try? await core.finishRun(id: runRecordID, status: .failed, exitCode: 1, errorMessage: error.localizedDescription)
+                    await MainActor.run {
+                        self.messagesByThread[threadID]?.removeAll(where: { $0.id == placeholderID && $0.content.isEmpty })
                         self.lastErrorMessage = error.localizedDescription
                     }
                     return

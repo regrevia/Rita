@@ -186,7 +186,7 @@ public actor SQLiteStore {
         CREATE INDEX IF NOT EXISTS idx_runs_thread_id ON runs(thread_id, started_at DESC);
         CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);
         CREATE INDEX IF NOT EXISTS idx_state_audit_revision ON state_audit(revision DESC);
-        PRAGMA user_version = 4;
+        PRAGMA user_version = 5;
         CREATE TABLE IF NOT EXISTS thread_sessions (
             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
             participant_key TEXT NOT NULL,
@@ -2590,6 +2590,45 @@ public actor SQLiteStore {
         active.heartbeatAt = now
         active.updatedAt = now
         try updateRelayRun(active)
+        return active
+    }
+
+    /// P1-2: Refreshes `heartbeat_at` during long-running streaming deltas so healthy slow turns
+    /// are never misclassified as stale.
+    public func touchRelayHeartbeat(runID: String, now: Date = Date()) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = "UPDATE relay_runs SET heartbeat_at = ?, updated_at = ? WHERE id = ? AND status = 'running';"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        let ts = formatDate(now)
+        bindText(stmt, 1, ts)
+        bindText(stmt, 2, ts)
+        bindText(stmt, 3, runID)
+        _ = sqlite3_step(stmt)
+    }
+
+    /// P0-2: Releases `ux_active_relay_per_thread` immediately when an unsupported participant or
+    /// fatal runtime error stops a relay, preventing any permanent lock leak.
+    @discardableResult
+    public func abortActiveRelay(
+        threadID: String,
+        stopReason: RelayStopReason = .engineError,
+        systemNotice: String? = nil,
+        now: Date = Date()
+    ) throws -> RelayRunRecord? {
+        guard var active = try getActiveRelayRun(threadID: threadID) else { return nil }
+        active.status = .aborted
+        active.stopReason = stopReason
+        active.generation += 1
+        active.heartbeatAt = now
+        active.updatedAt = now
+        try updateRelayRun(active)
+        if let notice = systemNotice, !notice.isEmpty {
+            _ = try? insertMessage(MessageRecord(threadID: threadID, role: .system, content: notice))
+        }
         return active
     }
 

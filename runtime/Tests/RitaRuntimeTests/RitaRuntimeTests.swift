@@ -1920,4 +1920,109 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(cacheRes.model, "gpt-6.2-sol")
         XCTAssertNil(cacheRes.failFastError)
     }
+
+    func testParticipantTurnSerializerCancellationAbortRelayAndRealSubprocessKill() async throws {
+        // 1. P1-3: Cancelled queued waiter MUST throw CancellationError and NEVER execute its closure
+        let serializer = ParticipantTurnSerializer()
+        actor Flag { var ran = false; func set() { ran = true } }
+        let cancelledClosureFlag = Flag()
+
+        let holderTask = Task {
+            try await serializer.withLock(key: "relay:cancel-test") {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let waiterTask = Task {
+            try await serializer.withLock(key: "relay:cancel-test") {
+                await cancelledClosureFlag.set()
+            }
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        waiterTask.cancel()
+        do {
+            try await waiterTask.value
+            XCTFail("Expected CancellationError for cancelled queued waiter")
+        } catch is CancellationError {
+            // Expected
+        }
+        try await holderTask.value
+        let didRun = await cancelledClosureFlag.ran
+        XCTAssertFalse(didRun, "P1-3: cancelled queued waiter must NEVER execute its closure")
+
+        // 2. P0-2: abortRelay releases ux_active_relay_per_thread and appends system notice
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rita-abort-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cfg = RuntimeConfig(dataDir: dir, dbPath: dir.appendingPathComponent("rita.db").path, socketPath: nil, tcpAddress: nil, authToken: "t")
+        let core = try RitaRuntimeCore(config: cfg)
+        let project = try await core.createProject(CreateProjectRequest(name: "AbortProj", rootPath: dir.path))
+        let thread = try await core.createThread(CreateThreadRequest(projectID: project.id, title: "AbortThread", engineID: .codex))
+        let p = [RelayParticipant(apiBotID: "bot_1", displayName: "API Bot", role: "审阅")]
+        _ = try await core.relayCoordinator.beginRelay(
+            threadID: thread.id,
+            projectID: project.id,
+            repoPath: nil,
+            plan: RelayIntentPlan(goal: "Test abort", participants: p),
+            createIsolatedWorktree: false
+        )
+        let aborted = try await core.relayCoordinator.abortRelay(threadID: thread.id, stopReason: .engineError, message: "unsupported participant")
+        XCTAssertEqual(aborted?.status, .aborted)
+        // Unique index MUST be released so a fresh relay can immediately start on the same thread
+        let fresh = try await core.relayCoordinator.beginRelay(
+            threadID: thread.id,
+            projectID: project.id,
+            repoPath: nil,
+            plan: RelayIntentPlan(goal: "Fresh after abort", participants: [RelayParticipant(engineID: .codex, role: "实现")]),
+            createIsolatedWorktree: false
+        )
+        XCTAssertEqual(fresh.status, .running)
+
+        // 3. Real OS subprocess cancellation test (NOT a Task.sleep stub!)
+        let pidFile = dir.appendingPathComponent("child.pid")
+        let scriptFile = dir.appendingPathComponent("fake-cli.sh")
+        let script = """
+        #!/bin/sh
+        echo $$ > "\(pidFile.path)"
+        exec /bin/sleep 30
+        """
+        try script.write(to: scriptFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptFile.path)
+
+        let env = ["RITA_CLI_DSH_PATH": scriptFile.path, "PATH": "/usr/bin:/bin"]
+        let prober = EngineProber(environment: env)
+        let runner = CLIRunner(prober: prober, environment: env)
+        let stream = runner.streamEvents(engine: .dsh, prompt: "hi", workingDirectory: dir.path)
+
+        let streamTask = Task {
+            for try await _ in stream {}
+        }
+
+        // Wait up to 1.5s for child process to write its real PID
+        var childPID: pid_t = 0
+        for _ in 0..<30 {
+            if let raw = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = pid_t(raw), parsed > 0 {
+                childPID = parsed
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThan(childPID, 0, "Real child process must have started and written its PID")
+        XCTAssertEqual(kill(childPID, 0), 0, "Child PID must be alive before cancellation")
+
+        // Cancel the Swift task -> CLIRunner continuation.onTermination MUST terminate the real OS child PID!
+        streamTask.cancel()
+        var died = false
+        for _ in 0..<20 {
+            if kill(childPID, 0) != 0 {
+                died = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(died, "Real OS child process (PID \(childPID)) must be terminated upon Swift task cancellation")
+    }
 }
