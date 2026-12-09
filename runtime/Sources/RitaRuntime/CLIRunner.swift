@@ -44,7 +44,8 @@ public struct CLIRunner: Sendable {
         prompt: String,
         workingDirectory: String?,
         resumeSessionID: String? = nil,
-        model: String? = nil
+        model: String? = nil,
+        permissionMode: BotPermissionMode = .ask
     ) -> AsyncThrowingStream<CLIStreamEvent, Error> {
         guard let execPath = prober.resolveExecutable(for: engine) else {
             return AsyncThrowingStream { continuation in
@@ -57,9 +58,10 @@ public struct CLIRunner: Sendable {
             prompt: prompt,
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
-            model: model
+            model: model,
+            permissionMode: permissionMode
         )
-        let env = Self.enrichedEnvironment(from: baseEnvironment)
+        let env = Self.sanitizedEnvironment(from: baseEnvironment)
         let usesLineParser = (engine == .codex || engine == .claude || engine == .antigravity)
 
         return AsyncThrowingStream { continuation in
@@ -225,7 +227,8 @@ public struct CLIRunner: Sendable {
         prompt: String,
         workingDirectory: String?,
         resumeSessionID: String? = nil,
-        model: String? = nil
+        model: String? = nil,
+        permissionMode: BotPermissionMode = .ask
     ) -> [String] {
         let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveModel = (trimmedModel?.isEmpty == false) ? trimmedModel : nil
@@ -239,6 +242,14 @@ public struct CLIRunner: Sendable {
                 return args
             }
             var args = ["exec", "--skip-git-repo-check", "--color", "never", "--json"]
+            switch permissionMode {
+            case .ask:
+                args.append(contentsOf: ["--sandbox", "read-only"])
+            case .acceptEdits:
+                args.append(contentsOf: ["--sandbox", "workspace-write"])
+            case .full:
+                args.append("--full-auto")
+            }
             if let m = effectiveModel { args.append(contentsOf: ["-m", m]) }
             if let dir = workingDirectory, !dir.isEmpty {
                 args.append(contentsOf: ["-C", dir])
@@ -248,6 +259,14 @@ public struct CLIRunner: Sendable {
 
         case .claude:
             var args = ["-p", prompt]
+            switch permissionMode {
+            case .ask:
+                args.append(contentsOf: ["--permission-mode", "default"])
+            case .acceptEdits:
+                args.append(contentsOf: ["--permission-mode", "acceptEdits"])
+            case .full:
+                args.append("--dangerously-skip-permissions")
+            }
             if let sid = resumeSessionID, !sid.isEmpty {
                 args.append(contentsOf: ["--resume", sid])
             }
@@ -396,9 +415,24 @@ public struct CLIRunner: Sendable {
         return nil
     }
 
-    private static func enrichedEnvironment(from base: [String: String]) -> [String: String] {
-        var env = base
-        let home = NSHomeDirectory()
+    /// Strict allowlist environment builder (enforces `AGENTS.md` Secret Security boundary):
+    /// strips `RITA_*` and all provider/cloud API keys so prompt-injected agent subprocesses
+    /// can never exfiltrate host credentials via `env`.
+    public static func sanitizedEnvironment(from base: [String: String]) -> [String: String] {
+        let allowedKeys: Set<String> = [
+            "HOME", "USER", "LOGNAME", "SHELL", "TERM",
+            "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "PATH",
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "SSL_CERT_FILE", "SSL_CERT_DIR"
+        ]
+        var env: [String: String] = [:]
+        for (key, value) in base where allowedKeys.contains(key) {
+            env[key] = value
+        }
+        let home = env["HOME"] ?? NSHomeDirectory()
+        env["HOME"] = home
         let extraPaths = [
             "\(home)/.local/bin",
             "\(home)/.local/opt/node-current/bin",

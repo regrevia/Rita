@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import RitaProtocol
 
 public struct WorktreeInfo: Codable, Sendable, Equatable, Identifiable {
     public let path: String
@@ -88,21 +90,43 @@ public struct WorktreeManager: Sendable {
             throw WorktreeError.notAGitRepository(repoPath)
         }
 
-        let repoName = URL(fileURLWithPath: repoPath).lastPathComponent
-        let shortID = String(threadID.prefix(8)).lowercased()
+        let rawRepoName = URL(fileURLWithPath: repoPath).lastPathComponent
+        let safeRepoName = Self.safeSlug(rawRepoName, fallback: "repo")
+        // Deterministic 64-bit SHA-256 hex digest prevents path traversal (`../`) and 32-bit prefix collisions
+        let digest = SHA256.hash(data: Data(threadID.utf8))
+        let threadHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         let targetDir = baseDirectory
-            .appendingPathComponent(repoName, isDirectory: true)
-            .appendingPathComponent(shortID, isDirectory: true)
+            .appendingPathComponent(safeRepoName, isDirectory: true)
+            .appendingPathComponent("wt-\(threadHash)", isDirectory: true)
 
         try fm.createDirectory(at: targetDir.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        let branch = branchName ?? "rita/\(shortID)"
+        let branch = branchName.map { Self.safeBranchName($0) } ?? "rita/\(threadHash)"
         if fm.fileExists(atPath: targetDir.path) {
-            return WorktreeInfo(path: targetDir.path, branch: branch, headCommit: nil, isMain: false)
+            // Inspect actual checked-out branch rather than reporting a fabricated branch name
+            let actualBranch = try? runGit(args: ["rev-parse", "--abbrev-ref", "HEAD"], in: targetDir.path)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return WorktreeInfo(path: targetDir.path, branch: actualBranch ?? branch, headCommit: nil, isMain: false)
         }
 
         _ = try runGit(args: ["worktree", "add", "-b", branch, targetDir.path], in: repoPath)
         return WorktreeInfo(path: targetDir.path, branch: branch, headCommit: nil, isMain: false)
+    }
+
+    private static func safeSlug(_ raw: String, fallback: String) -> String {
+        let cleaned = raw.lowercased().map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_")) ? ch : "-"
+        }
+        let s = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return s.isEmpty ? fallback : String(s.prefix(40))
+    }
+
+    private static func safeBranchName(_ raw: String) -> String {
+        let cleaned = raw.map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == "/")) ? ch : "-"
+        }
+        let s = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "-/"))
+        return s.isEmpty ? "rita/worktree" : s
     }
 
     public func removeWorktree(repoPath: String, worktreePath: String, force: Bool = false) throws {
@@ -110,6 +134,153 @@ public struct WorktreeManager: Sendable {
         if force { args.append("--force") }
         args.append(worktreePath)
         _ = try runGit(args: args, in: repoPath)
+    }
+
+    // MARK: - Lightweight Turn Checkpoints & Diff Summary
+
+    public struct TurnGitSummary: Sendable, Equatable {
+        public let filesChanged: Int
+        public let insertions: Int
+        public let deletions: Int
+        public let checkpointRef: String?
+
+        public init(filesChanged: Int, insertions: Int, deletions: Int, checkpointRef: String?) {
+            self.filesChanged = filesChanged
+            self.insertions = insertions
+            self.deletions = deletions
+            self.checkpointRef = checkpointRef
+        }
+    }
+
+    /// Captures a non-intrusive Git snapshot SHA before an Agent turn (zero commits, zero stash list entries).
+    public func captureCheckpoint(repoPath: String) -> String? {
+        guard FileManager.default.fileExists(atPath: (repoPath as NSString).appendingPathComponent(".git")) else {
+            return nil
+        }
+        if let stashSHA = try? runGit(args: ["stash", "create"], in: repoPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !stashSHA.isEmpty {
+            return stashSHA
+        }
+        if let headSHA = try? runGit(args: ["rev-parse", "HEAD"], in: repoPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !headSHA.isEmpty {
+            return headSHA
+        }
+        return nil
+    }
+
+    /// Computes exact `(filesChanged, insertions, deletions)` since a pre-turn checkpoint SHA.
+    public func diffSummary(repoPath: String, since checkpoint: String?) -> TurnGitSummary? {
+        guard FileManager.default.fileExists(atPath: (repoPath as NSString).appendingPathComponent(".git")) else {
+            return nil
+        }
+        let args = checkpoint.map { ["diff", "--shortstat", $0] } ?? ["diff", "--shortstat"]
+        guard let raw = try? runGit(args: args, in: repoPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let files = Self.extractInt(matching: #"(\d+)\s+file"#, in: raw)
+        let ins = Self.extractInt(matching: #"(\d+)\s+insertion"#, in: raw)
+        let del = Self.extractInt(matching: #"(\d+)\s+deletion"#, in: raw)
+        guard files > 0 || ins > 0 || del > 0 else { return nil }
+        return TurnGitSummary(filesChanged: files, insertions: ins, deletions: del, checkpointRef: checkpoint)
+    }
+
+    /// Returns a bounded unified diff since `checkpoint` for cross-Agent Code Review handoff.
+    public func diffPatch(repoPath: String, since checkpoint: String?, maxChars: Int = 12_000) -> String? {
+        let args = checkpoint.map { ["diff", $0] } ?? ["diff"]
+        guard let raw = try? runGit(args: args, in: repoPath), !raw.isEmpty else { return nil }
+        return raw.count > maxChars ? String(raw.prefix(maxChars)) + "\n…（已截断）" : raw
+    }
+
+    /// Restores tracked files in `repoPath` back to the exact pre-turn checkpoint SHA.
+    public func restoreCheckpoint(repoPath: String, checkpoint: String) throws {
+        _ = try runGit(args: ["checkout", checkpoint, "--", "."], in: repoPath)
+    }
+
+    /// Non-destructive 3-way merge preflight (`git merge-tree --write-tree`) followed by clean merge-back
+    /// into the main repository's current branch and optional worktree + branch cleanup.
+    public func mergeWorktree(
+        repoPath: String,
+        worktreePath: String,
+        branchName: String,
+        removeAfterMerge: Bool = true
+    ) throws -> WorktreeMergeResult {
+        let targetBranch = (try? runGit(args: ["rev-parse", "--abbrev-ref", "HEAD"], in: repoPath))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "HEAD"
+
+        // 1. Non-destructive conflict preflight (leaves main working tree 100% untouched on conflict!)
+        let preflight = runGitRaw(args: ["merge-tree", "--write-tree", "HEAD", branchName], in: repoPath)
+        if preflight.status != 0 {
+            let detail = preflight.stdout.isEmpty ? preflight.stderr : preflight.stdout
+            let summary = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return WorktreeMergeResult(
+                merged: false,
+                branchName: branchName,
+                targetBranch: targetBranch,
+                cleanedWorktree: false,
+                conflictSummary: summary.isEmpty ? "检测到合并冲突，已中止合并并保持主分支干净。" : summary
+            )
+        }
+
+        // 2. Clean merge into current main branch
+        _ = try runGit(
+            args: ["merge", "--no-ff", branchName, "-m", "Merge worker branch \(branchName)"],
+            in: repoPath
+        )
+
+        var cleaned = false
+        if removeAfterMerge {
+            try? removeWorktree(repoPath: repoPath, worktreePath: worktreePath, force: true)
+            _ = try? runGit(args: ["branch", "-d", branchName], in: repoPath)
+            cleaned = true
+        }
+
+        return WorktreeMergeResult(
+            merged: true,
+            branchName: branchName,
+            targetBranch: targetBranch,
+            cleanedWorktree: cleaned,
+            conflictSummary: nil
+        )
+    }
+
+    private func runGitRaw(args: [String], in directory: String) -> (status: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = args
+        proc.currentDirectoryURL = URL(fileURLWithPath: directory)
+        var env = ProcessInfo.processInfo.environment
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        proc.environment = env
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return (1, "", error.localizedDescription)
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return (
+            proc.terminationStatus,
+            String(data: outData, encoding: .utf8) ?? "",
+            String(data: errData, encoding: .utf8) ?? ""
+        )
+    }
+
+    private static func extractInt(matching pattern: String, in text: String) -> Int {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let range = Range(match.range(at: 1), in: text) else {
+            return 0
+        }
+        return Int(text[range]) ?? 0
     }
 
     private func runGit(args: [String], in directory: String) throws -> String {
