@@ -1,0 +1,84 @@
+import Foundation
+import XCTest
+@testable import RitaApp
+
+final class InspectorWorkspaceIOTests: XCTestCase {
+    func testFileEnumerationSkipsBuildArtifactsAndHonorsLimit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rita-inspector-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("node_modules/pkg"), withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: root.appendingPathComponent("Sources/a.swift"))
+        try Data("b".utf8).write(to: root.appendingPathComponent("Sources/b.swift"))
+        try Data("ignored".utf8).write(to: root.appendingPathComponent("node_modules/pkg/index.js"))
+
+        let files = InspectorWorkspaceIO.listFiles(root: root.path, maximum: 8)
+        XCTAssertEqual(files.map(\.lastPathComponent), ["a.swift", "b.swift"])
+    }
+
+    func testByteLimitedPreviewDoesNotSplitUnicodeScalar() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("rita-unicode-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(String(repeating: "你", count: 100).utf8).write(to: url)
+        let result = InspectorWorkspaceIO.readFilePreview(url: url, maximumBytes: 11)
+        XCTAssertEqual(result, "你你你\n… 预览已截断", "Eleven bytes yield three complete scalars plus a truncation marker")
+    }
+
+    func testUntrackedDiffHonorsLineAndByteLimits() throws {
+        let root = try makeInspectorGitRepository()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("large.txt")
+        let text = (1...100).map { "line-\($0)" }.joined(separator: "\n")
+        try Data(text.utf8).write(to: url)
+
+        let lineLimited = InspectorWorkspaceIO.gitDiff(
+            root: root.path,
+            path: "large.txt",
+            maximumLinesForNewFile: 3
+        )
+        XCTAssertEqual(lineLimited, "+line-1\n+line-2\n+line-3\n\n未跟踪文件 Diff 预览已截断")
+
+        let longText = String(repeating: "长", count: 500)
+        try Data(longText.utf8).write(to: url)
+        let byteLimited = InspectorWorkspaceIO.gitDiff(
+            root: root.path,
+            path: "large.txt",
+            maximumBytesForNewFile: 16
+        )
+        XCTAssertLessThan(byteLimited.utf8.count, 64)
+        XCTAssertTrue(byteLimited.hasPrefix("+长长长长长"))
+        XCTAssertFalse(byteLimited.contains(longText))
+        XCTAssertTrue(byteLimited.hasSuffix("未跟踪文件 Diff 预览已截断"))
+    }
+
+    func testTrackedFileUsesGitDiffInsteadOfWholeFileFallback() throws {
+        let root = try makeInspectorGitRepository()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("staged.txt")
+        try Data((1...500).map { "staged line \($0)\n" }.joined().utf8).write(to: url)
+        let add = Process()
+        add.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        add.arguments = ["add", "--", "staged.txt"]
+        add.currentDirectoryURL = root
+        try add.run()
+        add.waitUntilExit()
+        XCTAssertEqual(add.terminationStatus, 0)
+
+        let diff = InspectorWorkspaceIO.gitDiff(root: root.path, path: "staged.txt")
+        XCTAssertTrue(diff.contains("new file mode"))
+        XCTAssertFalse(diff == "+staged line 1", "暂存文件不能被误当成未跟踪整文件预览")
+    }
+
+    private func makeInspectorGitRepository() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rita-diff-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["init", "--quiet"]
+        process.currentDirectoryURL = root
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        return root
+    }
+}

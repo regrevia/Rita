@@ -52,6 +52,11 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "RitaAppTests",
+            dependencies: ["RitaApp", "RitaProtocol", "RitaRuntime"],
+            path: "app/Tests/RitaAppTests"
+        ),
+        .testTarget(
             name: "RitaRuntimeTests",
             dependencies: ["RitaProtocol", "RitaRuntime"],
             path: "runtime/Tests/RitaRuntimeTests"

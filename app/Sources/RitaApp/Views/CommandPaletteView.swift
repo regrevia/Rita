@@ -322,28 +322,14 @@ struct CommandPaletteView: View {
 
     private func loadFiles() {
         guard let root = store.selectedProject?.rootPath else { return }
-        let rootURL = URL(fileURLWithPath: root)
         let prefix = root.hasSuffix("/") ? root : root + "/"
-        let ignored: Set<String> = [".git", ".build", "node_modules", ".swiftpm", "DerivedData"]
-
-        var results: [(URL, String)] = []
-        if let enumerator = FileManager.default.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for case let url as URL in enumerator {
-                if ignored.contains(url.lastPathComponent) {
-                    enumerator.skipDescendants()
-                    continue
-                }
-                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                    let rel = url.path.hasPrefix(prefix) ? String(url.path.dropFirst(prefix.count)) : url.lastPathComponent
-                    results.append((url, rel))
-                    if results.count >= 400 { break }
-                }
+        Task {
+            let urls = await Task.detached(priority: .utility) {
+                InspectorWorkspaceIO.listFiles(root: root, maximum: 400)
+            }.value
+            cachedFiles = urls.map { url in
+                (url, url.path.hasPrefix(prefix) ? String(url.path.dropFirst(prefix.count)) : url.lastPathComponent)
             }
         }
-        cachedFiles = results
     }
 }

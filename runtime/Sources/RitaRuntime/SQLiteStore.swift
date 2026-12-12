@@ -183,6 +183,7 @@ public actor SQLiteStore {
 
         CREATE INDEX IF NOT EXISTS idx_threads_project_id ON threads(project_id, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_messages_history_page ON messages(thread_id, created_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_runs_thread_id ON runs(thread_id, started_at DESC);
         CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);
         CREATE INDEX IF NOT EXISTS idx_state_audit_revision ON state_audit(revision DESC);
@@ -1012,11 +1013,77 @@ public actor SQLiteStore {
         return message
     }
 
+    /// Reads the most recent messages without decoding the entire thread.
+    /// `before` is an exclusive, stable cursor over `(created_at, id)`.
+    public func listMessagePage(
+        threadID: String,
+        limit: Int = 160,
+        before: MessageHistoryCursor? = nil
+    ) throws -> MessageHistoryPage {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let pageSize = max(1, min(1000, limit))
+        let predicate: String
+        if before == nil {
+            predicate = "thread_id = ?"
+        } else {
+            predicate = "thread_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))"
+        }
+        let sql = """
+        SELECT id, thread_id, role, content, reply_to_id, run_id, created_at
+        FROM messages WHERE \(predicate)
+        ORDER BY created_at DESC, id DESC LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindText(stmt, 1, threadID)
+        if let before {
+            let timestamp = formatDate(before.createdAt)
+            bindText(stmt, 2, timestamp)
+            bindText(stmt, 3, timestamp)
+            bindText(stmt, 4, before.id)
+        }
+        sqlite3_bind_int(stmt, before == nil ? 2 : 5, Int32(pageSize + 1))
+
+        var items: [MessageRecord] = []
+        while true {
+            let stepResult = sqlite3_step(stmt)
+            if stepResult == SQLITE_DONE { break }
+            guard stepResult == SQLITE_ROW else {
+                throw SQLiteStoreError.stepFailed(lastError(db))
+            }
+            guard
+                let id = columnText(stmt, 0),
+                let tid = columnText(stmt, 1),
+                let rawRole = columnText(stmt, 2),
+                let role = MessageRole(rawValue: rawRole),
+                let content = columnText(stmt, 3),
+                let createdAt = columnText(stmt, 6)
+            else { continue }
+            items.append(MessageRecord(
+                id: id,
+                threadID: tid,
+                role: role,
+                content: content,
+                replyToID: columnText(stmt, 4),
+                runID: columnText(stmt, 5),
+                createdAt: parseDate(createdAt)
+            ))
+        }
+        let hasOlder = items.count > pageSize
+        if hasOlder { items.removeLast() }
+        items.reverse()
+        let cursor = hasOlder ? items.first.map { MessageHistoryCursor(createdAt: $0.createdAt, id: $0.id) } : nil
+        return MessageHistoryPage(messages: items, olderCursor: cursor)
+    }
+
     public func listMessages(threadID: String) throws -> [MessageRecord] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
         SELECT id, thread_id, role, content, reply_to_id, run_id, created_at
-        FROM messages WHERE thread_id = ? ORDER BY created_at ASC;
+        FROM messages WHERE thread_id = ? ORDER BY created_at ASC, id ASC;
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -1025,7 +1092,12 @@ public actor SQLiteStore {
         }
         bindText(stmt, 1, threadID)
         var items: [MessageRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let stepResult = sqlite3_step(stmt)
+            if stepResult == SQLITE_DONE { break }
+            guard stepResult == SQLITE_ROW else {
+                throw SQLiteStoreError.stepFailed(lastError(db))
+            }
             guard
                 let id = columnText(stmt, 0),
                 let tid = columnText(stmt, 1),

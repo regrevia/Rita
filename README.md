@@ -73,7 +73,7 @@ Download the latest `2.4 MB` build from **[Releases](https://github.com/regrevia
 git clone https://github.com/regrevia/Rita.git
 cd Rita
 
-# Lint & test suite (32 tests)
+# Lint & test suite (43 tests: 33 runtime + 10 app)
 ./scripts/ui-guard-lint.sh
 swift test
 
@@ -126,7 +126,7 @@ rita web --port 4789 # Launch the zero-dependency local Web frontend
 git clone https://github.com/regrevia/Rita.git
 cd Rita
 
-# 运行 UI-Guard 检查与全部 32 项单元测试
+# 运行 UI-Guard 检查与全部 43 项单元测试（33 项 Runtime + 10 项 App）
 ./scripts/ui-guard-lint.sh
 swift test
 

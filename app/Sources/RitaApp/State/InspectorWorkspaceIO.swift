@@ -1,0 +1,117 @@
+import Foundation
+
+/// Blocking filesystem and Git work for the inspector, deliberately outside the UI actor.
+/// Every operation takes a captured root so switching projects cannot mix source directories.
+enum InspectorWorkspaceIO {
+    static let ignoredDirectories: Set<String> = [".git", ".build", "node_modules", ".swiftpm", "DerivedData"]
+
+    static func listFiles(root: String, maximum: Int = 250) -> [URL] {
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+        guard let enumerator = FileManager.default.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var result: [URL] = []
+        result.reserveCapacity(min(maximum, 250))
+        for case let url as URL in enumerator {
+            if ignoredDirectories.contains(url.lastPathComponent) {
+                enumerator.skipDescendants()
+                continue
+            }
+            if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                result.append(url)
+                if result.count >= maximum { break }
+            }
+        }
+        return result.sorted { $0.path < $1.path }
+    }
+
+    static func readFilePreview(url: URL, maximumBytes: Int = 60_000) -> String {
+        guard let preview = readTextPreview(url: url, maximumBytes: maximumBytes) else {
+            return "二进制文件或暂不支持文本预览（右键可在 Finder 中打开）"
+        }
+        return preview.text + (preview.truncated ? "\n… 预览已截断" : "")
+    }
+
+    static func gitDiff(
+        root: String,
+        path: String,
+        maximumLinesForNewFile: Int = 200,
+        maximumBytesForNewFile: Int = 60_000
+    ) -> String {
+        for arguments in [["diff", "--", path], ["diff", "--cached", "--", path]] {
+            guard let diff = runGit(arguments, root: root) else { return "" }
+            if !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return diff
+            }
+        }
+        // An empty worktree diff can be an unchanged tracked file, not an untracked file.
+        guard runGit(["ls-files", "--error-unmatch", "--", path], root: root) == nil else { return "" }
+        let url = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(path)
+        guard let preview = readTextPreview(
+            url: url,
+            maximumBytes: maximumBytesForNewFile,
+            maximumLines: maximumLinesForNewFile
+        ) else { return "" }
+        let patch = preview.text.components(separatedBy: .newlines).map { "+\($0)" }.joined(separator: "\n")
+        return patch + (preview.truncated ? "\n\n未跟踪文件 Diff 预览已截断" : "")
+    }
+
+    private static func readTextPreview(
+        url: URL,
+        maximumBytes: Int,
+        maximumLines: Int? = nil
+    ) -> (text: String, truncated: Bool)? {
+        guard maximumBytes > 0, maximumLines.map({ $0 > 0 }) ?? true,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard var data = try? handle.read(upToCount: maximumBytes), !data.isEmpty else { return nil }
+        let truncatedBytes: Bool
+        if data.count == maximumBytes {
+            truncatedBytes = (try? handle.read(upToCount: 1))?.isEmpty == false
+        } else {
+            truncatedBytes = false
+        }
+        // If the byte cap ends inside a UTF-8 sequence, trim at most its trailing partial scalar.
+        for _ in 0..<3 where String(data: data, encoding: .utf8) == nil {
+            data.removeLast()
+        }
+        guard var text = String(data: data, encoding: .utf8) else { return nil }
+        var truncated = truncatedBytes
+        if let maximumLines {
+            let lines = text.components(separatedBy: .newlines)
+            if lines.count > maximumLines {
+                text = lines.prefix(maximumLines).joined(separator: "\n")
+                truncated = true
+            }
+        }
+        return (text, truncated)
+    }
+
+    static func gitStatusText(root: String) -> String {
+        runGit(["status", "--short"], root: root) ?? ""
+    }
+
+    private static func runGit(_ arguments: [String], root: String) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: root, isDirectory: true)
+        var environment = ProcessInfo.processInfo.environment
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        process.environment = environment
+        let outputPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}

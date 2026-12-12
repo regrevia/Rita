@@ -11,6 +11,11 @@ import RitaProtocol
 struct InspectorView: View {
     @Bindable var store: AppStore
 
+    @State private var workspaceFilesGeneration = 0
+    @State private var selectedFileGeneration = 0
+    @State private var gitStatusGeneration = 0
+    @State private var gitDiffGeneration = 0
+
     @State private var workspaceFiles: [URL] = []
     @State private var selectedFileURL: URL?
     @State private var filePreviewContent: String = ""
@@ -583,82 +588,79 @@ struct InspectorView: View {
 
     private func loadWorkspaceFiles() {
         guard let root = store.selectedProject?.rootPath else { return }
-        let rootURL = URL(fileURLWithPath: root)
-        let fm = FileManager.default
-        let ignored: Set<String> = [".git", ".build", "node_modules", ".swiftpm", "DerivedData"]
-
-        var found: [URL] = []
-        if let enumerator = fm.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for case let fileURL as URL in enumerator {
-                if ignored.contains(fileURL.lastPathComponent) {
-                    enumerator.skipDescendants()
-                    continue
-                }
-                if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                    found.append(fileURL)
-                    if found.count >= 250 { break }
-                }
+        workspaceFilesGeneration += 1
+        let generation = workspaceFilesGeneration
+        Task {
+            let files = await Task.detached(priority: .utility) {
+                InspectorWorkspaceIO.listFiles(root: root)
+            }.value
+            guard generation == workspaceFilesGeneration, !Task.isCancelled else { return }
+            workspaceFiles = files
+            if let first = files.first,
+               selectedFileURL.map({ !files.contains($0) }) ?? true {
+                selectedFileURL = first
+                loadPreview(for: first)
             }
-        }
-        workspaceFiles = found.sorted { $0.path < $1.path }
-        if selectedFileURL == nil, let first = workspaceFiles.first {
-            selectedFileURL = first
-            loadPreview(for: first)
         }
     }
 
     private func loadPreview(for url: URL?) {
+        selectedFileGeneration += 1
         guard let url else {
             filePreviewContent = ""
             return
         }
-        if let text = try? String(contentsOf: url, encoding: .utf8) {
-            filePreviewContent = String(text.prefix(60_000))
-        } else {
-            filePreviewContent = "二进制文件或暂不支持文本预览（右键可在 Finder 中打开）"
+        let generation = selectedFileGeneration
+        Task {
+            let content = await Task.detached(priority: .utility) {
+                InspectorWorkspaceIO.readFilePreview(url: url)
+            }.value
+            guard generation == selectedFileGeneration, !Task.isCancelled else { return }
+            filePreviewContent = content
         }
     }
 
     private func loadGitStatus() {
+        gitStatusGeneration += 1
         guard let root = store.selectedProject?.rootPath else { return }
-        let out = runGit(args: ["status", "--short"], in: root)
-        let items: [GitChangeItem] = out
-            .components(separatedBy: .newlines)
-            .compactMap { line in
-                guard line.count >= 4 else { return nil }
-                let code = String(line.prefix(2)).trimmingCharacters(in: .whitespaces)
-                let path = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                return GitChangeItem(code: code.isEmpty ? "M" : code, path: path)
+        let generation = gitStatusGeneration
+        Task {
+            let out = await Task.detached(priority: .utility) {
+                InspectorWorkspaceIO.gitStatusText(root: root)
+            }.value
+            guard generation == gitStatusGeneration, !Task.isCancelled else { return }
+            let items: [GitChangeItem] = out
+                .components(separatedBy: .newlines)
+                .compactMap { line in
+                    guard line.count >= 4 else { return nil }
+                    let code = String(line.prefix(2)).trimmingCharacters(in: .whitespaces)
+                    let path = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    return GitChangeItem(code: code.isEmpty ? "M" : code, path: path)
+                }
+            gitChangedFiles = items
+            if let first = items.first {
+                selectedDiffPath = first.path
+                loadGitDiff(path: first.path)
+            } else {
+                selectedDiffPath = nil
+                loadGitDiff(path: nil)
             }
-        gitChangedFiles = items
-        if let first = items.first {
-            selectedDiffPath = first.path
-            loadGitDiff(path: first.path)
-        } else {
-            selectedDiffPath = nil
-            diffText = ""
         }
     }
 
     private func loadGitDiff(path: String?) {
+        gitDiffGeneration += 1
         guard let root = store.selectedProject?.rootPath, let path else {
             diffText = ""
             return
         }
-        let diff = runGit(args: ["diff", "--", path], in: root)
-        if !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            diffText = diff
-        } else {
-            let url = URL(fileURLWithPath: root).appendingPathComponent(path)
-            if let text = try? String(contentsOf: url, encoding: .utf8) {
-                diffText = text.components(separatedBy: .newlines).prefix(200).map { "+\($0)" }.joined(separator: "\n")
-            } else {
-                diffText = ""
-            }
+        let generation = gitDiffGeneration
+        Task {
+            let text = await Task.detached(priority: .utility) {
+                InspectorWorkspaceIO.gitDiff(root: root, path: path)
+            }.value
+            guard generation == gitDiffGeneration, !Task.isCancelled else { return }
+            diffText = text
         }
     }
 

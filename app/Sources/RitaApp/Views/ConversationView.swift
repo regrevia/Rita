@@ -11,6 +11,7 @@ struct ConversationView: View {
     @Bindable var store: AppStore
     @FocusState private var composerFocused: Bool
     @State private var showInvitePopover = false
+    @State private var isLoadingOlderMessages = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -20,6 +21,28 @@ struct ConversationView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 22) {
+                        if let threadID = store.selectedThreadID, store.hasOlderMessages(threadID: threadID) {
+                            Button {
+                                guard !isLoadingOlderMessages else { return }
+                                isLoadingOlderMessages = true
+                                Task {
+                                    await store.loadOlderMessages(threadID: threadID)
+                                    isLoadingOlderMessages = false
+                                }
+                            } label: {
+                                if isLoadingOlderMessages {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Label("加载更早的消息", systemImage: "arrow.up")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isLoadingOlderMessages)
+                            .frame(maxWidth: .infinity)
+                        }
+
                         if let relay = store.currentThreadRelay,
                            relay.status == .running || relay.status == .waitingUser || (relay.status == .done && relay.worktreePath != nil) {
                             relayStatusStrip(relay)
@@ -72,7 +95,8 @@ struct ConversationView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .ritaSoftScrollEdge()
-                .onChange(of: store.currentMessages.count) { _, _ in
+                .onChange(of: store.currentMessages.count) { oldCount, newCount in
+                    guard newCount == oldCount + 1 else { return }
                     if let lastID = store.currentMessages.last?.id {
                         withAnimation(.easeOut(duration: 0.18)) {
                             proxy.scrollTo(lastID, anchor: .bottom)

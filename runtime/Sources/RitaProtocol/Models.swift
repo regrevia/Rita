@@ -293,6 +293,40 @@ public struct ProjectRecord: Codable, Sendable, Identifiable, Equatable {
     }
 }
 
+/// A stable, append-only cursor into a thread's persisted message history.
+/// `created_at` alone is not unique, so the message ID is the deterministic tiebreaker.
+public struct MessageHistoryCursor: Codable, Sendable, Equatable {
+    public let createdAt: Date
+    public let id: String
+
+    public init(createdAt: Date, id: String) {
+        self.createdAt = createdAt
+        self.id = id
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case createdAt = "created_at"
+        case id
+    }
+}
+
+public struct MessageHistoryPage: Codable, Sendable, Equatable {
+    /// Chronological order, ready to render.
+    public let messages: [MessageRecord]
+    /// Pass this to the next query for older messages. Nil means there is no older page.
+    public let olderCursor: MessageHistoryCursor?
+
+    public init(messages: [MessageRecord], olderCursor: MessageHistoryCursor?) {
+        self.messages = messages
+        self.olderCursor = olderCursor
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case messages
+        case olderCursor = "older_cursor"
+    }
+}
+
 public struct ThreadRecord: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public let projectID: String

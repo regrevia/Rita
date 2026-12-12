@@ -256,6 +256,52 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertTrue(relayPrompt.contains("按意见修一下"))
     }
 
+    func testMessageHistoryPagingIsBoundedAndStableWithEqualTimestamps() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try SQLiteStore(path: dir.appendingPathComponent("rita.db").path)
+        let project = try await store.createProject(ProjectRecord(name: "Rita", rootPath: "/tmp/rita-page"))
+        let thread = try await store.createThread(ThreadRecord(projectID: project.id, title: "History"))
+        let timestamp = Date(timeIntervalSince1970: 1_765_000_000)
+        // Deliberately insert in non-chronological ID order.
+        let ids = stride(from: 29, through: 0, by: -1).map { String(format: "message-%02d", $0) }
+        for id in ids {
+            _ = try await store.insertMessage(MessageRecord(
+                id: id,
+                threadID: thread.id,
+                role: .assistant,
+                content: "Body \(id)",
+                createdAt: timestamp
+            ))
+        }
+
+        let first = try await store.listMessagePage(threadID: thread.id, limit: 7)
+        XCTAssertEqual(first.messages.count, 7)
+        XCTAssertNotNil(first.olderCursor)
+        let firstPageReadCount = try await coreMessageCount(store, threadID: thread.id)
+        XCTAssertLessThanOrEqual(firstPageReadCount, 30)
+
+        var collected: [String] = []
+        var cursor: MessageHistoryCursor?
+        repeat {
+            let page = try await store.listMessagePage(threadID: thread.id, limit: 7, before: cursor)
+            collected = page.messages.map(\.id) + collected
+            cursor = page.olderCursor
+        } while cursor != nil
+        XCTAssertEqual(collected, (0..<30).map { String(format: "message-%02d", $0) })
+        XCTAssertEqual(Set(collected).count, 30)
+
+        // Legacy callers retain the full chronological history.
+        let all = try await store.listMessages(threadID: thread.id)
+        XCTAssertEqual(all.count, 30)
+        XCTAssertEqual(all.map(\.id), collected)
+    }
+
+    private func coreMessageCount(_ store: SQLiteStore, threadID: String) async throws -> Int {
+        let snapshot = try await store.listMessagePage(threadID: threadID, limit: 30)
+        return snapshot.messages.count
+    }
+
     func testSecretBrokerValidationMaskingAndRedaction() async throws {
         let store = InMemorySecretStore()
         let broker = SecretBroker(secretStore: store)

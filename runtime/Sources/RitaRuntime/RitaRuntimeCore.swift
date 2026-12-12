@@ -356,6 +356,14 @@ public actor RitaRuntimeCore {
         try await store.listMessages(threadID: threadID)
     }
 
+    public func listMessagePage(
+        threadID: String,
+        limit: Int = 160,
+        before: MessageHistoryCursor? = nil
+    ) async throws -> MessageHistoryPage {
+        try await store.listMessagePage(threadID: threadID, limit: limit, before: before)
+    }
+
     public func insertMessage(_ message: MessageRecord) async throws -> MessageRecord {
         try await store.insertMessage(message)
     }
