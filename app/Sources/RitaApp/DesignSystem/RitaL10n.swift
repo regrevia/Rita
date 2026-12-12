@@ -35,10 +35,12 @@ enum L10n {
         return nil
     }
 
+    private static let english = localizedBundle(for: "en")
+    private static let chinese = localizedBundle(for: "zh-CN")
+
     /// Look up a key from `Localizable.strings` for the active language.
     static func t(_ key: String) -> String {
-        let lang = currentLangCode
-        if let bundle = localizedBundle(for: lang) {
+        if let bundle = isEnglish ? english : chinese {
             let value = bundle.localizedString(forKey: key, value: nil, table: "Localizable")
             if value != key {
                 return value

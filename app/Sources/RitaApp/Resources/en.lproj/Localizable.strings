@@ -3,21 +3,21 @@
 "app.new_chat" = "New Chat";
 "app.command_palette" = "Search & Commands";
 "app.toggle_inspector" = "Toggle Inspector";
-"app.refresh_in_place" = "Refresh In Place";
+"app.refresh_in_place" = "Refresh";
 "app.zoom_in" = "Zoom In";
 "app.zoom_out" = "Zoom Out";
 "app.zoom_reset" = "Reset Zoom";
 "app.switch_language" = "Language…";
 
 "toolbar.refresh" = "Refresh";
-"toolbar.refresh.help" = "Refresh in place: reload plugins and rebuild UI while preserving chat and draft (⌘R)";
-"toolbar.refresh.reload_plugins" = "Reload plugins on refresh";
-"toolbar.refresh.rebuild_ui" = "Rebuild UI on refresh";
-"toolbar.refresh.refresh_engines" = "Also refresh local engines & quotas";
+"toolbar.refresh.help" = "Keep chat and draft on refresh (⌘R). Right-click for options.";
+"toolbar.refresh.reload_plugins" = "Reload plugins";
+"toolbar.refresh.rebuild_ui" = "Rebuild interface";
+"toolbar.refresh.refresh_engines" = "Refresh engines and quotas";
 "toolbar.search" = "Search";
-"toolbar.search.help" = "Global Search & Commands (⌘K)";
+"toolbar.search.help" = "Search & Commands (⌘K)";
 "toolbar.inspector" = "Inspector";
-"toolbar.inspector.help" = "Show or Hide Inspector (⌘.)";
+"toolbar.inspector.help" = "Toggle Inspector (⌘.)";
 
 "lease.banner" = "Agent is updating workspace (%@)";
 "lease.takeover" = "Take Over";
@@ -30,12 +30,12 @@
 "sidebar.plugins" = "Plugins";
 "sidebar.more" = "More";
 "sidebar.collapse" = "Show Less";
-"sidebar.expand" = "Show More";
+"sidebar.expand" = "Expand";
 "sidebar.pinned" = "Pinned";
 "sidebar.workspaces" = "Workspaces";
 "sidebar.add_workspace" = "Add Workspace";
 "sidebar.add_custom_agent" = "Add Custom Agent";
-"sidebar.no_threads" = "No threads yet";
+"sidebar.no_threads" = "No chats yet";
 "sidebar.new_thread_in" = "New chat in %@";
 "sidebar.open_direct_chat" = "Open Direct Chat";
 "sidebar.rename" = "Rename…";
@@ -43,9 +43,9 @@
 "sidebar.clear_direct_chat" = "Clear Direct Chat";
 "sidebar.rename_agent" = "Rename Agent";
 "sidebar.rename_thread" = "Rename Thread";
-"sidebar.new_thread_here" = "New Thread Here";
-"sidebar.browse_files" = "Browse Project Files";
-"sidebar.view_git_diff" = "View Git Diff";
+"sidebar.new_thread_here" = "New Chat";
+"sidebar.browse_files" = "Browse Files";
+"sidebar.view_git_diff" = "View Changes";
 "sidebar.reveal_finder" = "Reveal in Finder";
 "sidebar.copy_path" = "Copy Project Path";
 "sidebar.remove_workspace" = "Remove Workspace";
@@ -65,7 +65,7 @@
 "sidebar.confirm_delete_thread" = "Delete thread \"%@\"?";
 "sidebar.confirm_delete_thread_msg" = "Messages cannot be recovered after deletion. This action is recorded in the audit log.";
 
-"composer.placeholder" = "Message or @mention agents…";
+"composer.placeholder" = "Message or @mention an agent…";
 "composer.attach" = "Attach Files";
 "composer.mention_help" = "Insert @mention";
 "composer.model_default" = "Default Model";

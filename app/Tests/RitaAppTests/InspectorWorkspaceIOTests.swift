@@ -12,6 +12,7 @@ final class InspectorWorkspaceIOTests: XCTestCase {
         try Data("b".utf8).write(to: root.appendingPathComponent("Sources/b.swift"))
         try Data("ignored".utf8).write(to: root.appendingPathComponent("node_modules/pkg/index.js"))
 
+        XCTAssertTrue(InspectorWorkspaceIO.listFiles(root: root.path, maximum: 0).isEmpty)
         let files = InspectorWorkspaceIO.listFiles(root: root.path, maximum: 8)
         XCTAssertEqual(files.map(\.lastPathComponent), ["a.swift", "b.swift"])
     }
@@ -67,6 +68,26 @@ final class InspectorWorkspaceIOTests: XCTestCase {
         let diff = InspectorWorkspaceIO.gitDiff(root: root.path, path: "staged.txt")
         XCTAssertTrue(diff.contains("new file mode"))
         XCTAssertFalse(diff == "+staged line 1", "暂存文件不能被误当成未跟踪整文件预览")
+    }
+
+    func testDraftUsesOnlyRequestedFileWithLiteralPath() throws {
+        let root = try makeInspectorGitRepository()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = " 变更 [1].txt "
+        try Data("requested".utf8).write(to: root.appendingPathComponent(target))
+        try Data("unrelated".utf8).write(to: root.appendingPathComponent(" 变更 1.txt "))
+        let changes = try XCTUnwrap(InspectorWorkspaceIO.gitChanges(root: root.path))
+        XCTAssertTrue(changes.contains { $0.path == target })
+        let draft = InspectorWorkspaceIO.reviewDraft(root: root.path, path: target)
+        XCTAssertTrue(draft.contains("+requested"))
+        XCTAssertFalse(draft.contains("unrelated"))
+    }
+
+    func testGitStatusFailureIsDistinctFromCleanRepository() throws {
+        let root = try makeInspectorGitRepository()
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertEqual(InspectorWorkspaceIO.gitChanges(root: root.path), [])
+        XCTAssertNil(InspectorWorkspaceIO.gitChanges(root: root.appendingPathComponent("missing").path))
     }
 
     private func makeInspectorGitRepository() throws -> URL {

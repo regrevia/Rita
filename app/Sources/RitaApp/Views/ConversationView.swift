@@ -9,6 +9,7 @@ import RitaProtocol
 /// - Real-time exhausted quota notice + floating Liquid Glass composer dock.
 struct ConversationView: View {
     @Bindable var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var composerFocused: Bool
     @State private var showInvitePopover = false
     @State private var isLoadingOlderMessages = false
@@ -33,7 +34,7 @@ struct ConversationView: View {
                                 if isLoadingOlderMessages {
                                     ProgressView().controlSize(.small)
                                 } else {
-                                    Label("加载更早的消息", systemImage: "arrow.up")
+                                    Label(L10n.pick("更早的消息", "Load Earlier Messages"), systemImage: "arrow.up")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -98,7 +99,7 @@ struct ConversationView: View {
                 .onChange(of: store.currentMessages.count) { oldCount, newCount in
                     guard newCount == oldCount + 1 else { return }
                     if let lastID = store.currentMessages.last?.id {
-                        withAnimation(.easeOut(duration: 0.18)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                             proxy.scrollTo(lastID, anchor: .bottom)
                         }
                     }
@@ -201,7 +202,7 @@ struct ConversationView: View {
             }
 
             if let bot = store.activeBot, !bot.isOnline {
-                Text("本机尚未检测到该 CLI，安装后即可直接对话。")
+                Text(L10n.pick("未就绪，请检查 CLI 安装和登录状态", "Check CLI installation and sign-in"))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -600,7 +601,7 @@ private struct MessageRowView: View {
                     .foregroundStyle(.secondary)
 
                 if let latency = message.latencyText {
-                    Text("已执行 \(latency)")
+                    Text(L10n.pick("用时 \(latency)", "Took \(latency)"))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary.opacity(0.85))
                 }

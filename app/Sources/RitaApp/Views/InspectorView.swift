@@ -20,6 +20,8 @@ struct InspectorView: View {
     @State private var selectedFileURL: URL?
     @State private var filePreviewContent: String = ""
 
+    @State private var loadingGitStatus = false
+    @State private var gitStatusFailed = false
     @State private var gitChangedFiles: [GitChangeItem] = []
     @State private var selectedDiffPath: String?
     @State private var diffText: String = ""
@@ -59,7 +61,21 @@ struct InspectorView: View {
         .onChange(of: store.activeInspectorTabID) { _, _ in
             refreshCurrentPanel()
         }
-        .onChange(of: store.selectedProjectID) { _, _ in
+        .onChange(of: selectedFileURL) { _, url in loadPreview(for: url) }
+        .onChange(of: selectedDiffPath) { _, path in loadGitDiff(path: path) }
+        .onChange(of: store.selectedProject?.rootPath) { _, _ in
+            workspaceFilesGeneration += 1
+            selectedFileGeneration += 1
+            gitStatusGeneration += 1
+            gitDiffGeneration += 1
+            workspaceFiles = []
+            selectedFileURL = nil
+            filePreviewContent = ""
+            gitChangedFiles = []
+            selectedDiffPath = nil
+            diffText = ""
+            loadingGitStatus = false
+            gitStatusFailed = false
             refreshCurrentPanel()
         }
     }
@@ -197,7 +213,7 @@ struct InspectorView: View {
                 } label: {
                     HStack(spacing: 12) {
                         RitaSymbolIcon("square.grid.2x2.fill", slotSize: RitaTokens.Icon.md)
-                        Text("更多工具与插件市场")
+                        Text(L10n.pick("工具与插件", "Tools and Plugins"))
                             .font(.body)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -254,7 +270,7 @@ struct InspectorView: View {
                 } else {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("正在加载插件视图…")
+                        Text(L10n.pick("加载插件…", "Loading plugin…"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -313,9 +329,6 @@ struct InspectorView: View {
             }
             .listStyle(.inset)
             .frame(minHeight: 140)
-            .onChange(of: selectedFileURL) { _, newURL in
-                loadPreview(for: newURL)
-            }
 
             VStack(alignment: .leading, spacing: 0) {
                 if let url = selectedFileURL {
@@ -336,7 +349,7 @@ struct InspectorView: View {
 
                     NativeCodeTextView(text: filePreviewContent, isDiff: false)
                         .contextMenu {
-                            Button("复制全部内容") { copyToPasteboard(filePreviewContent) }
+                            Button(L10n.pick("复制预览", "Copy Preview")) { copyToPasteboard(filePreviewContent) }
                             Button("引用到对话") {
                                 store.appendToComposer("请查看 `\(relativePath(for: url))`：")
                             }
@@ -345,7 +358,7 @@ struct InspectorView: View {
                             }
                         }
                 } else {
-                    Text("选择文件以预览代码")
+                    Text(L10n.pick("选择文件预览", "Select a file to preview"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -361,8 +374,14 @@ struct InspectorView: View {
     private var diffTab: some View {
         VSplitView {
             Group {
-                if gitChangedFiles.isEmpty {
-                    Text("工作区干净，暂无未提交改动")
+                if loadingGitStatus && gitChangedFiles.isEmpty {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if gitStatusFailed {
+                    Text(L10n.pick("无法读取 Git 状态", "Cannot read Git status"))
+                        .foregroundStyle(RitaPalette.statusError)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if gitChangedFiles.isEmpty {
+                    Text(L10n.pick("暂无改动", "No changes"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -381,10 +400,10 @@ struct InspectorView: View {
                         }
                         .tag(item.path)
                         .contextMenu {
-                            Button("发给当前 Agent 审阅 Diff") {
-                                store.appendToComposer("请审阅 `\(item.path)` 的当前改动：\n```diff\n\(diffText.prefix(3000))\n```")
+                            Button(L10n.pick("引用改动到草稿", "Add Changes to Draft")) {
+                                quoteChange(item.path)
                             }
-                            Button("复制文件路径") {
+                            Button(L10n.pick("复制路径", "Copy Path")) {
                                 copyToPasteboard(item.path)
                             }
                             Divider()
@@ -400,13 +419,12 @@ struct InspectorView: View {
                 }
             }
             .frame(minHeight: 120)
-            .onChange(of: selectedDiffPath) { _, newPath in
-                loadGitDiff(path: newPath)
-            }
 
             Group {
-                if diffText.isEmpty {
-                    Text("选择改动文件查看 Diff")
+                if gitChangedFiles.isEmpty {
+                    Color.clear
+                } else if diffText.isEmpty {
+                    Text(L10n.pick("选择文件查看改动", "Select a file to view changes"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -416,8 +434,8 @@ struct InspectorView: View {
                         .contextMenu {
                             Button("复制 Diff") { copyToPasteboard(diffText) }
                             if let path = selectedDiffPath {
-                                Button("让当前 Agent 审阅此 Diff") {
-                                    store.appendToComposer("请审阅 `\(path)` 的改动：\n```diff\n\(diffText.prefix(3000))\n```")
+                                Button(L10n.pick("引用改动到草稿", "Add Changes to Draft")) {
+                                    quoteChange(path)
                                 }
                             }
                         }
@@ -596,20 +614,18 @@ struct InspectorView: View {
             }.value
             guard generation == workspaceFilesGeneration, !Task.isCancelled else { return }
             workspaceFiles = files
-            if let first = files.first,
-               selectedFileURL.map({ !files.contains($0) }) ?? true {
-                selectedFileURL = first
-                loadPreview(for: first)
+            if let selectedFileURL, files.contains(selectedFileURL) {
+                loadPreview(for: selectedFileURL)
+            } else {
+                selectedFileURL = files.first
             }
         }
     }
 
     private func loadPreview(for url: URL?) {
         selectedFileGeneration += 1
-        guard let url else {
-            filePreviewContent = ""
-            return
-        }
+        filePreviewContent = ""
+        guard let url else { return }
         let generation = selectedFileGeneration
         Task {
             let content = await Task.detached(priority: .utility) {
@@ -623,37 +639,40 @@ struct InspectorView: View {
     private func loadGitStatus() {
         gitStatusGeneration += 1
         guard let root = store.selectedProject?.rootPath else { return }
+        loadingGitStatus = true
         let generation = gitStatusGeneration
         Task {
-            let out = await Task.detached(priority: .utility) {
-                InspectorWorkspaceIO.gitStatusText(root: root)
+            let changes = await Task.detached(priority: .utility) {
+                InspectorWorkspaceIO.gitChanges(root: root)
             }.value
             guard generation == gitStatusGeneration, !Task.isCancelled else { return }
-            let items: [GitChangeItem] = out
-                .components(separatedBy: .newlines)
-                .compactMap { line in
-                    guard line.count >= 4 else { return nil }
-                    let code = String(line.prefix(2)).trimmingCharacters(in: .whitespaces)
-                    let path = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    return GitChangeItem(code: code.isEmpty ? "M" : code, path: path)
-                }
-            gitChangedFiles = items
-            if let first = items.first {
-                selectedDiffPath = first.path
-                loadGitDiff(path: first.path)
+            loadingGitStatus = false
+            gitStatusFailed = changes == nil
+            gitChangedFiles = changes ?? []
+            if let selectedDiffPath, gitChangedFiles.contains(where: { $0.path == selectedDiffPath }) {
+                loadGitDiff(path: selectedDiffPath)
             } else {
-                selectedDiffPath = nil
-                loadGitDiff(path: nil)
+                selectedDiffPath = gitChangedFiles.first?.path
             }
+        }
+    }
+
+    private func quoteChange(_ path: String) {
+        guard let root = store.selectedProject?.rootPath else { return }
+        let threadID = store.selectedThreadID
+        Task {
+            let draft = await Task.detached(priority: .userInitiated) {
+                InspectorWorkspaceIO.reviewDraft(root: root, path: path)
+            }.value
+            guard root == store.selectedProject?.rootPath, threadID == store.selectedThreadID else { return }
+            store.appendToComposer(draft)
         }
     }
 
     private func loadGitDiff(path: String?) {
         gitDiffGeneration += 1
-        guard let root = store.selectedProject?.rootPath, let path else {
-            diffText = ""
-            return
-        }
+        diffText = ""
+        guard let root = store.selectedProject?.rootPath, let path else { return }
         let generation = gitDiffGeneration
         Task {
             let text = await Task.detached(priority: .utility) {
@@ -827,13 +846,6 @@ private struct NativeCodeTextView: NSViewRepresentable {
         }
         textView.textStorage?.setAttributedString(attr)
     }
-}
-
-private struct GitChangeItem: Identifiable, Hashable {
-    let code: String
-    let path: String
-    var id: String { path }
-    var isAdded: Bool { code.contains("A") || code.contains("?") }
 }
 
 private struct ChromeCDPTab: Codable, Identifiable {

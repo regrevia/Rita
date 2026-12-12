@@ -1,11 +1,19 @@
 import Foundation
 
+struct GitChangeItem: Identifiable, Hashable {
+    let code: String
+    let path: String
+    var id: String { path }
+    var isAdded: Bool { code.contains("A") || code.contains("?") }
+}
+
 /// Blocking filesystem and Git work for the inspector, deliberately outside the UI actor.
 /// Every operation takes a captured root so switching projects cannot mix source directories.
 enum InspectorWorkspaceIO {
     static let ignoredDirectories: Set<String> = [".git", ".build", "node_modules", ".swiftpm", "DerivedData"]
 
     static func listFiles(root: String, maximum: Int = 250) -> [URL] {
+        guard maximum > 0, !Task.isCancelled else { return [] }
         let rootURL = URL(fileURLWithPath: root, isDirectory: true)
         guard let enumerator = FileManager.default.enumerator(
             at: rootURL,
@@ -15,6 +23,7 @@ enum InspectorWorkspaceIO {
         var result: [URL] = []
         result.reserveCapacity(min(maximum, 250))
         for case let url as URL in enumerator {
+            if Task.isCancelled { return [] }
             if ignoredDirectories.contains(url.lastPathComponent) {
                 enumerator.skipDescendants()
                 continue
@@ -89,14 +98,30 @@ enum InspectorWorkspaceIO {
         return (text, truncated)
     }
 
-    static func gitStatusText(root: String) -> String {
-        runGit(["status", "--short"], root: root) ?? ""
+    static func gitChanges(root: String) -> [GitChangeItem]? {
+        guard let output = runGit(["status", "--porcelain=v1", "-z"], root: root) else { return nil }
+        var records = output.split(separator: "\0").makeIterator()
+        var items: [GitChangeItem] = []
+        while let record = records.next() {
+            let code = String(record.prefix(2)).trimmingCharacters(in: .whitespaces)
+            // In -z mode the destination comes first, followed by the original name.
+            if code.contains("R") || code.contains("C") { _ = records.next() }
+            items.append(GitChangeItem(code: code, path: String(record.dropFirst(3))))
+        }
+        return items
+    }
+
+    static func reviewDraft(root: String, path: String) -> String {
+        let diff = gitDiff(root: root, path: path)
+        let prompt = "请审阅 `\(path)` 的改动"
+        guard !diff.isEmpty else { return prompt }
+        return prompt + "：\n```diff\n\(diff.prefix(3000))\n```"
     }
 
     private static func runGit(_ arguments: [String], root: String) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = arguments
+        process.arguments = ["--literal-pathspecs"] + arguments
         process.currentDirectoryURL = URL(fileURLWithPath: root, isDirectory: true)
         var environment = ProcessInfo.processInfo.environment
         environment["GIT_TERMINAL_PROMPT"] = "0"

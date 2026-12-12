@@ -24,10 +24,13 @@ struct CommandPaletteView: View {
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
-    @State private var cachedFiles: [(url: URL, relative: String)] = []
+    @State private var cachedFiles: [(url: URL, relative: String, key: String)] = []
+    @State private var indexedRoot: String?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
+        let entries = filteredEntries
+        let root = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : store.selectedProject?.rootPath
         ZStack {
             // Subtle click-outside dismissal scrim
             Color.black.opacity(0.16)
@@ -43,12 +46,12 @@ struct CommandPaletteView: View {
                         .font(.body)
                         .foregroundStyle(.secondary)
 
-                    TextField("搜索 Agent、会话、文件或命令…", text: $query)
+                    TextField(L10n.pick("搜索 Agent、对话、文件或命令…", "Search agents, chats, files or commands…"), text: $query)
                         .textFieldStyle(.plain)
                         .font(.title3)
                         .focused($searchFocused)
                         .onSubmit {
-                            executeSelected()
+                            if entries.indices.contains(selectedIndex) { execute(entries[selectedIndex]) }
                         }
 
                     if !query.isEmpty {
@@ -59,6 +62,7 @@ struct CommandPaletteView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel(L10n.pick("清除搜索", "Clear Search"))
                     }
 
                     Text("ESC")
@@ -75,9 +79,10 @@ struct CommandPaletteView: View {
                     .opacity(0.5)
 
                 // Results list
-                let entries = filteredEntries
                 if entries.isEmpty {
-                    Text("没有匹配项")
+                    Text(root != nil && root != indexedRoot
+                         ? L10n.pick("正在搜索文件…", "Searching files…")
+                         : L10n.pick("无匹配结果", "No results"))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
@@ -124,17 +129,35 @@ struct CommandPaletteView: View {
         .onAppear {
             searchFocused = true
             selectedIndex = 0
-            loadFiles()
+        }
+        .task(id: root) {
+            guard let root, root != indexedRoot else { return }
+            let worker = Task.detached(priority: .utility) {
+                let prefix = root.hasSuffix("/") ? root : root + "/"
+                return InspectorWorkspaceIO.listFiles(root: root, maximum: 400).map { url in
+                    let path = url.path
+                    let relative = path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : url.lastPathComponent
+                    return (url, relative, relative.lowercased())
+                }
+            }
+            let files = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            cachedFiles = files
+            indexedRoot = root
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
         }
         .onKeyPress(.upArrow) {
-            moveSelection(-1)
+            moveSelection(-1, count: entries.count)
             return .handled
         }
         .onKeyPress(.downArrow) {
-            moveSelection(1)
+            moveSelection(1, count: entries.count)
             return .handled
         }
         .onKeyPress(.escape) {
@@ -173,6 +196,7 @@ struct CommandPaletteView: View {
             } else if case .bot(let bot) = entry.kind, bot.isOnline {
                 Circle()
                     .fill(RitaPalette.statusReady)
+                    .accessibilityLabel(L10n.pick("就绪", "Ready"))
                     .frame(width: 6, height: 6)
             }
         }
@@ -205,6 +229,11 @@ struct CommandPaletteView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var list: [PaletteEntry] = []
 
+        let unavailable = L10n.pick("未就绪", "Unavailable")
+        let chats = L10n.pick("对话", "Chats")
+        let commands = L10n.pick("命令", "Commands")
+        let files = L10n.pick("文件", "Files")
+
         // 1. Bots
         for bot in store.bots {
             if q.isEmpty || bot.name.lowercased().contains(q) || (bot.engineID?.rawValue.contains(q) ?? false) {
@@ -212,19 +241,18 @@ struct CommandPaletteView: View {
                     id: "bot:\(bot.id)",
                     section: "Agents",
                     title: bot.name,
-                    subtitle: bot.isOnline ? "在线" : "未安装",
+                    subtitle: bot.isOnline ? nil : unavailable,
                     kind: .bot(bot)
                 ))
             }
         }
 
         // 2. Project Threads
-        let projectThreads = store.threads.filter { !store.isDirectBotThread($0) }
-        for thread in projectThreads {
+        for thread in store.threads where !store.isDirectBotThread(thread) {
             if q.isEmpty || thread.title.lowercased().contains(q) {
                 list.append(PaletteEntry(
                     id: "thread:\(thread.id)",
-                    section: "会话",
+                    section: chats,
                     title: thread.title,
                     subtitle: thread.engineID?.displayName,
                     kind: .thread(thread)
@@ -234,18 +262,18 @@ struct CommandPaletteView: View {
 
         // 3. Quick Actions
         let actions: [(id: String, title: String, icon: String, shortcut: String?, keywords: String)] = [
-            ("new_thread", "新建对话", "square.and.pencil", "⌘N", "new thread chat 新建 对话"),
-            ("open_files", "浏览项目文件", "folder", "⌘.", "files code explorer 文件 代码"),
-            ("open_diff", "查看 Git Diff", "doc.text.magnifyingglass", nil, "git diff changes 改动 审阅"),
-            ("open_browser", "打开内置浏览器预览", "globe", nil, "browser web preview 浏览器 预览"),
-            ("open_chrome", "连接本机 Chrome 标签页", "safari", nil, "chrome cdp browser 谷歌"),
-            ("add_api", "添加自定义 Agent", "plus.circle", nil, "api bot agent openai key 模型")
+            ("new_thread", L10n.t("sidebar.new_chat"), "square.and.pencil", "⌘N", "new thread chat 新建对话"),
+            ("open_files", L10n.t("sidebar.browse_files"), "folder", "⌘.", "files code explorer 浏览项目文件 代码"),
+            ("open_diff", L10n.t("sidebar.view_git_diff"), "doc.text.magnifyingglass", nil, "查看 git diff changes 改动 审阅"),
+            ("open_browser", L10n.pick("预览网页", "Preview Webpage"), "globe", nil, "browser web preview 打开内置浏览器预览"),
+            ("open_chrome", L10n.pick("连接 Chrome 标签页", "Connect Chrome Tabs"), "safari", nil, "连接本机 chrome 标签页 cdp browser 谷歌"),
+            ("add_api", L10n.t("sidebar.add_custom_agent"), "plus.circle", nil, "api bot agent openai key 模型 添加自定义 agent")
         ]
         for act in actions {
             if q.isEmpty || act.title.lowercased().contains(q) || act.keywords.contains(q) {
                 list.append(PaletteEntry(
                     id: "act:\(act.id)",
-                    section: "快捷操作",
+                    section: commands,
                     title: act.title,
                     subtitle: nil,
                     kind: .action(id: act.id, systemImage: act.icon, shortcut: act.shortcut)
@@ -254,16 +282,16 @@ struct CommandPaletteView: View {
         }
 
         // 4. Workspace Files (shown when searching)
-        if !q.isEmpty {
-            let fileMatches = cachedFiles
-                .filter { $0.relative.lowercased().contains(q) }
+        if !q.isEmpty, indexedRoot == store.selectedProject?.rootPath {
+            let fileMatches = cachedFiles.lazy
+                .filter { $0.key.contains(q) }
                 .prefix(12)
             for item in fileMatches {
                 list.append(PaletteEntry(
                     id: "file:\(item.url.path)",
-                    section: "项目文件",
+                    section: files,
                     title: item.url.lastPathComponent,
-                    subtitle: item.relative,
+                    subtitle: item.relative == item.url.lastPathComponent ? nil : item.relative,
                     kind: .file(item.url, relativePath: item.relative)
                 ))
             }
@@ -272,16 +300,9 @@ struct CommandPaletteView: View {
         return list
     }
 
-    private func moveSelection(_ delta: Int) {
-        let count = filteredEntries.count
+    private func moveSelection(_ delta: Int, count: Int) {
         guard count > 0 else { return }
         selectedIndex = (selectedIndex + delta + count) % count
-    }
-
-    private func executeSelected() {
-        let entries = filteredEntries
-        guard selectedIndex >= 0 && selectedIndex < entries.count else { return }
-        execute(entries[selectedIndex])
     }
 
     private func execute(_ entry: PaletteEntry) {
@@ -318,18 +339,5 @@ struct CommandPaletteView: View {
 
     private func close() {
         store.showCommandPalette = false
-    }
-
-    private func loadFiles() {
-        guard let root = store.selectedProject?.rootPath else { return }
-        let prefix = root.hasSuffix("/") ? root : root + "/"
-        Task {
-            let urls = await Task.detached(priority: .utility) {
-                InspectorWorkspaceIO.listFiles(root: root, maximum: 400)
-            }.value
-            cachedFiles = urls.map { url in
-                (url, url.path.hasPrefix(prefix) ? String(url.path.dropFirst(prefix.count)) : url.lastPathComponent)
-            }
-        }
     }
 }

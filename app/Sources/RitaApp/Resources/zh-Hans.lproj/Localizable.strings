@@ -1,23 +1,23 @@
 /* Rita Desktop — Simplified Chinese Localization */
 
-"app.new_chat" = "新聊天";
-"app.command_palette" = "全局搜索与命令";
-"app.toggle_inspector" = "切换右侧检查器";
-"app.refresh_in_place" = "原地刷新（解除卡顿）";
+"app.new_chat" = "新建对话";
+"app.command_palette" = "搜索与命令";
+"app.toggle_inspector" = "切换检查器";
+"app.refresh_in_place" = "刷新";
 "app.zoom_in" = "放大界面";
 "app.zoom_out" = "缩小界面";
 "app.zoom_reset" = "重置缩放";
 "app.switch_language" = "切换语言…";
 
 "toolbar.refresh" = "刷新";
-"toolbar.refresh.help" = "原地刷新：重载插件、重建界面并保留当前对话与草稿 (⌘R · 右键配置)";
-"toolbar.refresh.reload_plugins" = "按下刷新时重载插件";
-"toolbar.refresh.rebuild_ui" = "按下刷新时重建界面";
-"toolbar.refresh.refresh_engines" = "同时刷新本机引擎与额度";
+"toolbar.refresh.help" = "刷新后保留对话和草稿（⌘R），右键设置";
+"toolbar.refresh.reload_plugins" = "重载插件";
+"toolbar.refresh.rebuild_ui" = "重建界面";
+"toolbar.refresh.refresh_engines" = "刷新引擎和额度";
 "toolbar.search" = "搜索";
-"toolbar.search.help" = "全局搜索与命令 (⌘K)";
+"toolbar.search.help" = "搜索与命令（⌘K）";
 "toolbar.inspector" = "检查器";
-"toolbar.inspector.help" = "展开/收起右侧检查器 (⌘.)";
+"toolbar.inspector.help" = "切换检查器（⌘.）";
 
 "lease.banner" = "Agent 正在调整工作台（%@）";
 "lease.takeover" = "接管";
@@ -30,12 +30,12 @@
 "sidebar.plugins" = "插件";
 "sidebar.more" = "更多";
 "sidebar.collapse" = "收起";
-"sidebar.expand" = "展开显示";
+"sidebar.expand" = "展开";
 "sidebar.pinned" = "置顶";
 "sidebar.workspaces" = "工作区";
 "sidebar.add_workspace" = "添加工作区";
 "sidebar.add_custom_agent" = "添加自定义 Agent";
-"sidebar.no_threads" = "暂无会话，点击新建";
+"sidebar.no_threads" = "暂无对话";
 "sidebar.new_thread_in" = "在 %@ 中新建对话";
 "sidebar.open_direct_chat" = "打开私聊";
 "sidebar.rename" = "重命名…";
@@ -43,9 +43,9 @@
 "sidebar.clear_direct_chat" = "清空私聊记录";
 "sidebar.rename_agent" = "重命名 Agent";
 "sidebar.rename_thread" = "重命名会话";
-"sidebar.new_thread_here" = "在此工作区新建会话";
-"sidebar.browse_files" = "浏览项目文件";
-"sidebar.view_git_diff" = "查看 Git Diff";
+"sidebar.new_thread_here" = "新建对话";
+"sidebar.browse_files" = "浏览文件";
+"sidebar.view_git_diff" = "查看改动";
 "sidebar.reveal_finder" = "在 Finder 中显示";
 "sidebar.copy_path" = "复制项目路径";
 "sidebar.remove_workspace" = "移除工作区";
@@ -65,7 +65,7 @@
 "sidebar.confirm_delete_thread" = "确认删除会话「%@」？";
 "sidebar.confirm_delete_thread_msg" = "删除后该会话消息不可恢复，操作将写入审计日志。";
 
-"composer.placeholder" = "输入指令，支持 @提及 Agent 协作…";
+"composer.placeholder" = "输入消息，或 @ 提及 Agent…";
 "composer.attach" = "添加附件";
 "composer.mention_help" = "插入 @提及";
 "composer.model_default" = "默认模型";
