@@ -225,6 +225,7 @@ struct RitaIconButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .accessibilityLabel(helpText)
         .help(helpText)
     }
 }

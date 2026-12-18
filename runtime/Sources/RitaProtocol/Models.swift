@@ -376,6 +376,8 @@ public struct ThreadRecord: Codable, Sendable, Identifiable, Equatable {
 /// Enables native `codex exec resume` / `claude --resume` / `agy --resume` with watermark delta sync.
 public struct ThreadSessionBinding: Codable, Sendable, Equatable {
     public let participantKey: String
+    public let model: String?
+    public func matching(model: String?) -> Self? { self.model == model ? self : nil }
     public let externalSessionID: String
     public let lastSyncedMessageID: String?
     public let worktreePath: String?
@@ -384,11 +386,13 @@ public struct ThreadSessionBinding: Codable, Sendable, Equatable {
     public init(
         participantKey: String,
         externalSessionID: String,
+        model: String? = nil,
         lastSyncedMessageID: String? = nil,
         worktreePath: String? = nil,
         updatedAt: Date = Date()
     ) {
         self.participantKey = participantKey
+        self.model = model
         self.externalSessionID = externalSessionID
         self.lastSyncedMessageID = lastSyncedMessageID
         self.worktreePath = worktreePath
@@ -397,6 +401,7 @@ public struct ThreadSessionBinding: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case participantKey = "participant_key"
+        case model
         case externalSessionID = "external_session_id"
         case lastSyncedMessageID = "last_synced_message_id"
         case worktreePath = "worktree_path"
@@ -417,6 +422,7 @@ public struct MessageRecord: Codable, Sendable, Identifiable, Equatable {
     public let role: MessageRole
     public let content: String
     public let replyToID: String?
+    public let authorKey: String?
     public let runID: String?
     public let createdAt: Date
 
@@ -427,6 +433,7 @@ public struct MessageRecord: Codable, Sendable, Identifiable, Equatable {
         content: String,
         replyToID: String? = nil,
         runID: String? = nil,
+        authorKey: String? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -434,6 +441,7 @@ public struct MessageRecord: Codable, Sendable, Identifiable, Equatable {
         self.role = role
         self.content = content
         self.replyToID = replyToID
+        self.authorKey = authorKey
         self.runID = runID
         self.createdAt = createdAt
     }
@@ -442,6 +450,7 @@ public struct MessageRecord: Codable, Sendable, Identifiable, Equatable {
         case id, role, content
         case threadID = "thread_id"
         case replyToID = "reply_to_id"
+        case authorKey = "author_key"
         case runID = "run_id"
         case createdAt = "created_at"
     }

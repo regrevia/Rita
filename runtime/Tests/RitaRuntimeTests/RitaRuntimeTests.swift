@@ -12,6 +12,73 @@ final class RitaRuntimeTests: XCTestCase {
         return dir
     }
 
+    func testUsageSourcesDoNotInventTotalsOrRunDisabledPlugins() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try RitaRuntimeCore(config: RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("usage.db").path,
+                                                            socketPath: nil, tcpAddress: nil, authToken: "offline"))
+        let folder = try await core.usageDirectory()
+        try await core.recordWorkBuddyCredits(12.5)
+        var usage = try await core.providerUsage()
+        XCTAssertEqual(usage["engine:workbuddy"]?.remaining, 12.5)
+        XCTAssertNil(usage["engine:workbuddy"]?.ratio)
+        let plugin = root.appendingPathComponent("plugins/usage-test")
+        try FileManager.default.createDirectory(at: plugin, withIntermediateDirectories: true)
+        try #"{"id":"usage-test","name":"Usage","version":"1.0.0","entrypoint":"run.sh","hooks":["quota"]}"#
+            .write(to: plugin.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+        let script = plugin.appendingPathComponent("run.sh")
+        try """
+        #!/bin/sh
+        read -r line
+        echo '{"jsonrpc":"2.0","id":1,"result":{"wallet":{"balance":"34","limit":100}}}'
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        _ = await core.discoverPlugins(projectRoot: root.path)
+        try #"{"engine:workbuddy":{"plugin":"usage-test","remaining":"wallet.balance","total":"wallet.limit","unit":"积分"},"api:fixture":{"remaining":"left","unit":"%"}}"#
+            .write(to: folder.appendingPathComponent("sources.json"), atomically: true, encoding: .utf8)
+        try #"{"left":102}"#.write(to: folder.appendingPathComponent("api-fixture.json"), atomically: true, encoding: .utf8)
+        usage = try await core.providerUsage()
+        XCTAssertNil(usage["api:fixture"])
+        XCTAssertEqual(usage["engine:workbuddy"]?.source, "manual")
+        _ = try await core.setPluginEnabled(id: "usage-test", enabled: true)
+        usage = try await core.providerUsage()
+        XCTAssertEqual(usage["engine:workbuddy"]?.ratio, 0.34)
+        XCTAssertEqual(usage["engine:workbuddy"]?.source, "usage-test")
+    }
+
+    func testClaudeWindowRequiresExplicitUtilization() async {
+        let usage = ClaudeUsage()
+        await usage.record(#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"allowed"}}"#)
+        let absent = await usage.latest()
+        XCTAssertNil(absent)
+        await usage.record(#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.25,"resetsAt":4102444800}}"#)
+        let current = await usage.latest()
+        XCTAssertEqual(current?.remaining, 75)
+    }
+
+    func testFinderProbeUsesRunnerPathForNodeCLIs() async throws {
+        let home = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let bin = home.appendingPathComponent(".local/opt/node-current/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let scripts = [
+            "node": "#!/bin/sh\n[ \"$2\" = --version ] || exit 1\necho fixture-1.0\n",
+            "codex": "#!/usr/bin/env node\n",
+            "codebuddy": "#!/usr/bin/env node\n"
+        ]
+        for (name, text) in scripts {
+            let file = bin.appendingPathComponent(name)
+            try text.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        let probe = EngineProber(environment: ["HOME": home.path, "PATH": "/usr/bin:/bin"], homeDirectory: home.path)
+        for engine in [EngineID.codex, .workbuddy] {
+            let record = await probe.probe(engine)
+            XCTAssertEqual(record.status, .ready)
+            XCTAssertEqual(record.version, "fixture-1.0")
+        }
+    }
+
     func testSQLiteWALAndEightCoreTables() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -443,6 +510,39 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(info?.remainingRatio ?? 0, 0.72, accuracy: 0.001)
         XCTAssertEqual(info?.isExhausted, false)
         XCTAssertNotNil(info?.formattedResetCountdown)
+    }
+
+    func testWorkspaceLeaseUsesWorktreeRootAndReleasesAfterLastOwner() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let sub = root.appendingPathComponent("sub")
+        let alias = root.appendingPathComponent("alias")
+        let linked = root.appendingPathComponent("other")
+        for dir in [sub, linked, root.appendingPathComponent(".git")] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data().write(to: linked.appendingPathComponent(".git"))
+        try fm.createSymbolicLink(at: alias, withDestinationURL: sub)
+        var writer = try WorkspaceLease.requireIdle(alias.path)
+        XCTAssertNotNil(writer)
+        XCTAssertThrowsError(try WorkspaceLease.requireIdle(root.path))
+        XCTAssertNotNil(try WorkspaceLease.requireIdle(linked.path))
+        let reader = try await WorkspaceLease.acquire(directory: root.path, engine: .codex, resumeSessionID: nil)
+        XCTAssertNil(reader)
+        let (events, signal) = AsyncStream.makeStream(of: Bool.self)
+        let second = Task {
+            try await WorkspaceLease.acquire(directory: sub.path, engine: .codex, resumeSessionID: "resumed",
+                                             waiting: { signal.yield($0) })
+        }
+        var iterator = events.makeAsyncIterator()
+        let waiting = await iterator.next()
+        XCTAssertEqual(waiting, true)
+        writer = nil
+        let lease = try await second.value
+        XCTAssertNotNil(lease)
+        let ready = await iterator.next()
+        XCTAssertEqual(ready, false)
     }
 
     func testWorktreeManagerCreateListRemove() throws {
@@ -1669,6 +1769,156 @@ final class RitaRuntimeTests: XCTestCase {
         try? await core.removeWorktree(repoPath: repoDir.path, worktreePath: worker2.worktreePath, force: true)
     }
 
+    func testOrderedRelayPreventsSkippingAndEmptyDelivery() throws {
+        let prompt = "antigravity 负责方案设计 codex 实现 claude 审阅"
+        let plan = try XCTUnwrap(RelayLifecycle.parseIntent(from: prompt))
+        XCTAssertEqual(plan.participants.map(\.role), ["方案设计", "开发实现", "代码审阅与静态检查"])
+        var run = RelayRunRecord(threadID: "t", projectID: "p", goal: prompt,
+                                 participants: plan.participants, currentRound: 1, progressHash: "initial")
+        func decide(_ signal: RelaySignal, hash: String = "initial", output: Bool = true) -> RelayNextAction {
+            RelayLifecycle.decide(run: run, capturedGeneration: 1, signal: signal,
+                                  currentProgressHash: hash, hasOutput: output)
+        }
+        let toCode = RelayNextAction.dispatch(participantKey: "engine:codex", nextRound: 2, handoffReason: "开发实现")
+        XCTAssertEqual(decide(.done), toCode)
+        XCTAssertEqual(decide(.handoff(targetParticipantKey: "engine:claude", reason: "skip")), toCode)
+        guard case .waitForUser = decide(.done, output: false) else { return XCTFail("Empty result") }
+        run.currentRound = 2
+        run.activeParticipantKey = "engine:codex"
+        guard case .waitForUser = decide(.done) else { return XCTFail("Nothing changed") }
+        XCTAssertEqual(decide(.none, hash: "edited"),
+                       .dispatch(participantKey: "engine:claude", nextRound: 3, handoffReason: "代码审阅与静态检查"))
+        run.currentRound = 3
+        run.activeParticipantKey = "engine:claude"
+        XCTAssertEqual(decide(.done), .complete(stopReason: .done))
+        XCTAssertEqual(decide(.handoff(targetParticipantKey: "engine:codex", reason: "fix")),
+                       .dispatch(participantKey: "engine:codex", nextRound: 4, handoffReason: "fix"))
+        let harness = RelayLifecycle.buildRelayPromptHarness(run: run, participant: plan.participants[2],
+                                                             deltaContext: "", gitDiffStat: nil)
+        XCTAssertLessThan(harness.count, 180)
+        XCTAssertTrue(harness.contains("@codex"))
+        run.currentRound = 5
+        XCTAssertEqual(decide(.handoff(targetParticipantKey: "engine:codex", reason: "fix")),
+                       .complete(stopReason: .maxRounds))
+    }
+
+    func testAdaptiveRetryBudgets() {
+        func delay(_ message: String, _ retry: Int = 1, _ waited: Double = 0) -> Double? {
+            CLIRetry.delay(message, retry: retry, waited: waited, jitter: 1)
+        }
+        XCTAssertEqual((1...6).compactMap { delay("HTTP 503", $0) }, [1, 2, 4, 8, 16])
+        XCTAssertEqual(delay("429 Retry-After: 12"), 12)
+        XCTAssertEqual(delay("429 Retry-After: 12", 2, 50), nil)
+        XCTAssertEqual(delay("ECONNRESET"), 1)
+        for message in ["401", "403", "429 insufficient_quota", "invalid model", "permission denied",
+                        "429 Retry-After: 120", "unexpected error", "invalid API key (503)"] {
+            XCTAssertNil(delay(message))
+        }
+        XCTAssertFalse(CLIRetry.staleSession("HTTP 503"))
+        XCTAssertTrue(CLIRetry.staleSession("session not found"))
+    }
+
+    func testConcurrentCLIStreamsPreserveSplitUTF8() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for (engine, prefix, suffix) in [
+            ("claude", #"{"type":"result","result":"json"#, #""}"#),
+            ("dsh", "raw", "")
+        ] {
+            let file = dir.appendingPathComponent(engine)
+            let script = """
+            #!/bin/sh
+            printf '\(prefix)\\344'
+            sleep 0.08
+            printf '\\270\\255\(suffix)\\n'
+            """
+            try script.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        let runner = CLIRunner(prober: EngineProber(environment: [
+            "RITA_CLI_CLAUDE_PATH": dir.appendingPathComponent("claude").path,
+            "RITA_CLI_DSH_PATH": dir.appendingPathComponent("dsh").path
+        ]))
+        try await withThrowingTaskGroup(of: String.self) { group in
+            for i in 0..<12 {
+                group.addTask {
+                    let engine: EngineID = i.isMultiple(of: 2) ? .claude : .dsh
+                    var text = ""
+                    for try await event in runner.streamEvents(engine: engine, prompt: "test", workingDirectory: dir.path) {
+                        if case .text(let chunk) = event { text += chunk }
+                    }
+                    return text
+                }
+            }
+            var results: [String] = []
+            for try await value in group { results.append(value) }
+            XCTAssertEqual(results.filter { $0 == "json中" }.count, 6)
+            XCTAssertEqual(results.filter { $0 == "raw中\n" }.count, 6)
+        }
+    }
+
+    func testCLIRecoversBeforeOutputButDoesNotReplayWork() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("cli")
+        let count = dir.appendingPathComponent("calls")
+        let script = #"""
+        #!/bin/sh
+        echo start >> calls
+        if [ -e retry ]; then
+            echo '{"type":"result","result":"recovered"}'
+            exit 0
+        fi
+        touch retry
+        case "$2" in
+          tool) echo '{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}' ;;
+          partial) echo '{"type":"result","result":"part"}' ;;
+        esac
+        echo 'HTTP 503' >&2
+        exit 1
+        """#
+        try script.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        let runner = CLIRunner(prober: EngineProber(environment: ["RITA_CLI_CLAUDE_PATH": file.path]))
+        for mode in ["retry", "partial", "tool"] {
+            var output = ""
+            do {
+                for try await event in runner.streamEvents(engine: .claude, prompt: mode, workingDirectory: dir.path) {
+                    if case .text(let text) = event { output += text }
+                }
+                XCTAssertEqual(mode, "retry")
+                XCTAssertEqual(output, "recovered")
+            } catch {
+                XCTAssertNotEqual(mode, "retry")
+                XCTAssertEqual(output, mode == "partial" ? "part" : "")
+            }
+            XCTAssertEqual(try String(contentsOf: count, encoding: .utf8).split(separator: "\n").count, mode == "retry" ? 2 : 1)
+            try FileManager.default.removeItem(at: count)
+            try FileManager.default.removeItem(at: dir.appendingPathComponent("retry"))
+        }
+    }
+
+    func testCancelDuringBackoffDoesNotLaunchAnotherProcess() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("cli")
+        try "#!/bin/sh\necho start >> calls\necho 'HTTP 503' >&2\nexit 1\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        let runner = CLIRunner(prober: EngineProber(environment: ["RITA_CLI_DSH_PATH": file.path]))
+        let calls = dir.appendingPathComponent("calls")
+        let consumer = Task {
+            for try await _ in runner.streamEvents(engine: .dsh, prompt: "cancel", workingDirectory: dir.path) {}
+        }
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: calls.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        consumer.cancel()
+        _ = await consumer.result
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(try String(contentsOf: calls, encoding: .utf8), "start\n")
+    }
+
     func testRelayLifecyclePureRulesR1R3R4R6R7R12R15() {
         // R1: Natural language role parsing & implementer-first ordering
         let plan = RelayLifecycle.parseIntent(from: "开发登录模块，Claude Code 审阅，Codex 开发")
@@ -1751,7 +2001,7 @@ final class RitaRuntimeTests: XCTestCase {
             XCTFail("Expected pingPongGuard waitForUser, got \(dStall)")
         }
 
-        // R7: Conservative `.none` fallback (1-shot to unspoken teammate on round 1, else implicitStop)
+        // R7: No marker advances the plan, but cannot approve the final review.
         let dNone1 = RelayLifecycle.decide(
             run: run1,
             capturedGeneration: 1,
@@ -1767,6 +2017,7 @@ final class RitaRuntimeTests: XCTestCase {
         }
         var run2 = run1
         run2.currentRound = 2
+        run2.activeParticipantKey = "engine:claude"
         let dNone2 = RelayLifecycle.decide(
             run: run2,
             capturedGeneration: 1,
@@ -1774,7 +2025,9 @@ final class RitaRuntimeTests: XCTestCase {
             currentProgressHash: nil,
             spokenParticipantKeys: ["engine:codex", "engine:claude"]
         )
-        XCTAssertEqual(dNone2, .complete(stopReason: .implicitStop))
+        guard case .waitForUser(_, .needsUser) = dNone2 else {
+            return XCTFail("Missing approval must not complete a review")
+        }
 
         // R15: Deterministic next participant after human interrupt
         let nextAfterHuman = RelayLifecycle.nextParticipantAfterHumanInterrupt(run: run1, target: .humanThenPrevious)

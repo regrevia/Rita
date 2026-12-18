@@ -4,7 +4,7 @@ import Foundation
 /// Covers:
 /// - Natural-language role/sequence intent detection with parallel-comparison false-positive rejection (R1)
 /// - Fenced-code-block-safe protocol marker parsing and content stripping (R12)
-/// - Generation freshness check, round cap, progressHash ping-pong guard, and conservative `.none` fallback (R3-R7)
+/// - Generation freshness check, round cap, progressHash ping-pong guard, and ordered handoffs (R3-R7)
 /// - Deterministic next-speaker selection after human interrupt without consuming `maxRounds` (R15)
 public enum RelayLifecycle {
     /// Words that indicate a parallel comparison rather than a sequential relay workflow (R1).
@@ -18,7 +18,7 @@ public enum RelayLifecycle {
         "实现", "开发", "编写", "写代码", "写测试", "修复", "重构",
         "审阅", "审查", "评审", "复审", "审计", "测试", "验证", "验收", "方案", "设计",
         "然后", "接着", "再让", "交给", "接力", "分工",
-        "implement", "build", "review", "audit", "fix", "test", "plan", "then", "handoff"
+        "implement", "build", "review", "audit", "fix", "test", "plan", "design", "then", "handoff"
     ]
 
     private static let reviewRoleKeywords: [String] = [
@@ -53,14 +53,14 @@ public enum RelayLifecycle {
 
         // Find all distinct mentioned engines in order of appearance
         let engineAliases: [(EngineID, [String])] = [
-            (.claude, ["claude code", "claudecode", "@claude", "claude"]),
+            (.claude, ["@claude code", "claude code", "claudecode", "@claude", "claude"]),
             (.codex, ["@codex", "codex"]),
             (.dsh, ["deepseek harness", "deepseek", "@dsh", "dsh"]),
             (.antigravity, ["@antigravity", "@agy", "antigravity", "agy"]),
             (.workbuddy, ["@workbuddy", "workbuddy"])
         ]
 
-        var matched: [(engine: EngineID, index: String.Index, roleSnippet: String)] = []
+        var matched: [(engine: EngineID, range: Range<String.Index>)] = []
         for (engine, aliases) in engineAliases {
             guard availableEngines.contains(engine) else { continue }
             var earliest: Range<String.Index>?
@@ -72,27 +72,26 @@ public enum RelayLifecycle {
                 }
             }
             if let range = earliest {
-                // Inspect only up to the next clause boundary so one agent's role doesn't spill into another's
-                let afterStart = range.upperBound
-                let maxEnd = lowered.index(afterStart, offsetBy: 24, limitedBy: lowered.endIndex) ?? lowered.endIndex
-                let rawSnippet = String(lowered[afterStart..<maxEnd])
-                let clauseDelimiters = CharacterSet(charactersIn: "，,。.;；\n")
-                let snippet = rawSnippet.components(separatedBy: clauseDelimiters).first ?? rawSnippet
-                matched.append((engine, range.lowerBound, snippet))
+                matched.append((engine, range))
             }
         }
 
         guard matched.count >= 2 else { return nil }
-        matched.sort { $0.index < $1.index }
+        matched.sort { $0.range.lowerBound < $1.range.lowerBound }
 
-        var participants: [RelayParticipant] = matched.map { item in
-            let isReview = reviewRoleKeywords.contains(where: { item.roleSnippet.contains($0) })
-            let isImpl = implementRoleKeywords.contains(where: { item.roleSnippet.contains($0) })
+        var participants: [RelayParticipant] = matched.enumerated().map { index, item in
+            // A following name ends the role even when there is no punctuation.
+            let end = index + 1 < matched.count ? matched[index + 1].range.lowerBound : lowered.endIndex
+            let snippet = lowered[item.range.upperBound..<end].prefix(24).prefix { !"，,。.;；\n".contains($0) }
+            let isReview = reviewRoleKeywords.contains(where: { snippet.contains($0) })
+            let isImpl = implementRoleKeywords.contains(where: { snippet.contains($0) })
             let roleLabel: String
             if isReview && !isImpl {
                 roleLabel = "代码审阅与静态检查"
             } else if isImpl {
                 roleLabel = "开发实现"
+            } else if ["方案", "设计", "design", "plan"].contains(where: { snippet.contains($0) }) {
+                roleLabel = "方案设计"
             } else {
                 roleLabel = "协同处理"
             }
@@ -214,67 +213,55 @@ public enum RelayLifecycle {
         capturedGeneration: Int,
         signal: RelaySignal,
         currentProgressHash: String?,
-        spokenParticipantKeys: Set<String>
+        spokenParticipantKeys _: Set<String> = [],
+        hasOutput: Bool = true
     ) -> RelayNextAction {
         // 1. Freshness Check (P0-3 / R5): discard stale turn if human interrupted or paused
         if capturedGeneration != run.generation || run.status != .running {
             return .discardStale
         }
 
-        // 2. Explicit terminal or waiting signals
-        switch signal {
-        case .done:
-            return .complete(stopReason: .done)
-        case .needsUser(let question):
+        if case .needsUser(let question) = signal {
             return .waitForUser(question: question, stopReason: .needsUser)
-        case .handoff, .none:
-            break
+        }
+        guard let index = run.participants.firstIndex(where: { $0.participantKey == run.activeParticipantKey }) else {
+            return .waitForUser(question: "找不到当前成员，请确认分工。", stopReason: .engineError)
+        }
+        let current = run.participants[index]
+        let next = run.participants.dropFirst(index + 1).first
+        let unchanged = run.progressHash != nil && run.progressHash == currentProgressHash
+        let missingChange = current.role == "开发实现" && unchanged
+        if missingChange && run.noProgressStreak >= 2 {
+            return .waitForUser(question: "多轮未检测到代码变化，请确认下一步。", stopReason: .pingPongGuard)
+        }
+        if !hasOutput || missingChange {
+            let question = missingChange ? "实现阶段未检测到代码变化，请确认是否继续。" : "本轮没有交付内容，请确认是否重试。"
+            return .waitForUser(question: question, stopReason: .needsUser)
         }
 
-        // 3. Hard round cap (R4)
-        if run.currentRound >= run.maxRounds {
-            return .complete(stopReason: .maxRounds)
-        }
-
-        // 4. Progress-hash ping-pong guard (R6): 3 consecutive rounds with identical worktree hash
-        if let prevHash = run.progressHash,
-           let curHash = currentProgressHash,
-           !prevHash.isEmpty,
-           prevHash == curHash,
-           run.noProgressStreak + 1 >= 3 {
-            return .waitForUser(
-                question: "连续 3 轮接力未产生新的代码改动，已触发防空转熔断，请指示下一步。",
-                stopReason: .pingPongGuard
-            )
-        }
-
-        // 5. Explicit handoff
-        if case .handoff(let targetKey, let reason) = signal {
-            guard run.participants.contains(where: { $0.participantKey == targetKey }) else {
-                return .complete(stopReason: .implicitStop)
+        // The plan owns the order. Only the final reviewer may return work to an implementer.
+        if next == nil && signal == .done { return .complete(stopReason: .done) }
+        guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
+        if case .handoff(let key, let reason) = signal {
+            if key == current.participantKey || (unchanged && run.noProgressStreak >= 2 && next == nil) {
+                return .waitForUser(question: "交接未推进，请确认下一步。", stopReason: .pingPongGuard)
             }
-            // Prevent self-handoff loop
-            if targetKey == run.activeParticipantKey {
-                return .waitForUser(
-                    question: "当前 Agent 尝试连续交棒给自己，已暂停等待你确认。",
-                    stopReason: .pingPongGuard
-                )
+            if next == nil, current.isReadOnlyReviewer,
+               let target = run.participants.firstIndex(where: { $0.participantKey == key && $0.role == "开发实现" }) {
+                // Never start a fix if no round remains to review it.
+                guard run.currentRound + run.participants.count - target <= run.maxRounds else {
+                    return .complete(stopReason: .maxRounds)
+                }
+                return .dispatch(participantKey: key, nextRound: run.currentRound + 1, handoffReason: reason)
             }
-            return .dispatch(participantKey: targetKey, nextRound: run.currentRound + 1, handoffReason: reason)
+            if key == next?.participantKey {
+                return .dispatch(participantKey: key, nextRound: run.currentRound + 1, handoffReason: reason)
+            }
         }
-
-        // 6. Conservative `.none` fallback (R7):
-        // Only auto-handoff ONCE on round 1 if the next teammate hasn't spoken yet; otherwise stop cleanly.
-        if run.currentRound == 1,
-           let nextUnspoken = run.participants.first(where: { !spokenParticipantKeys.contains($0.participantKey) }) {
-            return .dispatch(
-                participantKey: nextUnspoken.participantKey,
-                nextRound: run.currentRound + 1,
-                handoffReason: "请按你的角色（\(nextUnspoken.role)）继续处理"
-            )
+        if let next {
+            return .dispatch(participantKey: next.participantKey, nextRound: run.currentRound + 1, handoffReason: next.role)
         }
-
-        return .complete(stopReason: .implicitStop)
+        return .waitForUser(question: "末轮未确认完成，请核对结果。", stopReason: .needsUser)
     }
 
     /// Deterministic next speaker after human chime-in / interrupt (P0-3 / R15).
@@ -299,35 +286,19 @@ public enum RelayLifecycle {
         deltaContext: String,
         gitDiffStat: String?
     ) -> String {
-        let teammates = run.participants
-            .filter { $0.participantKey != participant.participantKey }
-            .map { p in
-                let handle = p.engineID?.rawValue ?? p.displayName
-                return "@\(handle) (\(p.role))"
-            }
-            .joined(separator: ", ")
-
-        var lines: [String] = [
-            "[Rita Relay · Round \(run.currentRound)/\(run.maxRounds)]",
-            "Goal: \(run.goal)",
-            "Your role: \(participant.role)\(participant.isReadOnlyReviewer ? " (static review, read-only)" : "")",
-            "Teammates: \(teammates)"
-        ]
-        if let wt = run.worktreePath, let br = run.branchName {
-            lines.append("Workspace: \(wt) (branch: \(br))")
+        var lines = ["目标：\(run.goal)", "职责：\(participant.role)。只交付本阶段结果和依据。"]
+        if participant.isReadOnlyReviewer {
+            let target = run.participants.last(where: { $0.role == "开发实现" })?.engineID
+            lines.append("只读审阅，通过时末行写 [DONE]。" + (target.map { "需修复写 [HANDOFF: @\($0.rawValue) 问题]。" } ?? ""))
+        } else if participant.participantKey == run.participants.last?.participantKey {
+            lines.append("完成时末行写 [DONE]。")
         }
-        if let diff = gitDiffStat, !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.append("Git diff summary:\n\(diff.prefix(1200))")
+        lines.append("受阻时末行写 [NEEDS_USER: 问题]。")
+        if let reason = run.lastHandoffReason, reason != participant.role {
+            lines.append("交接：\(reason.prefix(360))")
         }
-        if !deltaContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.append("Context since your last turn:\n\(deltaContext)")
-        }
-        lines.append("""
-        When finished, end your reply with EXACTLY ONE marker on the last line (outside any code block):
-        - [HANDOFF: @<teammate> <one-line instruction>]
-        - [NEEDS_USER: <question for human>]
-        - [DONE]
-        """)
+        if let diff = gitDiffStat, !diff.isEmpty { lines.append("Git：\(diff.prefix(800))") }
+        if !deltaContext.isEmpty { lines.append("上下文：\(deltaContext.suffix(3600))") }
         return lines.joined(separator: "\n")
     }
 }

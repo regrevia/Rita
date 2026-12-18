@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct GitChangeItem: Identifiable, Hashable {
     let code: String
@@ -38,9 +39,9 @@ enum InspectorWorkspaceIO {
 
     static func readFilePreview(url: URL, maximumBytes: Int = 60_000) -> String {
         guard let preview = readTextPreview(url: url, maximumBytes: maximumBytes) else {
-            return "二进制文件或暂不支持文本预览（右键可在 Finder 中打开）"
+            return L10n.pick("二进制文件或暂不支持文本预览（右键可在 Finder 中打开）", "Preview unavailable. Right-click to open in Finder.")
         }
-        return preview.text + (preview.truncated ? "\n… 预览已截断" : "")
+        return preview.text + (preview.truncated ? L10n.pick("\n… 预览已截断", "\n… Preview truncated") : "")
     }
 
     static func gitDiff(
@@ -64,7 +65,7 @@ enum InspectorWorkspaceIO {
             maximumLines: maximumLinesForNewFile
         ) else { return "" }
         let patch = preview.text.components(separatedBy: .newlines).map { "+\($0)" }.joined(separator: "\n")
-        return patch + (preview.truncated ? "\n\n未跟踪文件 Diff 预览已截断" : "")
+        return patch + (preview.truncated ? L10n.pick("\n\n未跟踪文件 Diff 预览已截断", "\n\nUntracked diff truncated") : "")
     }
 
     private static func readTextPreview(
@@ -113,15 +114,18 @@ enum InspectorWorkspaceIO {
 
     static func reviewDraft(root: String, path: String) -> String {
         let diff = gitDiff(root: root, path: path)
-        let prompt = "请审阅 `\(path)` 的改动"
+        let prompt = L10n.pick("请审阅 `\(path)` 的改动", "Review changes to `\(path)`")
         guard !diff.isEmpty else { return prompt }
-        return prompt + "：\n```diff\n\(diff.prefix(3000))\n```"
+        return prompt + "\n```diff\n\(diff.prefix(3000))\n```"
     }
 
     private static func runGit(_ arguments: [String], root: String) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["--literal-pathspecs"] + arguments
+        if arguments.first == "diff" {
+            process.arguments?.insert(contentsOf: ["--no-ext-diff", "--no-textconv"], at: 2)
+        }
         process.currentDirectoryURL = URL(fileURLWithPath: root, isDirectory: true)
         var environment = ProcessInfo.processInfo.environment
         environment["GIT_TERMINAL_PROMPT"] = "0"
@@ -134,8 +138,40 @@ enum InspectorWorkspaceIO {
         } catch {
             return nil
         }
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        let isDiff = arguments.first == "diff"
+        let limit = isDiff ? 256 * 1024 : 8 * 1024 * 1024
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let handle = outputPipe.fileHandleForReading
+        defer {
+            try? handle.close()
+            if process.isRunning { process.terminate() }
+        }
+        var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while !Task.isCancelled {
+            if ContinuousClock.now >= deadline {
+                return isDiff ? L10n.pick("差异预览超时", "Diff preview timed out") : nil
+            }
+            let ready = poll(&descriptor, 1, 50)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0 else { return nil }
+            let count = read(descriptor.fd, &buffer, min(buffer.count, limit + 1 - data.count))
+            if count < 0 && errno == EINTR { continue }
+            guard count >= 0 else { return nil }
+            if count == 0 { break }
+            data.append(contentsOf: buffer.prefix(count))
+            if data.count > limit {
+                guard isDiff else { return nil }
+                data.removeLast()
+                for _ in 0..<3 where String(data: data, encoding: .utf8) == nil { data.removeLast() }
+                return String(decoding: data, as: UTF8.self) + L10n.pick("\n… 差异预览已截断", "\n… Diff preview truncated")
+            }
+        }
+        while process.isRunning && ContinuousClock.now < deadline && !Task.isCancelled {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        guard !process.isRunning, !Task.isCancelled else { return nil }
         guard process.terminationStatus == 0 else { return nil }
         return String(data: data, encoding: .utf8)
     }

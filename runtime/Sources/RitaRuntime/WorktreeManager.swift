@@ -130,6 +130,12 @@ public struct WorktreeManager: Sendable {
     }
 
     public func removeWorktree(repoPath: String, worktreePath: String, force: Bool = false) throws {
+        let lease = try WorkspaceLease.requireIdle(worktreePath)
+        defer { withExtendedLifetime(lease) {} }
+        try removeIdleWorktree(repoPath: repoPath, worktreePath: worktreePath, force: force)
+    }
+
+    private func removeIdleWorktree(repoPath: String, worktreePath: String, force: Bool) throws {
         var args = ["worktree", "remove"]
         if force { args.append("--force") }
         args.append(worktreePath)
@@ -197,6 +203,8 @@ public struct WorktreeManager: Sendable {
 
     /// Restores tracked files in `repoPath` back to the exact pre-turn checkpoint SHA.
     public func restoreCheckpoint(repoPath: String, checkpoint: String) throws {
+        let lease = try WorkspaceLease.requireIdle(repoPath)
+        defer { withExtendedLifetime(lease) {} }
         _ = try runGit(args: ["checkout", checkpoint, "--", "."], in: repoPath)
     }
 
@@ -209,6 +217,8 @@ public struct WorktreeManager: Sendable {
         branchName: String,
         removeAfterMerge: Bool = true
     ) throws -> WorktreeMergeResult {
+        let leases = try [repoPath, worktreePath].map(WorkspaceLease.requireIdle)
+        defer { withExtendedLifetime(leases) {} }
         let targetBranch = (try? runGit(args: ["rev-parse", "--abbrev-ref", "HEAD"], in: repoPath))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "HEAD"
 
@@ -261,8 +271,7 @@ public struct WorktreeManager: Sendable {
         }
 
         var cleaned = false
-        if removeAfterMerge {
-            try? removeWorktree(repoPath: repoPath, worktreePath: worktreePath, force: true)
+        if removeAfterMerge, (try? removeIdleWorktree(repoPath: repoPath, worktreePath: worktreePath, force: true)) != nil {
             _ = try? runGit(args: ["branch", "-d", branchName], in: repoPath)
             cleaned = true
         }

@@ -25,7 +25,7 @@ public struct CodexConfigInspection: Sendable, Equatable {
 }
 
 /// Concurrent local CLI discovery and health prober for Rita's 5 supported engines:
-/// Codex, Claude Code, Antigravity (`agy`), DeepSeek Harness (`dsh`), and WorkBuddy (`workbuddy`).
+/// Codex, Claude Code, Antigravity (`agy`), DeepSeek Harness (`dsh`), and WorkBuddy (standalone `codebuddy` or `workbuddy`).
 public struct EngineProber: Sendable {
     private let environment: [String: String]
     private let homeDirectory: String
@@ -75,7 +75,7 @@ public struct EngineProber: Sendable {
             )
         }
 
-        let versionResult = await runVersionCommand(executablePath: execPath)
+        let versionResult = await runProbe(executablePath: execPath, arguments: ["--version"])
         switch versionResult {
         case .success(let version):
             return EngineRecord(
@@ -83,7 +83,7 @@ public struct EngineProber: Sendable {
                 displayName: engine.displayName,
                 status: .ready,
                 executablePath: execPath,
-                version: version,
+                version: version.components(separatedBy: .newlines).first,
                 codexChannelMode: codexInspection?.channelMode,
                 quotaMetadataJSON: metadataJSON,
                 lastError: nil,
@@ -487,7 +487,7 @@ public struct EngineProber: Sendable {
             }
         }
 
-        let name = engine.defaultExecutableName
+        let names = engine == .workbuddy ? ["codebuddy", "workbuddy"] : [engine.defaultExecutableName]
         var searchDirs: [String] = []
 
         // 2. PATH entries
@@ -509,14 +509,16 @@ public struct EngineProber: Sendable {
             searchDirs.append(dir)
         }
 
-        for dir in searchDirs where !dir.isEmpty {
-            let candidate = (dir as NSString).appendingPathComponent(name)
-            if fm.isExecutableFile(atPath: candidate) {
-                return candidate
+        for name in names {
+            for dir in searchDirs where !dir.isEmpty {
+                let candidate = (dir as NSString).appendingPathComponent(name)
+                if fm.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
             }
         }
 
-        // 4. App-bundle embedded CLIs on macOS (e.g. DSH-*.app and WorkBuddy.app)
+        // 4. DSH ships a CLI in its macOS app. WorkBuddy uses the standalone CLI only.
         let appDirs = [
             "/Applications",
             "\(homeDirectory)/Applications"
@@ -533,20 +535,6 @@ public struct EngineProber: Sendable {
                     if fm.isExecutableFile(atPath: cliPath) {
                         return cliPath
                     }
-                }
-            }
-        case .workbuddy:
-            // Also check `codebuddy` in PATH or inside WorkBuddy.app
-            for dir in searchDirs where !dir.isEmpty {
-                let cb = (dir as NSString).appendingPathComponent("codebuddy")
-                if fm.isExecutableFile(atPath: cb) {
-                    return cb
-                }
-            }
-            for appDir in appDirs {
-                let wbCLI = "\(appDir)/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy"
-                if fm.isExecutableFile(atPath: wbCLI) {
-                    return wbCLI
                 }
             }
         default:
@@ -715,14 +703,29 @@ public struct EngineProber: Sendable {
         }
     }
 
-    private func runVersionCommand(executablePath: String) async -> Result<String, Error> {
-        let timeout = versionTimeoutSeconds
-        let env = environment
+    public func availableModelIDs(for engine: EngineID) async -> [String] {
+        guard engine == .antigravity || engine == .workbuddy,
+              let path = resolveExecutable(for: engine),
+              case .success(let output) = await runProbe(executablePath: path,
+                  arguments: engine == .antigravity ? ["models"] : ["--help"], timeout: 12) else { return [] }
+        let lines = output.components(separatedBy: .newlines)
+        if engine == .antigravity {
+            return lines.filter { $0.contains("\t") }.compactMap { $0.split(separator: "\t").first.map(String.init) }
+        }
+        guard let line = lines.first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("--model ") }),
+              let start = line.range(of: "supported: ("), let end = line.lastIndex(of: ")"), start.upperBound < end else { return [] }
+        return line[start.upperBound..<end].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private func runProbe(executablePath: String, arguments: [String], timeout: TimeInterval? = nil) async -> Result<String, Error> {
+        let timeout = timeout ?? versionTimeoutSeconds
+        // Finder lacks the login shell PATH. Probe with the same runtime paths as chat.
+        let env = CLIRunner.sanitizedEnvironment(from: environment)
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: executablePath)
-                process.arguments = ["--version"]
+                process.arguments = arguments
                 process.environment = env
 
                 let outPipe = Pipe()
@@ -754,11 +757,7 @@ public struct EngineProber: Sendable {
                 let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                 if process.terminationStatus == 0 {
-                    let firstLine = (outStr.isEmpty ? errStr : outStr)
-                        .components(separatedBy: .newlines)
-                        .first?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
-                    continuation.resume(returning: .success(firstLine))
+                    continuation.resume(returning: .success(outStr.isEmpty ? errStr : outStr))
                 } else {
                     continuation.resume(returning: .failure(ProbeExecError.nonZeroExit(process.terminationStatus)))
                 }

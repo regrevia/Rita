@@ -11,6 +11,11 @@ public enum CLIRunnerError: Error, LocalizedError, Sendable {
     case executableNotFound(EngineID)
     case processFailed(exitCode: Int32, stderr: String)
 
+    public var isStaleSession: Bool {
+        guard case .processFailed(_, let message) = self else { return false }
+        return CLIRetry.staleSession(message)
+    }
+
     public var errorDescription: String? {
         switch self {
         case .executableNotFound(let engine):
@@ -25,9 +30,46 @@ public enum CLIRunnerError: Error, LocalizedError, Sendable {
     }
 }
 
+/// Only retry transient failures before any observed work. One budget per CLI call.
+enum CLIRetry {
+    static func delay(_ message: String, retry: Int, waited: Double, jitter: Double) -> Double? {
+        guard (1...5).contains(retry) else { return nil }
+        let text = message.lowercased()
+        let permanent = ["unauthorized", "forbidden", "authentication", "invalid api key", "permission denied",
+                         "insufficient_quota", "quota exceeded", "quota exhausted", "usage limit", "credit balance", "billing", "insufficient credits",
+                         "context length", "context_length", "invalid model", "model not found", "额度不足", "额度已用完", "余额不足"]
+        guard !permanent.contains(where: text.contains),
+              text.range(of: #"\b(400|401|402|403|404|413|422)\b"#, options: .regularExpression) == nil else { return nil }
+        let limited = text.contains("rate_limit") || text.contains("rate limit") || text.contains("too many requests") || text.contains("限流")
+        let transient = ["econnreset", "etimedout", "eai_again", "connection reset", "connection timed out",
+                         "request timeout", "temporarily unavailable", "overloaded", "bad gateway", "网络超时",
+                         "connection refused", "econnrefused", "network is unreachable", "upstream timed out"]
+        guard limited || transient.contains(where: text.contains)
+                || text.range(of: #"\b(408|429|500|502|503|504|529)\b"#, options: .regularExpression) != nil else { return nil }
+        var delay = Double(1 << (retry - 1)) * jitter
+        if limited || text.contains("429") { delay = max(delay, 3) }
+        if let range = text.range(of: #"retry-after\s*[:=]\s*"#, options: .regularExpression) {
+            // A date or an unparseable unit is not permission to retry immediately.
+            let value = text[range.upperBound...].prefix { $0.isNumber || $0 == "." }
+            guard let seconds = Double(value), seconds.isFinite else { return nil }
+            let unit = text[value.endIndex...].prefix(while: { $0.isLetter })
+            guard unit.isEmpty || unit == "s" || unit == "ms" else { return nil }
+            delay = max(delay, unit == "ms" ? seconds / 1000 : seconds)
+        }
+        return waited + delay <= 60 ? delay : nil
+    }
+
+    static func staleSession(_ message: String) -> Bool {
+        let text = message.lowercased()
+        return ["session not found", "session expired", "unknown session", "no conversation found",
+                "no rollout found", "invalid session id", "会话不存在", "会话已过期"].contains(where: text.contains)
+    }
+}
+
 /// Real streaming subprocess executor for all 5 local Agent Harnesses with native session
 /// capture and resumption (`codex exec resume`, `claude --resume`, `agy --resume`).
 public struct CLIRunner: Sendable {
+    let claudeUsage = ClaudeUsage()
     private let prober: EngineProber
     private let baseEnvironment: [String: String]
 
@@ -45,7 +87,8 @@ public struct CLIRunner: Sendable {
         workingDirectory: String?,
         resumeSessionID: String? = nil,
         model: String? = nil,
-        permissionMode: BotPermissionMode = .ask
+        permissionMode: BotPermissionMode = .ask,
+        workspaceLease: WorkspaceLease? = nil
     ) -> AsyncThrowingStream<CLIStreamEvent, Error> {
         guard let execPath = prober.resolveExecutable(for: engine) else {
             return AsyncThrowingStream { continuation in
@@ -53,6 +96,10 @@ public struct CLIRunner: Sendable {
             }
         }
 
+        if engine == .dsh, let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return AsyncThrowingStream { $0.finish(throwing: CLIRunnerError.processFailed(
+                exitCode: 2, stderr: "DSH headless 不支持指定模型，请使用默认模型。")) }
+        }
         let args = Self.buildArguments(
             engine: engine,
             prompt: prompt,
@@ -62,6 +109,45 @@ public struct CLIRunner: Sendable {
             permissionMode: permissionMode
         )
         let env = Self.sanitizedEnvironment(from: baseEnvironment)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                var waited = 0.0
+                var retry = 0
+                do {
+                    while true {
+                        try Task.checkCancellation()
+                        do {
+                            // Deliver deltas directly. Only process completion crosses the retry loop.
+                            let completion = attempt(engine, execPath, args, env, workingDirectory, workspaceLease: workspaceLease, output: continuation)
+                            for try await _ in completion {}
+                            continuation.finish()
+                            return
+                        } catch let failure as BeforeWork {
+                            retry += 1
+                            guard let delay = CLIRetry.delay(failure.error.localizedDescription, retry: retry,
+                                                           waited: waited, jitter: .random(in: 0.85...1.15)) else {
+                                throw failure.error
+                            }
+                            waited += delay
+                            try await Task.sleep(for: .seconds(delay))
+                        }
+                    }
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private struct BeforeWork: Error {
+        let error: CLIRunnerError
+    }
+
+    private func attempt(_ engine: EngineID, _ execPath: String, _ args: [String],
+                         _ env: [String: String], _ workingDirectory: String?,
+                         workspaceLease: WorkspaceLease?,
+                         output: AsyncThrowingStream<CLIStreamEvent, Error>.Continuation) -> AsyncThrowingStream<Void, Error> {
         let usesLineParser = (engine == .codex || engine == .claude || engine == .antigravity)
 
         return AsyncThrowingStream { continuation in
@@ -69,8 +155,7 @@ public struct CLIRunner: Sendable {
             process.executableURL = URL(fileURLWithPath: execPath)
             process.arguments = args
             process.environment = env
-            if let workingDirectory, !workingDirectory.isEmpty,
-               FileManager.default.fileExists(atPath: workingDirectory) {
+            if let workingDirectory, !workingDirectory.isEmpty {
                 process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
             }
 
@@ -82,32 +167,39 @@ public struct CLIRunner: Sendable {
 
             final class StreamState: @unchecked Sendable {
                 let lock = NSLock()
-                var lineBuffer = ""
-                var stderrBuffer = ""
+                var pending = Data()
+                var scanOffset = 0
+                var stderrBuffer = Data()
                 var structuredErrors: [String] = []
                 var emittedText = false
+                var observedActivity = false
                 var capturedSessionID: String?
                 var finished = false
             }
             let state = StreamState()
 
             let handleParsedLine: @Sendable (String) -> Void = { line in
+                if engine == .claude && line.contains("rate_limit_event") {
+                    Task { await claudeUsage.record(line) }
+                }
                 let events = Self.extractStreamEvents(
                     engine: engine,
                     line: line,
-                    alreadyEmittedText: state.emittedText
+                    alreadyEmittedText: state.emittedText,
+                    onActivity: { state.observedActivity = true }
                 )
                 for ev in events {
                     switch ev {
                     case .sessionID(let sid):
                         if state.capturedSessionID != sid {
                             state.capturedSessionID = sid
-                            continuation.yield(.sessionID(sid))
+                            if state.emittedText { output.yield(.sessionID(sid)) }
                         }
                     case .text(let txt):
                         if !txt.isEmpty {
+                            if !state.emittedText, let sid = state.capturedSessionID { output.yield(.sessionID(sid)) }
                             state.emittedText = true
-                            continuation.yield(.text(txt))
+                            output.yield(.text(txt))
                         }
                     case .error(let msg):
                         if !msg.isEmpty && !state.structuredErrors.contains(msg) {
@@ -117,43 +209,59 @@ public struct CLIRunner: Sendable {
                 }
             }
 
+            // Pipe boundaries need not coincide with UTF-8 scalars or JSON records.
+            // Called under state.lock. Scan each byte once, even for long JSON lines.
+            let consume: @Sendable (Data, Bool) -> Void = { data, final in
+                state.pending.append(data)
+                if usesLineParser {
+                    var start = state.pending.startIndex
+                    let scan = start + state.scanOffset
+                    for i in scan..<state.pending.endIndex where state.pending[i] == 10 {
+                        handleParsedLine(String(decoding: state.pending[start..<i], as: UTF8.self))
+                        start = i + 1
+                    }
+                    if final && start < state.pending.endIndex {
+                        handleParsedLine(String(decoding: state.pending[start...], as: UTF8.self))
+                    }
+                    state.pending.removeSubrange(..<start)
+                    state.scanOffset = state.pending.count
+                } else {
+                    var end = state.pending.endIndex
+                    if !final {
+                        // Retain at most three bytes of an incomplete scalar.
+                        for i in state.pending.indices.suffix(3).reversed() {
+                            let byte = state.pending[i]
+                            if byte & 0xc0 == 0x80 { continue }
+                            let length = byte < 0xc0 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4
+                            if end - i < length { end = i }
+                            break
+                        }
+                    }
+                    if end > state.pending.startIndex {
+                        state.emittedText = true
+                        output.yield(.text(String(decoding: state.pending[..<end], as: UTF8.self)))
+                        state.pending.removeSubrange(..<end)
+                    }
+                }
+            }
+
             stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
-                if data.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
+                if data.isEmpty { handle.readabilityHandler = nil; return }
+                state.lock.withLock {
+                    if !state.finished { consume(data, false) }
                 }
-                guard let chunk = String(data: data, encoding: .utf8), !chunk.isEmpty else { return }
-
-                state.lock.lock()
-                if usesLineParser {
-                    state.lineBuffer.append(chunk)
-                    while let newlineIdx = state.lineBuffer.firstIndex(of: "\n") {
-                        let line = String(state.lineBuffer[..<newlineIdx])
-                        state.lineBuffer.removeSubrange(...newlineIdx)
-                        handleParsedLine(line)
-                    }
-                } else {
-                    state.emittedText = true
-                    continuation.yield(.text(chunk))
-                }
-                state.lock.unlock()
             }
 
             stderrPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
-                if data.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                if let text = String(data: data, encoding: .utf8) {
-                    state.lock.lock()
-                    state.stderrBuffer.append(text)
-                    state.lock.unlock()
-                }
+                if data.isEmpty { handle.readabilityHandler = nil; return }
+                state.lock.withLock { state.stderrBuffer.append(data) }
             }
 
             process.terminationHandler = { proc in
+                // A cancelled consumer may exit before the writer responds to termination.
+                defer { withExtendedLifetime(workspaceLease) {} }
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
 
@@ -161,25 +269,12 @@ public struct CLIRunner: Sendable {
                 let remErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
 
                 state.lock.lock()
-                if let remStr = String(data: remOut, encoding: .utf8), !remStr.isEmpty {
-                    if usesLineParser {
-                        state.lineBuffer.append(remStr)
-                    } else {
-                        state.emittedText = true
-                        continuation.yield(.text(remStr))
-                    }
-                }
-                if usesLineParser && !state.lineBuffer.isEmpty {
-                    for line in state.lineBuffer.components(separatedBy: .newlines) {
-                        handleParsedLine(line)
-                    }
-                    state.lineBuffer = ""
-                }
-                if let errStr = String(data: remErr, encoding: .utf8), !errStr.isEmpty {
-                    state.stderrBuffer.append(errStr)
-                }
-                let finalErr = state.stderrBuffer
+                consume(remOut, true)
+                state.stderrBuffer.append(remErr)
+                let finalErr = String(decoding: state.stderrBuffer, as: UTF8.self)
                 let structuredErrs = state.structuredErrors
+                let pendingSession = state.emittedText ? nil : state.capturedSessionID
+                let beforeWork = !state.emittedText && !state.observedActivity
                 let alreadyFinished = state.finished
                 state.finished = true
                 state.lock.unlock()
@@ -192,12 +287,15 @@ public struct CLIRunner: Sendable {
                 )
 
                 if proc.terminationStatus == 0 && structuredErrs.isEmpty {
+                    if let pendingSession { output.yield(.sessionID(pendingSession)) }
                     continuation.finish()
                 } else {
-                    continuation.finish(throwing: CLIRunnerError.processFailed(
-                        exitCode: proc.terminationStatus,
-                        stderr: combinedError
-                    ))
+                    let error = CLIRunnerError.processFailed(exitCode: proc.terminationStatus, stderr: combinedError)
+                    if beforeWork && proc.terminationReason == .exit {
+                        continuation.finish(throwing: BeforeWork(error: error))
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
                 }
             }
 
@@ -292,11 +390,7 @@ public struct CLIRunner: Sendable {
             return args
 
         case .dsh:
-            var args = ["-p", prompt]
-            if let m = effectiveModel {
-                args.append(contentsOf: ["--model", m])
-            }
-            return args
+            return ["headless", "--", prompt]
 
         case .workbuddy:
             var args = ["-p", prompt]
@@ -312,13 +406,15 @@ public struct CLIRunner: Sendable {
     public static func extractStreamEvents(
         engine: EngineID,
         line: String,
-        alreadyEmittedText: Bool
+        alreadyEmittedText: Bool,
+        onActivity: () -> Void = {}
     ) -> [CLIStreamEvent] {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
         guard let data = trimmed.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            onActivity()
             // Non-JSON plain text fallback for agy
             if engine == .antigravity {
                 return [.text(alreadyEmittedText ? "\n" + trimmed : trimmed)]
@@ -326,6 +422,13 @@ public struct CLIRunner: Sendable {
             return []
         }
 
+        // Inspect the envelope already parsed above. Unknown records may represent tool calls.
+        switch obj["type"] as? String {
+        case "thread.started", "turn.started", "error", "turn.failed": break
+        case "system" where obj["subtype"] as? String == "init": break
+        case "result" where obj["is_error"] as? Bool == true: break
+        default: onActivity()
+        }
         var events: [CLIStreamEvent] = []
 
         // Capture native upstream session IDs from any event envelope

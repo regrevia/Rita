@@ -787,7 +787,7 @@ function renderMessages() {
           <span class="agent-badge ${escapeHtml(ENGINE_MONOGRAM[authorId] ? authorId : 'api')}" aria-hidden="true">${escapeHtml(glyph)}</span>
           <span>${escapeHtml(authorName)}</span>
         </div>
-        <div class="msg-assistant-body">${renderMarkdown(m.content || '')}</div>
+        <div class="msg-assistant-body">${m.waiting ? '等待工作区空闲' : renderMarkdown(m.content || '')}</div>
         <div class="msg-meta-bar">
           <div class="handoff-anchor">
             <button class="code-copy-btn" data-handoff-btn="1">交接给 ▾</button>
@@ -1148,6 +1148,12 @@ async function sendChatMessage(opts = {}) {
           draftsByRunId.set(key, draft);
           state.messages.push(draft);
           renderMessages();
+        } else if (evt.type === 'workspace_wait') {
+          const draft = draftsByRunId.get(key);
+          if (draft) {
+            draft.waiting = evt.waiting;
+            renderMessages();
+          }
         } else if (evt.type === 'delta') {
           let draft = draftsByRunId.get(key);
           if (!draft) {

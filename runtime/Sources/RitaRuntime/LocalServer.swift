@@ -1254,7 +1254,10 @@ public final class LocalServer: @unchecked Sendable {
                                             workingDirectory: workdir,
                                             resumeSessionID: resumeToUse,
                                             model: target.model,
-                                            permissionMode: effectivePermissionMode
+                                            permissionMode: effectivePermissionMode,
+                                            waiting: { waiting in
+                                                emitSSE(["type": "workspace_wait", "run_id": runID, "waiting": waiting])
+                                            }
                                         )
                                         for try await event in stream {
                                             switch event {
@@ -1268,7 +1271,7 @@ public final class LocalServer: @unchecked Sendable {
                                             }
                                         }
                                         // Rule 5: Auto-heal corrupted --resume session (0 emitted text -> retire with resume_failed & retry once fresh)
-                                        if failedError != nil, resumeToUse != nil, turnAccumulated.isEmpty, !didAutoHealRetry {
+                                        if let failedError, CLIRetry.staleSession(failedError), resumeToUse != nil, turnAccumulated.isEmpty, !didAutoHealRetry {
                                             didAutoHealRetry = true
                                             try? await self.core.retireActiveSession(
                                                 threadID: thread.id,

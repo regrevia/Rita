@@ -22,7 +22,7 @@ final class InspectorWorkspaceIOTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         try Data(String(repeating: "你", count: 100).utf8).write(to: url)
         let result = InspectorWorkspaceIO.readFilePreview(url: url, maximumBytes: 11)
-        XCTAssertEqual(result, "你你你\n… 预览已截断", "Eleven bytes yield three complete scalars plus a truncation marker")
+        XCTAssertEqual(result, L10n.pick("你你你\n… 预览已截断", "你你你\n… Preview truncated"), "Eleven bytes yield three complete scalars plus a truncation marker")
     }
 
     func testUntrackedDiffHonorsLineAndByteLimits() throws {
@@ -37,7 +37,7 @@ final class InspectorWorkspaceIOTests: XCTestCase {
             path: "large.txt",
             maximumLinesForNewFile: 3
         )
-        XCTAssertEqual(lineLimited, "+line-1\n+line-2\n+line-3\n\n未跟踪文件 Diff 预览已截断")
+        XCTAssertEqual(lineLimited, L10n.pick("+line-1\n+line-2\n+line-3\n\n未跟踪文件 Diff 预览已截断", "+line-1\n+line-2\n+line-3\n\nUntracked diff truncated"))
 
         let longText = String(repeating: "长", count: 500)
         try Data(longText.utf8).write(to: url)
@@ -49,7 +49,7 @@ final class InspectorWorkspaceIOTests: XCTestCase {
         XCTAssertLessThan(byteLimited.utf8.count, 64)
         XCTAssertTrue(byteLimited.hasPrefix("+长长长长长"))
         XCTAssertFalse(byteLimited.contains(longText))
-        XCTAssertTrue(byteLimited.hasSuffix("未跟踪文件 Diff 预览已截断"))
+        XCTAssertTrue(byteLimited.hasSuffix(L10n.pick("未跟踪文件 Diff 预览已截断", "Untracked diff truncated")))
     }
 
     func testTrackedFileUsesGitDiffInsteadOfWholeFileFallback() throws {
@@ -68,6 +68,12 @@ final class InspectorWorkspaceIOTests: XCTestCase {
         let diff = InspectorWorkspaceIO.gitDiff(root: root.path, path: "staged.txt")
         XCTAssertTrue(diff.contains("new file mode"))
         XCTAssertFalse(diff == "+staged line 1", "暂存文件不能被误当成未跟踪整文件预览")
+
+        try Data(String(repeating: "大文件", count: 200_000).utf8).write(to: url)
+        let bounded = InspectorWorkspaceIO.gitDiff(root: root.path, path: "staged.txt")
+        XCTAssertLessThan(bounded.utf8.count, 256 * 1024 + 80)
+        XCTAssertTrue(bounded.hasSuffix(L10n.pick("差异预览已截断", "Diff preview truncated")))
+        XCTAssertFalse(bounded.contains("�"))
     }
 
     func testDraftUsesOnlyRequestedFileWithLiteralPath() throws {

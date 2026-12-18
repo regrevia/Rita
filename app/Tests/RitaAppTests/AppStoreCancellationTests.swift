@@ -6,6 +6,158 @@ import XCTest
 
 @MainActor
 final class AppStoreCancellationTests: XCTestCase {
+    func testDraftQuoteAndAttachmentStayInOriginalThread() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let other = try await fixture.core.store.createThread(ThreadRecord(projectID: fixture.thread.projectID, title: "B"))
+        store.threads.append(other)
+        store.composerText = "draft A"
+        let quote = PrototypeMessage(role: .assistant, authorName: "A", content: "source")
+        store.quotedMessage = quote
+        store.attachFile(path: fixture.root.path)
+        await store.handleSidebarSelectionChange(.thread(other.id))
+        XCTAssertTrue(store.composerText.isEmpty)
+        XCTAssertNil(store.quotedMessage)
+        XCTAssertTrue(store.pendingAttachments.isEmpty)
+        store.composerText = "draft B"
+        await store.handleSidebarSelectionChange(.thread(fixture.thread.id))
+        XCTAssertEqual(store.composerText, "draft A")
+        XCTAssertEqual(store.quotedMessage, quote)
+        XCTAssertEqual(store.pendingAttachments.map(\.path), [fixture.root.path])
+        await store.handleSidebarSelectionChange(.thread(other.id))
+        XCTAssertEqual(store.composerText, "draft B")
+        await store.handleSidebarSelectionChange(.thread(other.id))
+        XCTAssertEqual(store.composerText, "draft B")
+    }
+
+    func testInlineMentionsPreserveBodyAndIgnoreEmailAddresses() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let claude = try XCTUnwrap(store.bots.first { $0.engineID == .claude })
+        store.composerText = "给 a@codex.com"
+        XCTAssertNil(store.mentionQuery)
+        XCTAssertNil(store.resolveMentionTarget(from: store.composerText).bot)
+        store.composerText += " @cl"
+        XCTAssertEqual(store.mentionQuery, "cl")
+        store.insertMention(claude)
+        XCTAssertEqual(store.composerText, "给 a@codex.com @Claude Code ")
+        XCTAssertEqual(store.resolveMentionTarget(from: store.composerText).bot, claude)
+        XCTAssertNil(store.mentionQuery)
+        store.composerText += "@"
+        store.insertMention(try XCTUnwrap(store.bots.first { $0.engineID == .dsh }))
+        XCTAssertEqual(store.composerText, "给 a@codex.com @Claude Code @DeepSeek Harness ")
+        XCTAssertEqual(RitaRuntimeCore.parseMentionedEngines(in: store.composerText), [.claude, .dsh])
+        XCTAssertNil(store.resolveMentionTarget(from: "@codex-extra").bot)
+    }
+
+    func testQueuedFollowUpKeepsTargetAndDraftWhenSelectionChanges() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let id = fixture.thread.id
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments = ["init", "-q", fixture.root.path]
+        try git.run()
+        git.waitUntilExit()
+        XCTAssertEqual(git.terminationStatus, 0)
+        let gate = fixture.root.appendingPathComponent("go")
+        let script = #"""
+        #!/bin/sh
+        while [ ! -f go ]; do sleep 0.03; done
+        printf '%s\n' "$@" >> calls
+        echo '{"type":"result","result":"done"}'
+        """#
+        try script.write(to: fixture.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
+        defer { FileManager.default.createFile(atPath: gate.path, contents: nil) }
+        store.activeEngineID = .claude
+        store.composerText = "first"
+        await store.sendMessage()
+        store.composerText = "discard"
+        await store.sendMessage()
+        XCTAssertEqual(store.queuedPreview, "discard")
+        store.cancelNextTurn()
+        XCTAssertNil(store.queuedPreview)
+        store.projectModels["thread:\(id)::engine:claude"] = "queued-model"
+        store.composerText = "follow-up"
+        store.attachFile(path: gate.path)
+        await store.sendMessage()
+        XCTAssertEqual(store.queuedPreview, "follow-up")
+        store.projectModels["thread:\(id)::engine:claude"] = "other-model"
+        store.selectedThreadID = nil
+        store.activeEngineID = .codex
+        store.composerText = "unsent"
+        try Data().write(to: gate)
+        let done = await waitUntil {
+            let runs = try? await fixture.core.listRuns(threadID: id)
+            return runs?.count == 2 && runs?.allSatisfy { $0.status == .completed } == true
+        }
+        XCTAssertTrue(done)
+        XCTAssertEqual(store.composerText, "unsent")
+        let args = try String(contentsOf: fixture.root.appendingPathComponent("calls"), encoding: .utf8)
+        XCTAssertTrue(args.contains("queued-model"))
+        XCTAssertTrue(args.contains(gate.path))
+        XCTAssertFalse(args.contains("discard"))
+        XCTAssertFalse(args.contains("other-model"))
+    }
+
+    func testWaitingWriterCanBeCancelledWithoutLaunchingCLI() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        try FileManager.default.createDirectory(at: fixture.root.appendingPathComponent(".git"), withIntermediateDirectories: false)
+        let lease = try await WorkspaceLease.acquire(directory: fixture.root.path, engine: .claude, resumeSessionID: nil)
+        defer { withExtendedLifetime(lease) {} }
+        store.activeEngineID = .claude
+        store.composerText = "hold"
+        await store.sendMessage()
+        let waiting = await waitUntil { store.isWaitingForWorkspace(fixture.thread.id) }
+        XCTAssertTrue(waiting)
+        store.composerText = "later"
+        await store.sendMessage()
+        store.stopStreaming()
+        let stopped = await waitUntil { !store.isRunning(fixture.thread.id) }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(store.queuedPreview, "later")
+        XCTAssertFalse(store.isWaitingForWorkspace(fixture.thread.id))
+        let runs = try await fixture.core.listRuns(threadID: fixture.thread.id)
+        XCTAssertEqual(runs.map(\.status), [.cancelled])
+        XCTAssertFalse(store.currentMessages.contains { $0.content.contains("CLAUDE_PARTIAL") })
+    }
+
+    func testSwitchingAndStoppingAnotherThreadKeepsFirstTurnAlive() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let a = fixture.thread.id
+        let b = try await fixture.core.store.createThread(ThreadRecord(projectID: fixture.thread.projectID, title: "Second"))
+        store.threads.append(b)
+        defer {
+            for id in [a, b.id] {
+                store.selectedThreadID = id
+                store.stopStreaming()
+            }
+        }
+        for id in [a, b.id] {
+            store.selectedThreadID = id
+            XCTAssertFalse(store.isStreaming)
+            store.activeEngineID = .claude
+            store.composerText = "start"
+            await store.sendMessage()
+            let started = await waitUntil { store.messagesByThread[id]?.last?.content.contains("CLAUDE_PARTIAL") == true }
+            XCTAssertTrue(started)
+        }
+        store.stopStreaming()
+        let settled = await waitUntil { !store.runningThreadIDs.contains(b.id) }
+        XCTAssertTrue(settled)
+        let stopped = try await fixture.core.listRuns(threadID: b.id)
+        XCTAssertEqual(stopped.map(\.status), [.cancelled])
+        store.selectedThreadID = a
+        XCTAssertTrue(store.isStreaming)
+        let live = try await fixture.core.listRuns(threadID: a)
+        XCTAssertEqual(live.map(\.status), [.running])
+        store.stopStreaming()
+        let drained = await waitUntil { store.runningThreadIDs.isEmpty }
+        XCTAssertTrue(drained)
+    }
+
     func testParallelStopPersistsPartialTextAndCancelledRuns() async throws {
         let fixture = try await makeStore()
         let store = fixture.store

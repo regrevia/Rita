@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 
 /// Native macOS file actions inspired by `regrevia/dsh-chat-link-actions`:
 /// - Quote into composer (`引用到对话`)
@@ -33,10 +34,51 @@ enum RitaFileActionHelper {
         picker.show(relativeTo: rect, of: view, preferredEdge: .minY)
     }
 
-    static func fileIcon(for path: String, size: CGFloat = 14) -> NSImage {
-        let icon = NSWorkspace.shared.icon(forFile: path)
-        icon.size = NSSize(width: size, height: size)
-        return icon
+}
+
+private actor FileArtwork {
+    static let shared = FileArtwork()
+    private let images = NSCache<NSString, CGImage>()
+
+    init() { images.totalCostLimit = 12 * 1024 * 1024 }
+
+    func load(path: String, thumbnail: Bool) -> CGImage? {
+        let url = URL(fileURLWithPath: path)
+        let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let key = "\(thumbnail):\(modified?.timeIntervalSince1970 ?? 0):\(path)" as NSString
+        if let cached = images.object(forKey: key) { return cached }
+        let image: CGImage?
+        if thumbnail, let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 160,
+                kCGImageSourceShouldCacheImmediately: true
+            ] as CFDictionary)
+        } else {
+            var rect = CGRect(x: 0, y: 0, width: 28, height: 28)
+            image = NSWorkspace.shared.icon(forFile: path).cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        }
+        if let image { images.setObject(image, forKey: key, cost: image.bytesPerRow * image.height) }
+        return image
+    }
+}
+
+private struct FileArtworkView: View {
+    let path: String
+    let thumbnail: Bool
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image { Image(decorative: image, scale: 2).resizable() }
+            else { Image(systemName: thumbnail ? "photo" : "doc").resizable().scaledToFit() }
+        }
+        .task(id: path) {
+            image = nil
+            let result = await FileArtwork.shared.load(path: path, thumbnail: thumbnail)
+            if !Task.isCancelled { image = result }
+        }
     }
 }
 
@@ -65,8 +107,7 @@ struct RitaFileLinkChip: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(nsImage: RitaFileActionHelper.fileIcon(for: path, size: 14))
-                .resizable()
+            FileArtworkView(path: path, thumbnail: false)
                 .frame(width: 14, height: 14)
 
             Text(displayName)
@@ -168,10 +209,9 @@ struct RitaAttachmentThumbnail: View {
     }
 
     var body: some View {
-        if attachment.isImage, let nsImg = NSImage(contentsOfFile: attachment.path) {
+        if attachment.isImage {
             ZStack(alignment: .topTrailing) {
-                Image(nsImage: nsImg)
-                    .resizable()
+                FileArtworkView(path: attachment.path, thumbnail: true)
                     .scaledToFill()
                     .frame(width: 60, height: 60)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -195,12 +235,12 @@ struct RitaAttachmentThumbnail: View {
                 }
             }
             .contextMenu {
-                Button("引用到对话") { onQuoteToComposer(attachment.path) }
-                Button("在访达中查看") { RitaFileActionHelper.revealInFinder(path: attachment.path) }
-                Button("复制路径") { RitaFileActionHelper.copyPath(attachment.path) }
-                Button("发送到…") { RitaFileActionHelper.shareFile(path: attachment.path) }
+                Button(L10n.t("inspector.quote_to_chat")) { onQuoteToComposer(attachment.path) }
+                Button(L10n.t("sidebar.reveal_finder")) { RitaFileActionHelper.revealInFinder(path: attachment.path) }
+                Button(L10n.t("sidebar.copy_path")) { RitaFileActionHelper.copyPath(attachment.path) }
+                Button(L10n.t("inspector.send_to")) { RitaFileActionHelper.shareFile(path: attachment.path) }
                 Divider()
-                Button("打开图片") { RitaFileActionHelper.openWithDefaultApp(path: attachment.path) }
+                Button(L10n.pick("打开图片", "Open Image")) { RitaFileActionHelper.openWithDefaultApp(path: attachment.path) }
             }
             .help(attachment.displayName)
         } else {
@@ -216,7 +256,7 @@ struct RitaAttachmentThumbnail: View {
 
 // MARK: - Antigravity-grade Markdown Block Renderer
 
-private enum MarkdownBlock: Identifiable {
+enum MarkdownBlock: Identifiable, Equatable {
     case heading(id: Int, level: Int, text: String)
     case code(id: Int, language: String?, code: String)
     case bullet(id: Int, text: String)
@@ -252,9 +292,11 @@ struct RitaMarkdownView: View {
     let markdown: String
     let onQuoteFile: (String) -> Void
 
+    @State private var parser = MarkdownParser()
+    @State private var fileLinks: [ExtractedFileLink] = []
+
     var body: some View {
-        let blocks = parseBlocks(markdown)
-        let fileLinks = extractFileLinks(from: markdown)
+        let blocks = parser.blocks(for: markdown)
 
         VStack(alignment: .leading, spacing: 10) {
             ForEach(blocks) { block in
@@ -276,13 +318,21 @@ struct RitaMarkdownView: View {
                 }
             }
         }
+        .task(id: markdown) {
+            guard markdown.contains("/") else { fileLinks = []; return }
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            let links = await Task.detached(priority: .utility) { [markdown] in
+                Self.extractFileLinks(from: markdown)
+            }.value
+            if !Task.isCancelled { fileLinks = links }
+        }
     }
 
     @ViewBuilder
     private func renderBlock(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(_, let level, let text):
-            inlineText(text)
+            InlineMarkdown(raw: text).equatable()
                 .font(level <= 2 ? .title3.weight(.semibold) : .headline)
                 .foregroundStyle(.primary)
                 .padding(.top, level <= 2 ? 6 : 3)
@@ -297,7 +347,7 @@ struct RitaMarkdownView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .padding(.top, 0.5)
-                inlineText(text)
+                InlineMarkdown(raw: text).equatable()
                     .font(.body)
                     .foregroundStyle(.primary)
                     .lineSpacing(5)
@@ -310,7 +360,7 @@ struct RitaMarkdownView: View {
                 Text("\(idx).")
                     .font(.body.monospacedDigit())
                     .foregroundStyle(.secondary)
-                inlineText(text)
+                InlineMarkdown(raw: text).equatable()
                     .font(.body)
                     .foregroundStyle(.primary)
                     .lineSpacing(5)
@@ -323,7 +373,7 @@ struct RitaMarkdownView: View {
                 Rectangle()
                     .fill(Color.primary.opacity(0.18))
                     .frame(width: 2.5)
-                inlineText(text)
+                InlineMarkdown(raw: text).equatable()
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineSpacing(4)
@@ -332,7 +382,7 @@ struct RitaMarkdownView: View {
             .padding(.vertical, 2)
 
         case .paragraph(_, let text):
-            inlineText(text)
+            InlineMarkdown(raw: text).equatable()
                 .font(.body)
                 .foregroundStyle(.primary)
                 .lineSpacing(5)
@@ -340,33 +390,15 @@ struct RitaMarkdownView: View {
         }
     }
 
-    private func inlineText(_ raw: String) -> Text {
-        // Replace markdown file links `[Name](file:///...)` with clean bold-styled filename
-        // while interactive chips below provide full `dsh-chat-link-actions`.
-        let cleaned = stripFileSchemeLinks(raw)
-        if let attr = try? AttributedString(
-            markdown: cleaned,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attr)
-        }
-        return Text(cleaned)
-    }
+    nonisolated private static let regex = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(file://([^)#\s]+)(?:#[^)]+)?\)"#)
+    nonisolated private static let pathRegex = try! NSRegularExpression(pattern: #"(?:~|/[A-Za-z0-9._-]+)(?:/[A-Za-z0-9._-]+)+\.[A-Za-z0-9]{1,8}"#)
 
-    private func stripFileSchemeLinks(_ text: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\(file://[^)]+\)"#) else {
-            return text
-        }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "`$1`")
-    }
-
-    private func extractFileLinks(from text: String) -> [ExtractedFileLink] {
+    nonisolated private static func extractFileLinks(from text: String) -> [ExtractedFileLink] {
         var results: [ExtractedFileLink] = []
         var seen = Set<String>()
 
         // 1. Markdown `[label](file:///path#L10-L20)` links
-        if let regex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\(file://([^)#\s]+)(?:#[^)]+)?\)"#) {
+        do {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             for match in regex.matches(in: text, range: range) {
                 if let r1 = Range(match.range(at: 1), in: text),
@@ -382,13 +414,13 @@ struct RitaMarkdownView: View {
         }
 
         // 2. Inline absolute paths with file extensions (e.g. `~/Applications/Rita.app` or `/Users/.../foo.swift`)
-        if let pathRegex = try? NSRegularExpression(pattern: #"(?:~|/[A-Za-z0-9._-]+)(?:/[A-Za-z0-9._-]+)+\.[A-Za-z0-9]{1,8}"#) {
+        do {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             for match in pathRegex.matches(in: text, range: range) {
                 if let r = Range(match.range, in: text) {
                     let raw = String(text[r])
                     let expanded = (raw as NSString).expandingTildeInPath
-                    if FileManager.default.fileExists(atPath: expanded), !seen.contains(expanded) {
+                    if !seen.contains(expanded), FileManager.default.fileExists(atPath: expanded) {
                         seen.insert(expanded)
                         let label = URL(fileURLWithPath: expanded).lastPathComponent
                         results.append(ExtractedFileLink(id: expanded, label: label, path: expanded))
@@ -400,11 +432,54 @@ struct RitaMarkdownView: View {
         return results
     }
 
-    private func parseBlocks(_ input: String) -> [MarkdownBlock] {
-        let lines = input.components(separatedBy: "\n")
-        var blocks: [MarkdownBlock] = []
+}
+
+private struct InlineMarkdown: View, Equatable {
+    let raw: String
+
+    var body: some View {
+        // Replace markdown file links `[Name](file:///...)` with clean bold-styled filename
+        // while interactive chips below provide full `dsh-chat-link-actions`.
+        let cleaned = stripFileSchemeLinks(raw)
+        if let attr = try? AttributedString(
+            markdown: cleaned,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(cleaned)
+    }
+
+    private static let fileLink = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(file://[^)]+\)"#)
+
+    private func stripFileSchemeLinks(_ text: String) -> String {
+        guard text.contains("file://") else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return Self.fileLink.stringByReplacingMatches(in: text, range: range, withTemplate: "`$1`")
+    }
+
+}
+
+// Resume at the last complete block boundary. An unfinished fence or paragraph stays mutable.
+final class MarkdownParser {
+    private var previous = ""
+    private var rendered: [MarkdownBlock] = []
+    private var stableCount = 0
+    private(set) var stableBytes = 0
+
+    func blocks(for input: String) -> [MarkdownBlock] {
+        if input.utf8.elementsEqual(previous.utf8) { return rendered }
+        if !input.utf8.starts(with: previous.utf8) {
+            stableBytes = 0
+            stableCount = 0
+        }
+        previous = input
+        let suffix = String(decoding: input.utf8.dropFirst(stableBytes), as: UTF8.self)
+        let lines = suffix.components(separatedBy: "\n")
+        var blocks = Array(rendered.prefix(stableCount))
+        var offset = stableBytes
         var idx = 0
-        var blockID = 0
+        var blockID = stableCount
         var paragraphBuffer: [String] = []
 
         func flushParagraph() {
@@ -418,6 +493,12 @@ struct RitaMarkdownView: View {
 
         while idx < lines.count {
             let line = lines[idx]
+            let lineStart = offset
+            offset += line.utf8.count + 1
+            if paragraphBuffer.isEmpty {
+                stableBytes = lineStart
+                stableCount = blocks.count
+            }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             // Fenced code block
@@ -427,6 +508,7 @@ struct RitaMarkdownView: View {
                 var codeLines: [String] = []
                 idx += 1
                 while idx < lines.count {
+                    offset += lines[idx].utf8.count + 1
                     if lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
                         idx += 1
                         break
@@ -502,6 +584,7 @@ struct RitaMarkdownView: View {
         }
 
         flushParagraph()
+        rendered = blocks
         return blocks
     }
 }

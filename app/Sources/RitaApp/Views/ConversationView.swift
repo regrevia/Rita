@@ -10,8 +10,11 @@ import RitaProtocol
 struct ConversationView: View {
     @Bindable var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.ritaScale) private var scale
     @FocusState private var composerFocused: Bool
     @State private var showInvitePopover = false
+    @State private var showModels = false
+    @State private var savingMembers = false
     @State private var isLoadingOlderMessages = false
 
     var body: some View {
@@ -49,18 +52,16 @@ struct ConversationView: View {
                             relayStatusStrip(relay)
                         }
 
-                        if let threadID = store.selectedThreadID,
-                           let thread = store.threads.first(where: { $0.id == threadID }),
-                           !store.isDirectBotThread(thread) {
-                            roomParticipantsBar(threadID: threadID)
-                        }
-
                         if store.currentMessages.isEmpty {
-                            emptyState
+                            if groupThreadID == nil, let bot = store.activeBot, !bot.isOnline {
+                                Text(L10n.pick("未就绪，请检查 CLI 安装和登录状态", "Check CLI installation and sign-in"))
+                                    .font(.subheadline)
+                                    .foregroundStyle(RitaPalette.statusError)
+                            }
                         } else {
                             ForEach(store.currentMessages) { message in
                                 let msgAvatar: String? = message.engineID == nil
-                                    ? (store.bots.first(where: { $0.name == message.authorName })?.avatar ?? "sparkles")
+                                    ? (message.authorKey.flatMap { store.agentAvatars[$0] } ?? "sparkles")
                                     : nil
                                 MessageRowView(
                                     message: message,
@@ -81,7 +82,9 @@ struct ConversationView: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("\(store.activeTargetDisplayName) 正在响应")
+                                Text(store.selectedThreadID.map(store.isWaitingForWorkspace) == true
+                                     ? L10n.pick("等待工作区空闲", "Waiting for workspace")
+                                     : L10n.pick("正在回复", "Responding"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -111,8 +114,8 @@ struct ConversationView: View {
                     exhaustedQuotaBanner(quota)
                 }
 
-                if store.composerText.hasPrefix("@") && !store.composerText.contains(" ") {
-                    mentionSuggestionBar
+                if let query = store.mentionQuery {
+                    mentionSuggestionBar(query: query.lowercased())
                 }
 
                 floatingComposer
@@ -121,59 +124,75 @@ struct ConversationView: View {
             .padding(.horizontal, 28)
             .padding(.bottom, 18)
         }
+        .toolbar {
+            if let threadID = groupThreadID {
+                ToolbarItem(placement: .primaryAction) {
+                    roomMembersButton(threadID: threadID)
+                }
+            }
+        }
+        .onChange(of: store.selectedThreadID) {
+            showInvitePopover = false
+            showModels = false
+        }
     }
 
-    private func roomParticipantsBar(threadID: String) -> some View {
+    private var groupThreadID: String? {
+        guard let thread = store.selectedThread, !store.isDirectBotThread(thread) else { return nil }
+        return thread.id
+    }
+
+    private func roomMembersButton(threadID: String) -> some View {
         let members = store.roomMembers(for: threadID)
-        return HStack(spacing: 6) {
-            ForEach(members) { engine in
-                let handle = shortHandle(for: engine)
-                Button {
-                    let prefix = store.composerText.isEmpty || store.composerText.hasSuffix(" ") ? "" : " "
-                    store.composerText += "\(prefix)@\(handle) "
-                    composerFocused = true
-                } label: {
-                    HStack(spacing: 5) {
+        let title = L10n.pick("群聊成员", "Group Members")
+        let names = members.map(\.displayName).joined(separator: L10n.pick("、", ", "))
+        return Button {
+            showInvitePopover.toggle()
+        } label: {
+            HStack(spacing: -6 * scale) {
+                ForEach(members) { engine in
+                    EngineIconView(engine: engine, size: RitaTokens.Icon.md)
+                        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 5 * scale))
+                }
+            }
+            .fixedSize()
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(names)
+        .help(names)
+        .popover(isPresented: $showInvitePopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+            RitaMenuList(width: 220) {
+                HStack {
+                    RitaMenuSectionHeader(title)
+                    Spacer()
+                    RitaIconButton("person.2.badge.plus", help: L10n.pick("全部加入", "Add All")) {
+                        editMembers { await store.ensureRoomMembers(EngineID.allCases, in: threadID) }
+                    }
+                    .padding(.trailing, 8)
+                    .disabled(members.count == EngineID.allCases.count)
+                }
+                ForEach(EngineID.allCases) { engine in
+                    let inRoom = members.contains(engine)
+                    RitaMenuRow(title: engine.displayName, isSelected: inRoom) {
+                        editMembers { await store.toggleRoomMember(engine, in: threadID) }
+                    } leading: {
                         EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
-                        Text(handle)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.primary.opacity(0.055), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("点击在输入框点名 @\(handle)")
-            }
-
-            Button {
-                showInvitePopover.toggle()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .background(Color.primary.opacity(0.05), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .help("拉入或管理群聊 Agent")
-            .popover(isPresented: $showInvitePopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
-                RitaMenuList(width: 220) {
-                    RitaMenuSectionHeader("群聊成员")
-                    ForEach(EngineID.allCases) { engine in
-                        let inRoom = members.contains(engine)
-                        RitaMenuRow(title: engine.displayName, isSelected: inRoom) {
-                            showInvitePopover = false
-                            Task { await store.toggleRoomMember(engine, in: threadID) }
-                        } leading: {
-                            EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
-                        }
-                    }
+                    .accessibilityAddTraits(inRoom ? .isSelected : [])
+                    .disabled(inRoom && members.count == 1)
                 }
             }
+            .disabled(savingMembers)
+        }
+    }
 
-            Spacer()
+    private func editMembers(_ update: @escaping @MainActor () async -> Void) {
+        guard !savingMembers else { return }
+        savingMembers = true
+        Task {
+            defer { savingMembers = false }
+            await update()
         }
     }
 
@@ -187,29 +206,6 @@ struct ConversationView: View {
         }
     }
 
-    private var emptyState: some View {
-        VStack(alignment: .leading, spacing: RitaTokens.Space.sm) {
-            HStack(spacing: RitaTokens.Space.md) {
-                EngineIconView(
-                    engine: store.activeAPIBotID == nil ? store.activeEngineID : nil,
-                    customAvatar: store.activeBot?.avatar,
-                    size: RitaTokens.Icon.lg
-                )
-
-                Text(store.activeTargetDisplayName)
-                    .font(.title.weight(.semibold))
-                    .foregroundStyle(.primary)
-            }
-
-            if let bot = store.activeBot, !bot.isOnline {
-                Text(L10n.pick("未就绪，请检查 CLI 安装和登录状态", "Check CLI installation and sign-in"))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.top, 64)
-    }
-
     private func exhaustedQuotaBanner(_ quota: EngineQuotaInfo) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.circle.fill")
@@ -217,7 +213,7 @@ struct ConversationView: View {
                 .foregroundStyle(RitaPalette.statusError)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("\(quota.engineID.displayName) 额度已用完")
+                Text(L10n.pick("\(quota.engineID.displayName) 额度已用完", "\(quota.engineID.displayName) quota exhausted"))
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
 
@@ -230,58 +226,72 @@ struct ConversationView: View {
 
             Spacer()
 
-            Button("切换引擎") {
-                store.activeAPIBotID = nil
-                store.activeEngineID = .claude
+            let candidates = store.selectedThread.flatMap { thread in
+                store.isDirectBotThread(thread) ? nil : store.roomMembers(for: thread.id)
+            } ?? EngineID.allCases
+            if let alternative = store.availableAlternative(in: candidates) {
+                Button(L10n.pick("切换到 \(shortHandle(for: alternative))", "Switch to \(shortHandle(for: alternative))")) {
+                    store.activeAPIBotID = nil
+                    store.activeEngineID = alternative
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .ritaGlassCapsule(interactive: true)
             }
-            .buttonStyle(.plain)
-            .font(.caption.weight(.medium))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .ritaGlassCapsule(interactive: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .ritaGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), interactive: false, elevated: true)
     }
 
-    private var mentionSuggestionBar: some View {
-        let query = String(store.composerText.dropFirst()).lowercased()
+    @ViewBuilder
+    private func mentionSuggestionBar(query: String) -> some View {
         let matches = store.bots.filter { bot in
             query.isEmpty || bot.name.lowercased().contains(query) || (bot.engineID?.rawValue.contains(query) ?? false)
         }
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+        if !matches.isEmpty {
+            let menu = RitaMenuList(width: 222) {
                 ForEach(matches) { bot in
-                    Button {
-                        if let apiID = bot.apiBotID {
-                            store.activeAPIBotID = apiID
-                        } else if let eng = bot.engineID {
-                            store.activeAPIBotID = nil
-                            store.activeEngineID = eng
-                        }
-                        store.composerText = "@\(bot.name) "
+                    RitaMenuRow(title: bot.name) {
+                        store.insertMention(bot)
                         composerFocused = true
-                    } label: {
-                        HStack(spacing: RitaTokens.Space.xs) {
-                            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.xs)
-                            Text(bot.name)
-                                .font(.caption.weight(.medium))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                    } leading: {
+                        EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
                     }
-                    .buttonStyle(.plain)
-                    .ritaGlassCapsule(interactive: true)
                 }
             }
-            .padding(.horizontal, 2)
+            ViewThatFits(in: .vertical) {
+                menu.fixedSize(horizontal: false, vertical: true)
+                ScrollView { menu }
+            }
+            .frame(width: 222)
+            .frame(maxHeight: 220, alignment: .bottom)
+            .fixedSize(horizontal: false, vertical: true)
+            .ritaGlass(in: RoundedRectangle(cornerRadius: 14), interactive: false, elevated: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private var floatingComposer: some View {
         RitaGlassContainer(spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
+                if let preview = store.queuedPreview, let id = store.selectedThreadID {
+                    HStack(spacing: 8) {
+                        Image(systemName: "text.append")
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel(L10n.pick("下一条", "Next"))
+                        Text(preview).lineLimit(1).truncationMode(.tail)
+                        Spacer()
+                        if !store.isStreaming {
+                            RitaIconButton("arrow.up", help: L10n.pick("发送下一条", "Send next")) { Task { await store.sendNextTurn(in: id) } }
+                                .disabled(store.isSending)
+                        }
+                        RitaIconButton("xmark", help: L10n.pick("取消排队", "Cancel queued message")) { store.cancelNextTurn() }
+                    }
+                    .font(.caption.monospacedDigit())
+                }
                 if let quoted = store.quotedMessage {
                     HStack(spacing: 8) {
                         Rectangle()
@@ -332,7 +342,11 @@ struct ConversationView: View {
 
                     if store.isStreaming {
                         Button {
-                            store.stopStreaming()
+                            if store.currentThreadRelay?.status == .running {
+                                Task { await store.pauseCurrentRelay() }
+                            } else {
+                                store.stopStreaming()
+                            }
                         } label: {
                             Image(systemName: "stop.fill")
                                 .font(.caption.weight(.semibold))
@@ -342,13 +356,15 @@ struct ConversationView: View {
                         .buttonStyle(.plain)
                         .ritaGlass(in: Circle(), interactive: true)
                         .help(L10n.t("composer.stop"))
-                    } else {
-                        let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            && store.pendingAttachments.isEmpty
+                    }
+                    let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && store.pendingAttachments.isEmpty
+                    if store.queuedPreview == nil && (!store.isStreaming || (store.canQueue && !isEmptyInput)) {
+                        let action = store.canQueue ? L10n.pick("排到下一条", "Queue next") : L10n.pick("发送", "Send")
                         Button {
                             Task { await store.sendMessage() }
                         } label: {
-                            Image(systemName: "arrow.up")
+                            Image(systemName: store.canQueue ? "text.append" : "arrow.up")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(
                                     isEmptyInput
@@ -359,7 +375,9 @@ struct ConversationView: View {
                         }
                         .buttonStyle(.plain)
                         .ritaGlass(in: Circle(), interactive: true)
-                        .disabled(isEmptyInput)
+                        .help(action)
+                        .accessibilityLabel(action)
+                        .disabled(isEmptyInput || store.isSending)
                         .keyboardShortcut(.return, modifiers: .command)
                     }
                 }
@@ -380,18 +398,52 @@ struct ConversationView: View {
 
                     // Quick @Mention button (replaces legacy single-chat Agent dropdown)
                     Button {
-                        let prefix = store.composerText.isEmpty || store.composerText.hasSuffix(" ") ? "" : " "
-                        store.composerText += "\(prefix)@"
+                        if store.mentionQuery == nil {
+                            let prefix = store.composerText.last.map { $0.isWhitespace ? "" : " " } ?? ""
+                            store.composerText += prefix + "@"
+                        }
                         composerFocused = true
                     } label: {
-                        Text("@")
+                        Image(systemName: "at")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 26, height: 24)
                     }
                     .buttonStyle(.plain)
                     .ritaGlassCapsule(interactive: true)
+                    .accessibilityLabel(L10n.t("composer.mention_help"))
                     .help(L10n.t("composer.mention_help"))
+
+                    if let thread = store.selectedThread {
+                        let target = store.composerText.contains("@")
+                            ? store.resolveMentionTarget(from: store.composerText).bot ?? store.activeBot
+                            : store.activeBot
+                        let label = L10n.pick("模型", "Model")
+                        Button {
+                            showModels = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(groupThreadID == nil ? (target.flatMap { store.model(threadID: thread.id, botID: $0.id) } ?? label) : label)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down").font(.caption2)
+                            }
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .frame(minWidth: 60, minHeight: 28)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .background(
+                            Capsule()
+                                .fill(Color.primary.opacity(0.045))
+                                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75))
+                        )
+                        .accessibilityLabel(label)
+                        .popover(isPresented: $showModels, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+                            ThreadModelPicker(store: store, threadID: thread.id, initial: target, isGroup: groupThreadID != nil)
+                        }
+                    }
 
                     Spacer()
                 }
@@ -428,25 +480,21 @@ struct ConversationView: View {
                     }
                 }
 
-                Text(L10n.pick("第 \(relay.currentRound) 轮（共 \(relay.maxRounds) 轮上限）", "Round \(relay.currentRound) of \(relay.maxRounds)"))
+                Text(L10n.pick("第 \(relay.currentRound) 轮，共 \(relay.maxRounds) 轮", "Round \(relay.currentRound) of \(relay.maxRounds)"))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
 
                 Spacer(minLength: 8)
 
                 if relay.status == .running {
-                    Button(L10n.pick("暂停", "Pause")) {
+                    RitaIconButton("pause.fill", help: L10n.pick("暂停接力", "Pause relay")) {
                         Task { await store.pauseCurrentRelay() }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 } else {
                     if relay.status == .waitingUser {
-                        Button(L10n.pick("继续", "Resume")) {
+                        RitaIconButton("play.fill", help: L10n.pick("继续接力", "Resume relay")) {
                             Task { await store.resumeCurrentRelay() }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
                     }
                     if relay.worktreePath != nil, relay.branchName != nil {
                         Button(L10n.pick("预检并合回主分支", "Preflight & Merge")) {
@@ -471,14 +519,157 @@ struct ConversationView: View {
 
     private func pickAttachments() {
         let panel = NSOpenPanel()
-        panel.title = "选择图片或文件"
-        panel.prompt = "添加附件"
+        panel.title = L10n.pick("选择图片或文件", "Choose Images or Files")
+        panel.prompt = L10n.pick("添加附件", "Add Attachments")
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK {
             for url in panel.urls {
                 store.attachFile(path: url.path)
+            }
+        }
+    }
+}
+
+private struct ThreadModelPicker: View {
+    let store: AppStore
+    let threadID: String
+    let initial: RitaBotProfile?
+    let isGroup: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedID = ""
+    @State private var choices: [String] = []
+    @State private var loading = false
+    @State private var drafts: [String: String] = [:]
+    @State private var saving = false
+    @State private var failed = false
+
+    private var targets: [RitaBotProfile] {
+        isGroup ? store.bots : [initial].compactMap { $0 }
+    }
+
+    private var selectedBot: RitaBotProfile? {
+        targets.first { $0.id == selectedID } ?? initial ?? targets.first
+    }
+
+    private func value(for bot: RitaBotProfile) -> String {
+        drafts[bot.id] ?? store.modelOverride(threadID: threadID, botID: bot.id) ?? ""
+    }
+
+    private func choose(_ model: String, for bot: RitaBotProfile) {
+        failed = false
+        drafts[bot.id] = model == (store.modelOverride(threadID: threadID, botID: bot.id) ?? "") ? nil : model
+    }
+
+    private func modelRow(_ id: String, title: String, bot: RitaBotProfile) -> some View {
+        Button { choose(id, for: bot) } label: {
+            HStack(spacing: 6) {
+                Text(title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Image(systemName: "checkmark").opacity(value(for: bot) == id ? 1 : 0)
+            }
+            .padding(.horizontal, 6).padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(value(for: bot) == id ? .isSelected : [])
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                if isGroup {
+                    ScrollView {
+                        VStack(spacing: 2) {
+                            ForEach(targets) { bot in
+                                Button { selectedID = bot.id } label: {
+                                    HStack(spacing: 7) {
+                                        EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+                                        Text(bot.name).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 0)
+                                        if drafts[bot.id] != nil {
+                                            Circle().fill(.secondary).frame(width: 5, height: 5)
+                                        }
+                                    }
+                                    .padding(7)
+                                    .background(bot.id == selectedBot?.id ? Color.accentColor.opacity(0.13) : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: 7))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(bot.id == selectedBot?.id ? .isSelected : [])
+                            }
+                        }
+                    }
+                    .frame(width: 176)
+                    Divider()
+                }
+
+                if let bot = selectedBot {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if bot.engineID == .dsh {
+                            Text(L10n.pick("使用本机 DSH 默认模型", "Uses the local DSH default"))
+                                .foregroundStyle(.secondary).padding(6)
+                        } else {
+                            ScrollView {
+                                VStack(spacing: 0) {
+                                    modelRow("", title: store.inheritedModel(threadID: threadID, botID: bot.id)
+                                             .map { L10n.pick("默认（\($0)）", "Default (\($0))") }
+                                             ?? L10n.pick("默认模型", "Default model"), bot: bot)
+                                    ForEach(choices, id: \.self) { id in
+                                        modelRow(id, title: id, bot: bot)
+                                    }
+                                    if loading { ProgressView().controlSize(.small) }
+                                }
+                            }
+                            .id(bot.id)
+                            TextField(L10n.pick("自定义模型 ID", "Custom model ID"), text: Binding(
+                                get: { value(for: bot) },
+                                set: { choose($0, for: bot) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    .frame(width: 254, alignment: .leading)
+                }
+            }
+            .frame(height: 202, alignment: .top)
+            Divider()
+            HStack {
+                Text(L10n.pick("仅当前会话", "This chat only")).foregroundStyle(.secondary)
+                Spacer()
+                Button(L10n.pick("取消", "Cancel")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(L10n.pick("保存", "Save")) {
+                    saving = true
+                    Task {
+                        failed = !(await store.setModels(drafts, threadID: threadID))
+                        saving = false
+                        if !failed { dismiss() }
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(saving || drafts.isEmpty || selectedBot == nil)
+            }
+            if failed {
+                Text(L10n.pick("保存失败，请检查模型 ID 和写入权限", "Check the model ID and write access"))
+                    .font(.caption).foregroundStyle(RitaPalette.statusError)
+            }
+        }
+        .disabled(saving)
+        .font(.callout.monospacedDigit())
+        .frame(width: isGroup ? 451 : 254)
+        .padding(RitaMetrics.popoverPadding)
+        .task(id: selectedBot?.id) {
+            guard let bot = selectedBot else { return }
+            failed = false
+            choices = []
+            loading = bot.engineID != .dsh
+            let ids = await store.modelChoices(for: bot)
+            if !Task.isCancelled {
+                choices = ids
+                loading = false
             }
         }
     }
@@ -497,7 +688,6 @@ private struct MessageRowView: View {
 
     @State private var isHovered = false
     @State private var copied = false
-    @State private var showHandoffPopover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -516,23 +706,12 @@ private struct MessageRowView: View {
         }
         .contentShape(Rectangle())
         .contextMenu {
-            Button("复制内容") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(message.content, forType: .string)
-            }
-            Button("引用回复", action: onQuote)
-            Menu("转交给其他 Bot") {
-                ForEach(EngineID.allCases) { engine in
-                    Button(engine.displayName) {
-                        onHandoff(engine)
-                    }
-                }
-            }
+            messageActions
             Divider()
-            Button("在右侧查看 Diff") {
+            Button(L10n.pick("在右侧查看 Diff", "Show Diff in Inspector")) {
                 onOpenInspector(.diff)
             }
-            Button("在右侧打开浏览器") {
+            Button(L10n.pick("在右侧打开浏览器", "Open Browser in Inspector")) {
                 onOpenInspector(.browser)
             }
         }
@@ -542,6 +721,33 @@ private struct MessageRowView: View {
             } else {
                 withAnimation(.easeInOut(duration: 0.15)) {
                     isHovered = hovering
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var messageActions: some View {
+        Button(L10n.t("composer.copy")) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(message.content, forType: .string)
+            copied = true
+            Task {
+                try? await Task.sleep(for: .seconds(1.2))
+                copied = false
+            }
+        }
+        .disabled(message.content.isEmpty)
+        Button(L10n.t("composer.reply"), action: onQuote)
+        Menu(L10n.t("composer.handoff")) {
+            ForEach(EngineID.allCases) { engine in
+                Button(engine.displayName) { onHandoff(engine) }
+            }
+        }
+        if message.diffInfo != nil {
+            Menu(L10n.pick("审阅改动", "Review Changes")) {
+                ForEach(EngineID.allCases) { engine in
+                    Button(engine.displayName) { onReviewDiff(engine) }
                 }
             }
         }
@@ -606,6 +812,27 @@ private struct MessageRowView: View {
                         .foregroundStyle(.secondary.opacity(0.85))
                 }
 
+                Text(copied ? L10n.pick("已复制", "Copied") : relativeTimeString(from: message.timestamp))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .opacity(isLatest || isHovered || copied ? 1 : 0)
+
+                let more = L10n.pick("更多操作", "More Actions")
+                Menu {
+                    messageActions
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 24, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel(more)
+                .help(more)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+
                 Spacer()
             }
 
@@ -630,7 +857,7 @@ private struct MessageRowView: View {
             // Antigravity-style inline turn diff pill + one-click checkpoint rollback
             if let diff = message.diffInfo {
                 HStack(spacing: 10) {
-                    Text("\(diff.filesChanged) 个文件变更")
+                    Text(L10n.pick("\(diff.filesChanged) 个文件变更", "Files changed: \(diff.filesChanged)"))
                         .font(.caption.weight(.medium).monospacedDigit())
                         .foregroundStyle(.primary)
 
@@ -686,67 +913,6 @@ private struct MessageRowView: View {
                         .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
                 )
             }
-
-            // Antigravity-style subtle bottom action bar with relative timestamp
-            HStack(spacing: 12) {
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(message.content, forType: .string)
-                    copied = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.2))
-                        copied = false
-                    }
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.borderless)
-                .help(L10n.t("composer.copy"))
-
-                Button(action: onQuote) {
-                    Image(systemName: "quote.opening")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.borderless)
-                .help(L10n.t("composer.reply"))
-
-                Button {
-                    showHandoffPopover.toggle()
-                } label: {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.caption)
-                        .foregroundStyle(showHandoffPopover ? .primary : .secondary)
-                }
-                .buttonStyle(.borderless)
-                .help(L10n.t("composer.handoff"))
-                .popover(isPresented: $showHandoffPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
-                    RitaMenuList(width: 220) {
-                        RitaMenuSectionHeader(message.diffInfo != nil ? L10n.pick("请其他 Agent 审阅改动", "Ask another Agent to review") : L10n.pick("转交给", "Handoff to"))
-                        ForEach(EngineID.allCases) { engine in
-                            RitaMenuRow(title: engine.displayName) {
-                                showHandoffPopover = false
-                                if message.diffInfo != nil {
-                                    onReviewDiff(engine)
-                                } else {
-                                    onHandoff(engine)
-                                }
-                            } leading: {
-                                EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
-                            }
-                        }
-                    }
-                }
-
-                Text(relativeTimeString(from: message.timestamp))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary.opacity(0.75))
-            }
-            .padding(.top, 2)
-            .opacity((isHovered || showHandoffPopover || isLatest) ? 1 : 0)
-            .allowsHitTesting(isHovered || showHandoffPopover || isLatest)
         }
     }
 

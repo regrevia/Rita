@@ -1,21 +1,21 @@
 import SwiftUI
 import RitaProtocol
+import RitaRuntime
 
-/// Subtraction-first Quota Popover with uniform `RitaMetrics` sizing and right-side hover breakdown:
-/// - Left column: fixed-height list of all online engines & custom API Agents (never shifts or clips).
-/// - Right column: appears smoothly to the right when hovering an engine with grouped quota details
-///   (e.g. Antigravity's Gemini + Claude/GPT windows, or Codex's weekly/5h windows).
 struct QuotaPopoverView: View {
     @Bindable var store: AppStore
+    @State private var locked = false
+    @State private var showSources = false
+    @State private var showCredits = false
+    @State private var credits = ""
     @State private var hoveredEngineID: EngineID?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var onlineEngines: [EngineRecord] {
         store.engines.filter { $0.status == .ready }
     }
 
     private var activeDetailQuota: EngineQuotaInfo? {
-        guard let hoveredEngineID,
+        guard let hoveredEngineID, store.providerBalances["engine:\(hoveredEngineID.rawValue)"] == nil,
               let quota = store.liveQuotas.first(where: { $0.engineID == hoveredEngineID }),
               !quota.groups.isEmpty else {
             return nil
@@ -32,7 +32,35 @@ struct QuotaPopoverView: View {
                         .font(.headline)
                     Spacer()
                     Button {
-                        Task { await store.probeEngines() }
+                        showSources = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .buttonStyle(.borderless)
+                    .popover(isPresented: $showSources) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(L10n.pick("额度来源", "Usage sources")).font(.headline)
+                            Text(L10n.pick("在 sources.json 中为每个 Agent 指定插件或本地快照，保存后刷新用量。", "Map each agent to a plugin or local snapshot in sources.json, then refresh usage."))
+                            Text(L10n.pick("WorkBuddy 示例", "WorkBuddy example")).font(.subheadline.weight(.medium))
+                            Text("engine-workbuddy.json").font(.caption.monospaced())
+                            Text(#"{ "credits": 120 }"#).font(.caption.monospacedDigit()).textSelection(.enabled)
+                            Button(L10n.pick("打开配置文件夹", "Open Configuration Folder")) {
+                                showSources = false
+                                Task { await store.openUsageFolder() }
+                            }
+                        }
+                        .frame(width: 250, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(RitaMetrics.popoverPadding)
+                    }
+                    .accessibilityLabel(L10n.pick("额度来源", "Usage sources"))
+                    Button {
+                        Task {
+                            await store.loadPlugins()
+                            locked = false
+                            await store.refreshBalances(force: true)
+                            await store.probeEngines()
+                        }
                     } label: {
                         if store.isProbingEngines {
                             ProgressView()
@@ -57,11 +85,9 @@ struct QuotaPopoverView: View {
                         }
 
                         ForEach(store.apiBots) { bot in
+                            let usage = store.providerBalances["api:\(bot.id)"]
                             HStack(spacing: 10) {
-                                Circle()
-                                    .fill(RitaPalette.statusReady)
-                                    .frame(width: 7, height: 7)
-                                    .frame(width: RitaMetrics.indicatorColumnWidth, height: RitaMetrics.indicatorColumnWidth)
+                                if let usage { usageRing(usage) } else { unavailableIndicator(nil) }
 
                                 EngineIconView(
                                     engine: nil,
@@ -75,18 +101,16 @@ struct QuotaPopoverView: View {
                                     .lineLimit(1)
 
                                 Spacer()
-
-                                Text(L10n.t("quota.connected"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                if let usage { balance(usage) }
                             }
                             .padding(.horizontal, 8)
                             .frame(minHeight: RitaMetrics.rowMinHeight + 4)
+                            .onHover { if $0 && !locked { hoveredEngineID = nil } }
                         }
                     }
                 }
 
-                if let err = store.lastErrorMessage {
+                if let err = store.usageError ?? store.lastErrorMessage {
                     Divider()
                     Text(err)
                         .font(.caption)
@@ -102,29 +126,61 @@ struct QuotaPopoverView: View {
                     .opacity(0.45)
                     .padding(.vertical, 10)
 
-                detailPanel(for: quota)
-                    .frame(width: 268)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .leading)))
+                // Let the list alone set the popover height, even for long breakdowns.
+                ScrollView {
+                    detailPanel(for: quota)
+                }
+                .frame(width: 268)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: activeDetailQuota?.engineID)
+        .fixedSize()
+        .task { await store.refreshBalances() }
+        .transaction(value: hoveredEngineID) { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+    }
+
+    private func unavailableIndicator(_ engine: EngineRecord?) -> some View {
+        let supported = engine?.id == .antigravity ||
+            (engine?.id == .codex && engine?.codexChannelMode != .customRelay)
+        let hint: String
+        if engine?.id == .workbuddy {
+            hint = L10n.pick("在 WorkBuddy 设置的「套餐与积分」中查看余额",
+                             "Check Plan and Credits in WorkBuddy settings. This CLI does not report the balance.")
+        } else if engine?.id == .claude {
+            hint = L10n.pick("等待 Claude 返回订阅额度", "Waiting for Claude to report subscription usage")
+        } else if supported {
+            hint = store.isProbingEngines
+                ? L10n.pick("正在查询额度", "Checking usage")
+                : L10n.pick("暂未获取额度，点击刷新重试", "Usage unavailable. Refresh to retry.")
+        } else {
+            hint = L10n.pick("当前渠道暂不支持查询额度", "Usage queries are unavailable for this provider.")
+        }
+        return Circle()
+            .strokeBorder(.quaternary, lineWidth: RitaTokens.Ring.stroke)
+            .frame(width: RitaMetrics.ringMD, height: RitaMetrics.ringMD)
+            .frame(width: RitaMetrics.indicatorColumnWidth, height: RitaMetrics.indicatorColumnWidth)
+            .accessibilityElement()
+            .accessibilityLabel(hint)
+            .help(hint)
     }
 
     @ViewBuilder
     private func engineRow(_ engine: EngineRecord) -> some View {
-        let quota = store.liveQuotas.first(where: { $0.engineID == engine.id })
+        let usage = store.providerBalances["engine:\(engine.id.rawValue)"]
+        let quota = usage == nil ? store.liveQuotas.first(where: { $0.engineID == engine.id }) : nil
         let hasDetails = !(quota?.groups.isEmpty ?? true)
         let isSelected = hoveredEngineID == engine.id && hasDetails
 
         HStack(spacing: 10) {
-            if let quota {
+            if let usage {
+                usageRing(usage)
+            } else if let quota {
                 miniRing(ratio: quota.remainingRatio, size: RitaMetrics.ringMD)
                     .frame(width: RitaMetrics.indicatorColumnWidth, height: RitaMetrics.indicatorColumnWidth)
             } else {
-                Circle()
-                    .fill(RitaPalette.statusReady)
-                    .frame(width: 7, height: 7)
-                    .frame(width: RitaMetrics.indicatorColumnWidth, height: RitaMetrics.indicatorColumnWidth)
+                unavailableIndicator(engine)
             }
 
             EngineIconView(engine: engine.id, size: RitaMetrics.iconMD)
@@ -152,15 +208,23 @@ struct QuotaPopoverView: View {
                         .foregroundStyle(quota.isExhausted ? RitaPalette.statusError : .primary)
 
                     if hasDetails {
-                        Image(systemName: "chevron.right")
+                        Image(systemName: locked && isSelected ? "pin.fill" : "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary.opacity(isSelected ? 0.9 : 0.45))
                     }
                 }
-            } else {
-                Text(L10n.t("quota.official_online"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            } else if engine.id == .workbuddy, usage == nil || usage?.source == "manual" {
+                Button {
+                    credits = usage?.source == "manual" ? usage?.remaining.formatted(.number.grouping(.never)) ?? "" : ""
+                    showCredits = true
+                } label: {
+                    if let usage { balance(usage) }
+                    else { Text(L10n.pick("积分", "Credits")).font(.caption) }
+                }
+                .buttonStyle(.borderless)
+                .popover(isPresented: $showCredits) { creditsEditor }
+            } else if let usage {
+                balance(usage)
             }
         }
         .padding(.horizontal, 8)
@@ -172,7 +236,7 @@ struct QuotaPopoverView: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering in
-            guard hovering else { return }
+            guard hovering, !locked else { return }
             if hasDetails {
                 hoveredEngineID = engine.id
             } else {
@@ -181,9 +245,56 @@ struct QuotaPopoverView: View {
         }
         .onTapGesture {
             if hasDetails {
-                hoveredEngineID = (hoveredEngineID == engine.id) ? nil : engine.id
+                locked = !(locked && hoveredEngineID == engine.id)
+                hoveredEngineID = engine.id
+            } else {
+                locked = false
+                hoveredEngineID = nil
             }
         }
+    }
+
+    private func usageRing(_ usage: ProviderUsage) -> some View {
+        Group {
+            if let ratio = usage.ratio {
+                miniRing(ratio: ratio, size: RitaMetrics.ringMD)
+            } else {
+                Circle().strokeBorder(.quaternary, lineWidth: RitaTokens.Ring.stroke)
+                    .frame(width: RitaMetrics.ringMD, height: RitaMetrics.ringMD)
+            }
+        }
+        .frame(width: RitaMetrics.indicatorColumnWidth, height: RitaMetrics.indicatorColumnWidth)
+    }
+
+    private func balance(_ usage: ProviderUsage) -> some View {
+        let manual = usage.source == "manual"
+        let source = manual ? L10n.pick("手动记录", "Manual") : usage.source
+        return HStack(spacing: 3) {
+            if manual { Image(systemName: "pencil").accessibilityLabel(source) }
+            Text(usage.remaining.formatted(.number.precision(.fractionLength(0...4))) + usage.unit)
+        }
+        .font(.subheadline.monospacedDigit())
+        .foregroundStyle(usage.remaining == 0 ? RitaPalette.statusError : .primary)
+        .help(source + "  " + usage.date.formatted())
+    }
+
+    private var creditsEditor: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.pick("手动记录剩余积分", "Record remaining credits")).font(.headline)
+            TextField(L10n.pick("留空清除", "Leave blank to clear"), text: $credits)
+            HStack {
+                Link(L10n.pick("官方查询说明", "Check balance"), destination: URL(string: "https://www.codebuddy.cn/docs/workbuddy/Usage")!)
+                Spacer()
+                let value = try? Double(credits, format: .number, lenient: false)
+                Button(L10n.pick("保存", "Save")) {
+                    Task { await store.recordCredits(value) }
+                    showCredits = false
+                }
+                .disabled(!credits.isEmpty && value.map { $0 >= 0 && $0.isFinite } != true)
+            }
+        }
+        .padding(RitaMetrics.popoverPadding)
+        .frame(width: 240)
     }
 
     private func detailPanel(for quota: EngineQuotaInfo) -> some View {
@@ -244,15 +355,16 @@ struct QuotaPopoverView: View {
             Circle()
                 .stroke(
                     exhausted ? RitaPalette.statusError.opacity(0.32) : Color.primary.opacity(0.12),
-                    lineWidth: 2.5
+                    lineWidth: RitaTokens.Ring.stroke
                 )
             if !exhausted {
                 Circle()
                     .trim(from: 0, to: clamped)
-                    .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .stroke(color, style: StrokeStyle(lineWidth: RitaTokens.Ring.stroke, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
         }
+        .padding(RitaTokens.Ring.stroke / 2)
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }

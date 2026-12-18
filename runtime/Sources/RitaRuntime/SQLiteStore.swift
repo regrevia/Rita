@@ -501,7 +501,7 @@ public actor SQLiteStore {
 
     // MARK: - Threads
 
-    public func createThread(_ thread: ThreadRecord, actor: String = "human") throws -> ThreadRecord {
+    public func createThread(_ thread: ThreadRecord, actor: String = "human", members: [EngineID] = []) throws -> ThreadRecord {
         return try withDirectWriteTransaction { db, shouldBump in
             // Auto-seed unprobed engine placeholder in `agents` so createThread never hits a raw FK error
             if let eng = thread.engineID {
@@ -541,7 +541,13 @@ public actor SQLiteStore {
                 throw SQLiteStoreError.stepFailed(lastError(db))
             }
             if shouldBump {
-                try bumpRevisionLocked(db, actor: actor, action: "create_thread", fields: ["threads.\(thread.id)"])
+                var fields = ["threads.\(thread.id)"]
+                if !members.isEmpty { fields.append("thread_participants") }
+                try bumpRevisionLocked(db, actor: actor, action: "create_thread", fields: fields) { payload in
+                    if !members.isEmpty {
+                        payload.threadParticipants[thread.id] = members.map(\.rawValue).sorted()
+                    }
+                }
             }
             return thread
         }
@@ -1013,6 +1019,12 @@ public actor SQLiteStore {
         return message
     }
 
+    private static let messageQuery = """
+    SELECT m.id, m.thread_id, m.role, m.content, m.reply_to_id, m.run_id, m.created_at,
+           CASE r.target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || r.target_id
+    FROM messages m LEFT JOIN runs r ON r.id = m.run_id AND r.thread_id = m.thread_id AND m.role = 'assistant'
+    """
+
     /// Reads the most recent messages without decoding the entire thread.
     /// `before` is an exclusive, stable cursor over `(created_at, id)`.
     public func listMessagePage(
@@ -1024,14 +1036,13 @@ public actor SQLiteStore {
         let pageSize = max(1, min(1000, limit))
         let predicate: String
         if before == nil {
-            predicate = "thread_id = ?"
+            predicate = "m.thread_id = ?"
         } else {
-            predicate = "thread_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))"
+            predicate = "m.thread_id = ? AND (created_at < ? OR (created_at = ? AND m.id < ?))"
         }
         let sql = """
-        SELECT id, thread_id, role, content, reply_to_id, run_id, created_at
-        FROM messages WHERE \(predicate)
-        ORDER BY created_at DESC, id DESC LIMIT ?;
+        \(Self.messageQuery) WHERE \(predicate)
+        ORDER BY m.created_at DESC, m.id DESC LIMIT ?;
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -1069,6 +1080,7 @@ public actor SQLiteStore {
                 content: content,
                 replyToID: columnText(stmt, 4),
                 runID: columnText(stmt, 5),
+                authorKey: columnText(stmt, 7),
                 createdAt: parseDate(createdAt)
             ))
         }
@@ -1082,8 +1094,7 @@ public actor SQLiteStore {
     public func listMessages(threadID: String) throws -> [MessageRecord] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
-        SELECT id, thread_id, role, content, reply_to_id, run_id, created_at
-        FROM messages WHERE thread_id = ? ORDER BY created_at ASC, id ASC;
+        \(Self.messageQuery) WHERE m.thread_id = ? ORDER BY m.created_at ASC, m.id ASC;
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -1113,6 +1124,7 @@ public actor SQLiteStore {
                 content: content,
                 replyToID: columnText(stmt, 4),
                 runID: columnText(stmt, 5),
+                authorKey: columnText(stmt, 7),
                 createdAt: parseDate(createdAt)
             ))
         }
@@ -1630,8 +1642,12 @@ public actor SQLiteStore {
 
     /// P1/P2/P5 + Q1: Advances `workspace_state.revision` atomically inside an active `BEGIN IMMEDIATE` transaction,
     /// recording the true `actor` (never hardcoding `"human"` for agent-initiated worker writes!).
-    private func bumpRevisionLocked(_ db: OpaquePointer, actor: String, action: String, fields: [String]) throws {
-        let row = try readOrSeedWorkspaceRow(db)
+    private func bumpRevisionLocked(
+        _ db: OpaquePointer, actor: String, action: String, fields: [String],
+        mutate: (inout WorkspaceStatePayload) -> Void = { _ in }
+    ) throws {
+        var row = try readOrSeedWorkspaceRow(db)
+        mutate(&row.payload)
         let nextRev = row.revision + 1
         let nextLease = effectiveLeaseAfterWrite(actor: actor, existing: row.lease)
         try writeWorkspaceRow(db, revision: nextRev, payload: row.payload, undoStack: row.undoStack, lease: nextLease)
@@ -1849,6 +1865,10 @@ public actor SQLiteStore {
                 guard exists else {
                     throw WorkspaceStateError.notFound(kind: kind, id: id)
                 }
+                for thread in try listThreads(projectID: id) {
+                    row.payload.threadParticipants.removeValue(forKey: thread.id)
+                    row.payload.projectModels = row.payload.projectModels.filter { !$0.key.hasPrefix("thread:\(thread.id)::") }
+                }
                 try deleteProject(id: id)
                 row.payload.collapsedProjectIDs.removeAll { $0 == id }
             } else {
@@ -1859,6 +1879,7 @@ public actor SQLiteStore {
                 try deleteThread(id: id)
                 row.payload.pinnedThreadIDs.removeAll { $0 == id }
                 row.payload.threadParticipants.removeValue(forKey: id)
+                row.payload.projectModels = row.payload.projectModels.filter { !$0.key.hasPrefix("thread:\(id)::") }
             }
             let newRev = row.revision + 1
             let nextLease = effectiveLeaseAfterWrite(actor: actor, existing: row.lease)
@@ -2629,6 +2650,37 @@ public actor SQLiteStore {
         return decodeRelayRow(stmt)
     }
 
+    public func latestRelayRuns() throws -> [String: RelayRunRecord] {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        SELECT id, thread_id, project_id, goal, participants_json, status,
+               current_round, max_rounds, active_participant_key, worktree_path, branch_name,
+               generation, progress_hash, no_progress_streak, last_handoff_reason, stop_reason,
+               heartbeat_at, round_deadline_at, created_at, updated_at
+        FROM relay_runs
+        WHERE rowid IN (
+            SELECT rowid FROM (
+                SELECT rowid, row_number() OVER (PARTITION BY thread_id ORDER BY updated_at DESC, rowid DESC) AS position
+                FROM relay_runs
+            ) WHERE position = 1
+        );
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        var runs: [String: RelayRunRecord] = [:]
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_DONE: return runs
+            case SQLITE_ROW:
+                if let run = decodeRelayRow(stmt) { runs[run.threadID] = run }
+            default: throw SQLiteStoreError.stepFailed(lastError(db))
+            }
+        }
+    }
+
     public func getLatestRelayRun(threadID: String) throws -> RelayRunRecord? {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
@@ -2638,7 +2690,7 @@ public actor SQLiteStore {
                heartbeat_at, round_deadline_at, created_at, updated_at
         FROM relay_runs
         WHERE thread_id = ?
-        ORDER BY updated_at DESC
+        ORDER BY updated_at DESC, rowid DESC
         LIMIT 1;
         """
         var stmt: OpaquePointer?

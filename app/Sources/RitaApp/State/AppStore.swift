@@ -42,6 +42,7 @@ struct PrototypeMessage: Identifiable, Equatable {
     let id: String
     let role: MessageRole
     let authorName: String
+    let authorKey: String?
     let engineID: EngineID?
     var content: String
     let codeSnippet: String?
@@ -57,6 +58,7 @@ struct PrototypeMessage: Identifiable, Equatable {
         id: String = UUID().uuidString,
         role: MessageRole,
         authorName: String,
+        authorKey: String? = nil,
         engineID: EngineID? = nil,
         content: String,
         codeSnippet: String? = nil,
@@ -71,6 +73,7 @@ struct PrototypeMessage: Identifiable, Equatable {
         self.id = id
         self.role = role
         self.authorName = authorName
+        self.authorKey = authorKey
         self.engineID = engineID
         self.content = content
         self.codeSnippet = codeSnippet
@@ -188,6 +191,7 @@ enum BrowserMode: String, CaseIterable, Identifiable {
 
 private struct ParallelMentionWorkItem: Sendable {
     let engine: EngineID
+    let model: String?
     let runID: String
     let messageID: String
 }
@@ -216,6 +220,51 @@ final class AppStore {
     var threads: [ThreadRecord] = []
     var engines: [EngineRecord] = []
     var apiBots: [APIBotRecord] = []
+    var providerBalances: [String: ProviderUsage] = [:]
+    var usageError: String?
+    private var refreshingBalances = false
+    private var balanceRefreshPending = false
+    private var balancesUpdated: ContinuousClock.Instant?
+
+    func refreshBalances(force: Bool = false) async {
+        guard let core = runtimeCore else { return }
+        if refreshingBalances {
+            if force { balanceRefreshPending = true }
+            return
+        }
+        if !force, let balancesUpdated, balancesUpdated.duration(to: .now) < .seconds(30) { return }
+        refreshingBalances = true
+        defer { refreshingBalances = false }
+        repeat {
+            balanceRefreshPending = false
+            do {
+                providerBalances = try await core.providerUsage()
+                balancesUpdated = .now
+                usageError = nil
+            } catch {
+                balancesUpdated = nil
+                providerBalances = [:]
+                usageError = L10n.pick("请检查额度配置 sources.json", "Check usage sources.json")
+            }
+        } while balanceRefreshPending
+    }
+
+    func openUsageFolder() async {
+        guard let core = runtimeCore else { return }
+        do {
+            let folder = try await core.usageDirectory()
+            NSWorkspace.shared.open(folder)
+        } catch { usageError = error.localizedDescription }
+    }
+
+    func recordCredits(_ credits: Double?) async {
+        guard let core = runtimeCore else { return }
+        do {
+            try await core.recordWorkBuddyCredits(credits)
+            await refreshBalances(force: true)
+        } catch { usageError = error.localizedDescription }
+    }
+
     var liveQuotas: [EngineQuotaInfo] = []
     var discoveredPlugins: [DiscoveredPlugin] = []
     var pluginConflicts: [PluginConflict] = []
@@ -237,7 +286,25 @@ final class AppStore {
     var health: HealthResponse?
 
     var selectedProjectID: String?
-    var selectedThreadID: String?
+    private struct ComposerDraft {
+        let text: String
+        let quote: PrototypeMessage?
+        let attachments: [MessageAttachment]
+    }
+    @ObservationIgnored private var drafts: [String: ComposerDraft] = [:]
+    var selectedThreadID: String? {
+        didSet {
+            guard oldValue != selectedThreadID else { return }
+            if let id = oldValue, !composerText.isEmpty || quotedMessage != nil || !pendingAttachments.isEmpty,
+               threads.contains(where: { $0.id == id }) {
+                drafts[id] = ComposerDraft(text: composerText, quote: quotedMessage, attachments: pendingAttachments)
+            }
+            let draft = selectedThreadID.flatMap { drafts.removeValue(forKey: $0) }
+            composerText = draft?.text ?? ""
+            quotedMessage = draft?.quote
+            pendingAttachments = draft?.attachments ?? []
+        }
+    }
     var sidebarSelection: SidebarSelection?
     var activeEngineID: EngineID = .codex
     var activeAPIBotID: String?
@@ -248,8 +315,47 @@ final class AppStore {
     var pendingAttachments: [MessageAttachment] = []
 
     var isProbingEngines = false
-    var isStreaming = false
-    var runningThreadIDs: Set<String> = []
+    var isStreaming: Bool {
+        guard let id = selectedThreadID, let stream = streams[id] else { return false }
+        return !stream.task.isCancelled
+    }
+    var runningThreadIDs: Set<String> { Set(streams.keys) }
+    func isRunning(_ threadID: String) -> Bool { streams[threadID] != nil }
+    private struct NextTurn {
+        let preview: String
+        let send: @MainActor () async -> Bool
+    }
+    private var nextTurns: [String: NextTurn] = [:]
+    var canQueue: Bool {
+        guard let id = selectedThreadID else { return false }
+        return streams[id]?.single == true && isStreaming
+    }
+    var queuedPreview: String? { selectedThreadID.flatMap { nextTurns[$0]?.preview } }
+
+    func cancelNextTurn() {
+        if let id = selectedThreadID { nextTurns[id] = nil }
+    }
+
+    func sendNextTurn(in id: String) async {
+        guard !preparingTurns.contains(id), streams[id] == nil,
+              let turn = nextTurns.removeValue(forKey: id),
+              threads.contains(where: { $0.id == id }) else { return }
+        preparingTurns.insert(id)
+        defer { preparingTurns.remove(id) }
+        if !(await turn.send()) { nextTurns[id] = turn }
+    }
+
+    private var waitingRuns: [String: String] = [:]
+    func isWaitingForWorkspace(_ threadID: String) -> Bool {
+        waitingRuns.values.contains(threadID)
+    }
+
+    private func workspaceStatus(_ threadID: String, runID: String) -> @Sendable (Bool) async -> Void {
+        { @MainActor [weak self] waiting in
+            self?.waitingRuns[runID] = waiting ? threadID : nil
+        }
+    }
+
     var unreadThreadIDs: Set<String> = []
     var isUnlagging = false
     var uiGeneration: Int = 0
@@ -264,7 +370,12 @@ final class AppStore {
     }
     var lastErrorMessage: String?
 
-    private var activeStreamTask: Task<Void, Never>?
+    private var streams: [String: (id: UUID, task: Task<Void, Never>, single: Bool)] = [:]
+    private var preparingTurns: Set<String> = []
+    var isSending: Bool {
+        guard let id = selectedThreadID else { return false }
+        return preparingTurns.contains(id) || streams[id]?.task.isCancelled == true
+    }
 
     // UI popover, inspector, palette & sheet state
     var showQuotaPopover = false
@@ -346,10 +457,6 @@ final class AppStore {
         return false
     }
 
-    var readyEngineCount: Int {
-        engines.filter { $0.status == .ready }.count
-    }
-
     func adjustZoom(delta: CGFloat) {
         let next = max(0.85, min(1.50, ((uiScale + delta) * 100).rounded() / 100))
         setZoom(next)
@@ -416,53 +523,59 @@ final class AppStore {
         return "engine:\(activeEngineID.rawValue)"
     }
 
-    private var activeProjectModelKey: String {
-        let pid = selectedProjectID ?? "default"
-        return "\(pid)::\(activeBotID)"
+    func modelOverride(threadID: String, botID: String) -> String? {
+        projectModels["thread:\(threadID)::\(botID)"]
     }
 
-    /// Project-scoped model preference for the currently active Agent or API provider.
-    var activeModel: String? {
-        if let saved = projectModels[activeProjectModelKey], !saved.isEmpty {
-            return saved
+    func model(threadID: String, botID: String) -> String? {
+        guard botID != "engine:dsh" else { return nil }
+        if let saved = modelOverride(threadID: threadID, botID: botID) { return saved }
+        return inheritedModel(threadID: threadID, botID: botID)
+    }
+
+    func inheritedModel(threadID: String, botID: String) -> String? {
+        if let project = threads.first(where: { $0.id == threadID })?.projectID,
+           let legacy = projectModels["\(project)::\(botID)"], !legacy.isEmpty { return legacy }
+        return apiBots.first { "api:\($0.id)" == botID }?.defaultModel
+    }
+
+    private var modelCatalogs: [EngineID: [String]] = [:]
+
+    func modelChoices(for bot: RitaBotProfile) async -> [String] {
+        guard let engine = bot.engineID else {
+            return apiBots.first { $0.id == bot.apiBotID }?.defaultModel.map { [$0] } ?? []
         }
-        if let botID = activeAPIBotID, let bot = apiBots.first(where: { $0.id == botID }) {
-            return bot.defaultModel
+        guard engine != .dsh else { return [] }
+        if engine == .antigravity || engine == .workbuddy {
+            if let cached = modelCatalogs[engine] { return cached }
+            let ids = await runtimeCore?.prober.availableModelIDs(for: engine) ?? []
+            if !ids.isEmpty { modelCatalogs[engine] = ids }
+            return ids
         }
-        return nil
+        var choices = engines.first { $0.id == engine }?.discoveredModels.map(\.id) ?? []
+        if engine == .claude { choices += ["sonnet", "opus", "haiku"] }
+        var seen = Set<String>()
+        return choices.filter { seen.insert($0).inserted && !EngineProber.isPlaceholderModel($0) }
     }
 
-    var discoveredDefaultModelForActiveTarget: String? {
-        if let botID = activeAPIBotID, let bot = apiBots.first(where: { $0.id == botID }) {
-            return bot.defaultModel
-        }
-        return engines.first(where: { $0.id == activeEngineID })?.discoveredDefaultModel
-    }
-
-    var discoveredModelsForActiveTarget: [DiscoveredEngineModel] {
-        if let botID = activeAPIBotID, let bot = apiBots.first(where: { $0.id == botID }) {
-            return [bot.defaultModel].compactMap { $0 }.map { DiscoveredEngineModel(id: $0) }
-        }
-        return engines.first(where: { $0.id == activeEngineID })?.discoveredModels ?? []
-    }
-
-    var presetModelsForActiveTarget: [String] {
-        discoveredModelsForActiveTarget.map(\.id)
-    }
-
-    func setActiveModel(_ model: String?) async {
-        let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let key = activeProjectModelKey
+    func setModels(_ drafts: [String: String], threadID: String) async -> Bool {
+        guard threads.contains(where: { $0.id == threadID }), !drafts.isEmpty else { return false }
+        let changes = drafts.mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard changes.allSatisfy({ id, value in
+            id != "engine:dsh" && value.count <= 200 && !value.hasPrefix("-") &&
+                !value.contains(where: \.isNewline) && !EngineProber.isPlaceholderModel(value)
+        }) else { return false }
         let ok = await mutateUIState(changedFields: ["project_models"]) { payload in
-            if trimmed.isEmpty {
-                payload.projectModels.removeValue(forKey: key)
-            } else {
-                payload.projectModels[key] = trimmed
+            for (id, value) in changes {
+                payload.projectModels["thread:\(threadID)::\(id)"] = value.isEmpty ? nil : value
             }
         }
         if ok {
-            if trimmed.isEmpty { projectModels.removeValue(forKey: key) } else { projectModels[key] = trimmed }
+            for (id, value) in changes {
+                projectModels["thread:\(threadID)::\(id)"] = value.isEmpty ? nil : value
+            }
         }
+        return ok
     }
 
     /// Returns true if a thread is a standalone direct chat belonging to an Agent under `Agents`
@@ -474,6 +587,8 @@ final class AppStore {
         if thread.worktreePath == "__direct_bot__" {
             return true
         }
+        // Only legacy rooms lack an explicit roster and need title-based matching.
+        if threadParticipants[thread.id] != nil { return false }
         var botNames = Set(bots.map(\.name))
         for eng in EngineID.allCases { botNames.insert(eng.displayName) }
         return botNames.contains(thread.title)
@@ -516,9 +631,6 @@ final class AppStore {
         case .thread(let threadID):
             selectedThreadID = threadID
             unreadThreadIDs.remove(threadID)
-            if messagesByThread[threadID] == nil {
-                await reloadThreadMessages(threadID: threadID)
-            }
             if let thread = threads.first(where: { $0.id == threadID }) {
                 if !isDirectBotThread(thread) {
                     selectedProjectID = thread.projectID
@@ -528,7 +640,11 @@ final class AppStore {
                 } else if let eng = thread.engineID {
                     activeAPIBotID = nil
                     activeEngineID = eng
+                    if !isDirectBotThread(thread) { selectRemainingMember(in: threadID) }
                 }
+            }
+            if messagesByThread[threadID] == nil {
+                await reloadThreadMessages(threadID: threadID)
             }
         case .pluginView, .marketplace, .automation:
             break
@@ -627,18 +743,33 @@ final class AppStore {
         }
     }
 
-    /// Resolves leading `@BotName` mention in composer text to route a group message to that Bot.
+    var mentionQuery: String? {
+        let token = composerText.suffix(64).reversed().prefix { !$0.isWhitespace }.reversed()
+        guard token.first == "@", token.count < 64 else { return nil }
+        return String(token.dropFirst())
+    }
+
+    func insertMention(_ bot: RitaBotProfile) {
+        guard let query = mentionQuery else { return }
+        composerText.removeLast(query.count)
+        composerText += bot.name + " "
+    }
+
+    /// Keep inline mentions in the prompt and strip only a leading recipient.
     func resolveMentionTarget(from text: String) -> (bot: RitaBotProfile?, cleanedPrompt: String) {
+        guard text.contains("@") else { return (nil, text.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("@") else { return (nil, trimmed) }
-        let afterAt = String(trimmed.dropFirst())
-        for bot in bots {
-            let candidateNames = [bot.name, bot.engineID?.rawValue].compactMap { $0 }
-            for name in candidateNames {
-                if afterAt.lowercased().hasPrefix(name.lowercased()) {
-                    let remainder = String(afterAt.dropFirst(name.count))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    return (bot, remainder.isEmpty ? trimmed : remainder)
+        let candidates = bots
+        for index in trimmed.indices where trimmed[index] == "@" {
+            guard index == trimmed.startIndex || trimmed[trimmed.index(before: index)].isWhitespace else { continue }
+            let tail = trimmed[trimmed.index(after: index)...]
+            for bot in candidates {
+                for name in [bot.name, bot.engineID?.rawValue].compactMap({ $0 }) where !name.isEmpty {
+                    guard tail.prefix(name.count).caseInsensitiveCompare(name) == .orderedSame else { continue }
+                    let rest = tail.dropFirst(name.count)
+                    guard rest.first.map({ $0.isWhitespace || "，。,:：!?！？".contains($0) }) ?? true else { continue }
+                    let prompt = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (bot, index == trimmed.startIndex && !prompt.isEmpty ? prompt : trimmed)
                 }
             }
         }
@@ -752,6 +883,8 @@ final class AppStore {
     func reloadThreadMessages(threadID: String) async {
         guard let core = runtimeCore else { return }
         if let page = try? await core.listMessagePage(threadID: threadID, limit: Self.initialMessageLimit) {
+            // A parallel sibling can finish before other placeholders reach SQLite.
+            guard streams[threadID] == nil, !preparingTurns.contains(threadID) else { return }
             let retainedOlderCount = max(0, (messagesByThread[threadID]?.count ?? 0) - Self.initialMessageLimit)
             if retainedOlderCount == 0 { olderMessageCursors[threadID] = page.olderCursor }
             let retainedOlder = (messagesByThread[threadID] ?? []).prefix(retainedOlderCount)
@@ -762,12 +895,22 @@ final class AppStore {
     }
 
     private func prototypeMessage(_ record: MessageRecord, in threadID: String) -> PrototypeMessage {
-        let threadEngine = threads.first(where: { $0.id == threadID })?.engineID
+        var key = record.authorKey
+        if key == nil, record.role == .assistant, let thread = threads.first(where: { $0.id == threadID }) {
+            key = thread.botID
+            if key == nil, thread.worktreePath == "__direct_bot__" {
+                key = thread.apiBotID.map { "api:\($0)" } ?? thread.engineID.map { "engine:\($0.rawValue)" }
+            }
+        }
+        let engine = key.flatMap { $0.hasPrefix("engine:") ? EngineID(rawValue: String($0.dropFirst(7))) : nil }
+        let api = key.flatMap { id in apiBots.first { "api:\($0.id)" == id } }
+        let name = key.flatMap { botAliases[$0] } ?? api?.name ?? engine?.displayName ?? "Agent"
         return PrototypeMessage(
             id: record.id,
             role: record.role,
-            authorName: record.role == .user ? "你" : (threadEngine?.displayName ?? "Agent"),
-            engineID: record.role == .assistant ? threadEngine : nil,
+            authorName: record.role == .user ? L10n.t("composer.you") : name,
+            authorKey: key,
+            engineID: engine,
             content: record.content,
             timestamp: record.createdAt
         )
@@ -789,6 +932,7 @@ final class AppStore {
 
     func probeEngines() async {
         guard let core = runtimeCore, !isProbingEngines else { return }
+        modelCatalogs.removeAll()
         isProbingEngines = true
         defer { isProbingEngines = false }
         do {
@@ -821,13 +965,14 @@ final class AppStore {
         }
 
         if unlagRefreshQuotas {
+            await refreshBalances(force: true)
             await probeEngines()
         }
     }
 
     func selectProject(_ id: String) {
         selectedProjectID = id
-        if let first = threads.first(where: { $0.projectID == id }) {
+        if let first = threads.first(where: { $0.projectID == id && !isDirectBotThread($0) }) {
             selectedThreadID = first.id
         } else {
             selectedThreadID = nil
@@ -844,8 +989,10 @@ final class AppStore {
                     title: L10n.t("composer.new_session"),
                     engineID: activeAPIBotID == nil ? activeEngineID : nil,
                     apiBotID: activeAPIBotID
-                )
+                ),
+                members: EngineID.allCases
             )
+            threadParticipants[created.id] = EngineID.allCases.map(\.rawValue).sorted()
             selectedProjectID = targetProjectID
             collapsedProjectIDs.remove(targetProjectID)
             threads.insert(created, at: 0)
@@ -929,6 +1076,8 @@ final class AppStore {
             let removedThreadIDs = Set(threads.filter { $0.projectID == id }.map(\.id))
             threads.removeAll { $0.projectID == id }
             for tid in removedThreadIDs {
+                drafts[tid] = nil
+                nextTurns[tid] = nil
                 messagesByThread.removeValue(forKey: tid)
                 pinnedThreadIDs.remove(tid)
             }
@@ -950,7 +1099,13 @@ final class AppStore {
     }
 
     func roomMembers(for threadID: String) -> [EngineID] {
-        var set = Set((threadParticipants[threadID] ?? []).compactMap { EngineID(rawValue: $0) })
+        let order: [EngineID] = [.claude, .antigravity, .dsh, .codex, .workbuddy]
+        // Only legacy rooms without an explicit roster infer members from history.
+        if let saved = threadParticipants[threadID] {
+            let members = order.filter { saved.contains($0.rawValue) }
+            if !members.isEmpty { return members }
+        }
+        var set = Set<EngineID>()
         if let thread = threads.first(where: { $0.id == threadID }), let eng = thread.engineID {
             set.insert(eng)
         }
@@ -958,38 +1113,45 @@ final class AppStore {
             if let eng = msg.engineID { set.insert(eng) }
         }
         if set.isEmpty { set.insert(activeEngineID) }
-        let order: [EngineID] = [.claude, .antigravity, .dsh, .codex, .workbuddy]
         return order.filter { set.contains($0) }
     }
 
-    func toggleRoomMember(_ engine: EngineID, in threadID: String) async {
-        var set = Set(roomMembers(for: threadID).map(\.rawValue))
-        if set.contains(engine.rawValue) {
-            if set.count > 1 { set.remove(engine.rawValue) }
-        } else {
-            set.insert(engine.rawValue)
-        }
-        let sorted = Array(set).sorted()
-        let ok = await mutateUIState(changedFields: ["thread_participants"]) { payload in
-            payload.threadParticipants[threadID] = sorted
-        }
-        if ok {
-            threadParticipants[threadID] = sorted
+    private func selectRemainingMember(in threadID: String) {
+        guard selectedThreadID == threadID, activeAPIBotID == nil else { return }
+        let members = roomMembers(for: threadID)
+        guard !members.contains(activeEngineID), let first = members.first else { return }
+        activeEngineID = availableAlternative(in: members) ?? first
+    }
+
+    func availableAlternative(in members: [EngineID]) -> EngineID? {
+        members.first { id in
+            id != activeEngineID && engines.contains { $0.id == id && $0.status == .ready }
+                && !liveQuotas.contains { $0.engineID == id && $0.isExhausted }
         }
     }
 
+    func toggleRoomMember(_ engine: EngineID, in threadID: String) async {
+        var members = Set(roomMembers(for: threadID))
+        if !members.insert(engine).inserted { members.remove(engine) }
+        guard !members.isEmpty else { return }
+        await saveRoomMembers(members, in: threadID)
+    }
+
     func ensureRoomMembers(_ enginesToAdd: [EngineID], in threadID: String) async {
-        guard !enginesToAdd.isEmpty else { return }
-        var set = Set(roomMembers(for: threadID).map(\.rawValue))
-        let before = set.count
-        for eng in enginesToAdd { set.insert(eng.rawValue) }
-        guard set.count != before else { return }
-        let sorted = Array(set).sorted()
+        let members = Set(roomMembers(for: threadID))
+        let updated = members.union(enginesToAdd)
+        guard updated != members else { return }
+        await saveRoomMembers(updated, in: threadID)
+    }
+
+    private func saveRoomMembers(_ members: Set<EngineID>, in threadID: String) async {
+        let sorted = members.map(\.rawValue).sorted()
         let ok = await mutateUIState(changedFields: ["thread_participants"]) { payload in
             payload.threadParticipants[threadID] = sorted
         }
         if ok {
             threadParticipants[threadID] = sorted
+            selectRemainingMember(in: threadID)
         }
     }
 
@@ -1046,6 +1208,7 @@ final class AppStore {
                     title: trimmed,
                     engineID: old.engineID,
                     apiBotID: old.apiBotID,
+                    botID: old.botID,
                     worktreePath: old.worktreePath,
                     createdAt: old.createdAt,
                     updatedAt: Date()
@@ -1063,8 +1226,12 @@ final class AppStore {
             let res = try await core.deleteWorkspaceEntity(kind: "thread", id: id, confirmed: true, actor: "human")
             self.localRevision = res.revision
             threads.removeAll { $0.id == id }
+            drafts[id] = nil
+            nextTurns[id] = nil
             messagesByThread.removeValue(forKey: id)
             pinnedThreadIDs.remove(id)
+            threadParticipants.removeValue(forKey: id)
+            projectModels = projectModels.filter { !$0.key.hasPrefix("thread:\(id)::") }
             if selectedThreadID == id {
                 if let next = threads.first(where: { !isDirectBotThread($0) }) {
                     selectedThreadID = next.id
@@ -1085,7 +1252,14 @@ final class AppStore {
     func clearCurrentThread(threadID: String) async {
         guard let core = runtimeCore else { return }
         do {
+            nextTurns[threadID] = nil
             try await core.clearMessages(threadID: threadID)
+            drafts[threadID] = nil
+            if selectedThreadID == threadID {
+                composerText = ""
+                quotedMessage = nil
+                pendingAttachments = []
+            }
             messagesByThread[threadID] = []
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -1349,10 +1523,24 @@ final class AppStore {
     }
 
     func stopStreaming() {
-        streamingBatcher.flushAll()
-        activeStreamTask?.cancel()
-        activeStreamTask = nil
-        isStreaming = false
+        guard let id = selectedThreadID else { return }
+        streams[id]?.task.cancel()
+    }
+
+    // A cancelled relay may still be unwinding when its replacement starts.
+    @discardableResult
+    private func startStream(_ threadID: String, single: Bool = false, operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task {
+            await operation()
+            guard streams[threadID]?.id == id else { return }
+            streams[threadID] = nil
+            if single, !Task.isCancelled, nextTurns[threadID] != nil, messagesByThread[threadID]?.last?.errorText == nil {
+                await sendNextTurn(in: threadID)
+            }
+        }
+        streams[threadID] = (id, task, single)
+        return task
     }
 
     func handoffMessage(_ message: PrototypeMessage, to engine: EngineID) {
@@ -1373,6 +1561,21 @@ final class AppStore {
         pendingAttachments.removeAll { $0.id == id }
     }
 
+    private func promptWithContext(_ message: PrototypeMessage) -> String {
+        var promptParts: [String] = []
+        if let replyPreview = message.replyPreview, !replyPreview.isEmpty {
+            promptParts.append("引用上下文：\n\(replyPreview)")
+        }
+        if !message.attachments.isEmpty {
+            let pathsBlock = message.attachments.map { "@\"\($0.path)\"" }.joined(separator: "\n")
+            promptParts.append("附件路径：\n\(pathsBlock)")
+        }
+        if !message.content.isEmpty {
+            promptParts.append(message.content)
+        }
+        return promptParts.joined(separator: "\n\n")
+    }
+
     /// Dispatches 2+ `@` mentioned coding agents in parallel on the same timeline,
     /// sharing compact working-tree Git ground truth and per-agent incremental watermarks.
     private func sendParallelMentionedMessage(
@@ -1381,13 +1584,17 @@ final class AppStore {
         threadID: String,
         core: RitaRuntimeCore
     ) async {
+        let targets = targetEngines.map { ($0, model(threadID: threadID, botID: "engine:\($0.rawValue)")) }
         await ensureRoomMembers(targetEngines, in: threadID)
+        guard selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawPrompt else { return }
         let workingDir = RitaRuntimeCore.effectiveWorkingDirectory(
             projectRoot: selectedProject?.rootPath,
             threadWorktreePath: selectedThread?.worktreePath
         )
-        let gitTruth = workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
-        let userMsg = PrototypeMessage(role: .user, authorName: "你", content: rawPrompt)
+        let replyToID = quotedMessage?.id
+        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt,
+                                       replyPreview: quotedMessage?.content, attachments: pendingAttachments)
+        let prompt = promptWithContext(userMsg)
         messagesByThread[threadID, default: []].append(userMsg)
         composerText = ""
         quotedMessage = nil
@@ -1398,7 +1605,8 @@ final class AppStore {
             id: userMsg.id,
             threadID: threadID,
             role: .user,
-            content: rawPrompt
+            content: rawPrompt,
+            replyToID: replyToID
         ))
 
         let priorBeforeCurrent = (messagesByThread[threadID] ?? [])
@@ -1406,7 +1614,7 @@ final class AppStore {
             .map { (id: $0.id, author: $0.authorName, content: $0.content) }
 
         var placeholders: [ParallelMentionWorkItem] = []
-        for eng in targetEngines {
+        for (eng, choice) in targets {
             let runID = UUID().uuidString
             let msgID = UUID().uuidString
             _ = try? await core.insertRun(RunRecord(
@@ -1423,20 +1631,20 @@ final class AppStore {
                 engineID: eng,
                 content: ""
             ))
-            placeholders.append(ParallelMentionWorkItem(engine: eng, runID: runID, messageID: msgID))
+            placeholders.append(ParallelMentionWorkItem(engine: eng, model: choice, runID: runID, messageID: msgID))
         }
 
-        isStreaming = true
-        runningThreadIDs.insert(threadID)
-
-        activeStreamTask = Task {
+        startStream(threadID) {
+            let gitTruth = await Task.detached {
+                workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
+            }.value
             await withTaskGroup(of: Void.self) { group in
                 for item in placeholders {
                     group.addTask {
                         await self.runParallelMentionedResponse(
                             workItem: item,
                             userMessageID: userMsg.id,
-                            rawPrompt: rawPrompt,
+                            rawPrompt: prompt,
                             priorMessages: priorBeforeCurrent,
                             gitTruth: gitTruth,
                             workingDirectory: workingDir,
@@ -1445,10 +1653,6 @@ final class AppStore {
                         )
                     }
                 }
-            }
-            await MainActor.run {
-                self.isStreaming = false
-                self.runningThreadIDs.remove(threadID)
             }
         }
     }
@@ -1467,7 +1671,7 @@ final class AppStore {
         let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: workItem.messageID)
         defer { streamingBatcher.flush(streamKey) }
         let participantKey = "engine:\(workItem.engine.rawValue)"
-        let binding = try? await core.getSessionBinding(threadID: threadID, participantKey: participantKey)
+        let binding = try? await core.getSessionBinding(threadID: threadID, participantKey: participantKey)?.matching(model: workItem.model)
         let delta = RitaRuntimeCore.buildDeltaPrompt(
             prompt: rawPrompt,
             priorMessages: priorMessages,
@@ -1483,7 +1687,8 @@ final class AppStore {
                 prompt: effectivePrompt,
                 workingDirectory: workingDirectory,
                 resumeSessionID: binding?.externalSessionID,
-                model: nil
+                model: workItem.model,
+                waiting: workspaceStatus(threadID, runID: workItem.runID)
             )
             for try await event in stream {
                 if Task.isCancelled { break }
@@ -1521,7 +1726,7 @@ final class AppStore {
             if finalStatus == .cancelled {
                 updateAssistantMessage(threadID: threadID, messageID: workItem.messageID) { message in
                     message.errorText = nil
-                    if message.content.isEmpty { message.content = "已停止" }
+                    if message.content.isEmpty { message.content = L10n.pick("已停止", "Stopped") }
                 }
             }
             if let sessionID = capturedSessionID, !sessionID.isEmpty {
@@ -1530,6 +1735,7 @@ final class AppStore {
                     binding: ThreadSessionBinding(
                         participantKey: participantKey,
                         externalSessionID: sessionID,
+                        model: workItem.model,
                         lastSyncedMessageID: persistedID ?? userMessageID,
                         worktreePath: workingDirectory
                     )
@@ -1570,7 +1776,7 @@ final class AppStore {
     ) async {
         updateAssistantMessage(threadID: threadID, messageID: messageID) { message in
             message.errorText = nil
-            if message.content.isEmpty { message.content = "已停止" }
+            if message.content.isEmpty { message.content = L10n.pick("已停止", "Stopped") }
         }
         if !accumulated.isEmpty {
             _ = try? await core.insertMessage(MessageRecord(
@@ -1590,6 +1796,9 @@ final class AppStore {
               let threadID = selectedThreadID,
               let core = runtimeCore else { return }
 
+        guard preparingTurns.insert(threadID).inserted else { return }
+        defer { preparingTurns.remove(threadID) }
+
         // P0-1 / P0-3 / R5 / R15: Human chime-in while a relay is running OR waiting_user resumes deterministically
         if let activeRelay = currentThreadRelay,
            activeRelay.status == .running || activeRelay.status == .waitingUser {
@@ -1602,17 +1811,27 @@ final class AppStore {
             return
         }
 
-        stopStreaming()
+        let enqueue = streams[threadID] != nil
+        guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
+        let relayPlan = RelayLifecycle.parseIntent(from: rawTrimmed)
+        let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(in: rawTrimmed)
+        if enqueue && (relayPlan != nil || multiMentionedEngines.count > 1) {
+            lastErrorMessage = L10n.pick("本轮结束后再发起多人任务", "Start group tasks after this turn")
+            return
+        }
 
         // Natural-language lightweight relay detection (e.g. "开发登录模块，Codex 实现，Claude Code 审阅")
-        let onlineEngines = engines.filter { $0.status == .ready }.map(\.id)
-        let candidateEngines = onlineEngines.isEmpty ? EngineID.allCases : onlineEngines
-        if let relayPlan = RelayLifecycle.parseIntent(from: rawTrimmed, availableEngines: candidateEngines) {
+        if let relayPlan {
+            if let missing = relayPlan.participants.compactMap(\.engineID).first(where: { id in
+                engines.contains { $0.id == id && $0.status != .ready }
+            }) {
+                lastErrorMessage = "\(missing.displayName) 未就绪，请调整分工或刷新状态。"
+                return
+            }
             await runNaturalLanguageRelay(plan: relayPlan, rawPrompt: rawTrimmed, threadID: threadID, core: core)
             return
         }
 
-        let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(in: rawTrimmed)
         if multiMentionedEngines.count > 1 {
             await sendParallelMentionedMessage(
                 rawPrompt: rawTrimmed,
@@ -1630,33 +1849,71 @@ final class AppStore {
             } else if let eng = mentionedBot.engineID {
                 activeAPIBotID = nil
                 activeEngineID = eng
-                await ensureRoomMembers([eng], in: threadID)
             }
         }
 
+        let selectedBot = activeAPIBotID.flatMap { id in apiBots.first(where: { $0.id == id }) }
+        let selectedEngine = activeEngineID
+        let workingDir = RitaRuntimeCore.effectiveWorkingDirectory(
+            projectRoot: selectedProject?.rootPath,
+            threadWorktreePath: selectedThread?.worktreePath
+        )
+
+        let participantKey = selectedBot.map { "api:\($0.id)" } ?? "engine:\(selectedEngine.rawValue)"
+        let chosenModel = model(threadID: threadID, botID: participantKey)
+
+        if let eng = mentionedBot?.engineID, let thread = selectedThread, !isDirectBotThread(thread) {
+            await ensureRoomMembers([eng], in: threadID)
+            guard selectedThreadID == threadID, !enqueue || canQueue,
+                  composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawTrimmed else { return }
+        }
         let currentAttachments = pendingAttachments
         let replyPreview = quotedMessage?.content
         let replyToID = quotedMessage?.id
-        var promptParts: [String] = []
-        if includeGitContext, let workdir = selectedProject?.rootPath,
-           let gitTruth = RitaRuntimeCore.buildCompactGitGroundTruth(workdir: workdir) {
-            promptParts.append(gitTruth)
+        let needsGitContext = includeGitContext
+        let userMsg = PrototypeMessage(
+            role: .user,
+            authorName: "你",
+            content: trimmed,
+            replyPreview: replyPreview,
+            attachments: currentAttachments
+        )
+        let basePrompt = promptWithContext(userMsg)
+        composerText = ""
+        quotedMessage = nil
+        pendingAttachments = []
+        lastErrorMessage = nil
+        let send: @MainActor () async -> Bool = { [weak self] in
+            guard let self else { return false }
+            return await self.sendSingle(userMsg, threadID: threadID, replyToID: replyToID, basePrompt: basePrompt,
+                                   selectedBot: selectedBot, selectedEngine: selectedEngine, workingDir: workingDir,
+                                   chosenModel: chosenModel, needsGitContext: needsGitContext, core: core)
         }
-        if let replyPreview, !replyPreview.isEmpty {
-            promptParts.append("引用上下文：\n\(replyPreview)")
+        if enqueue, streams[threadID] != nil {
+            let preview = rawTrimmed.isEmpty ? currentAttachments.first?.displayName ?? "" : rawTrimmed
+            nextTurns[threadID] = NextTurn(preview: preview, send: send)
+        } else {
+            if !(await send()) { nextTurns[threadID] = NextTurn(preview: rawTrimmed, send: send) }
         }
-        if !currentAttachments.isEmpty {
-            let pathsBlock = currentAttachments.map { "@\"\($0.path)\"" }.joined(separator: "\n")
-            promptParts.append("附件路径：\n\(pathsBlock)")
-        }
-        if !trimmed.isEmpty {
-            promptParts.append(trimmed)
-        }
-        let promptText = promptParts.joined(separator: "\n\n")
+    }
 
+    private func sendSingle(
+        _ userMsg: PrototypeMessage, threadID: String, replyToID: String?, basePrompt: String,
+        selectedBot: APIBotRecord?, selectedEngine: EngineID, workingDir: String?,
+        chosenModel: String?, needsGitContext: Bool, core: RitaRuntimeCore
+    ) async -> Bool {
+        guard let thread = threads.first(where: { $0.id == threadID }),
+              let project = projects.first(where: { $0.id == thread.projectID }),
+              RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath) == workingDir,
+              selectedBot.map({ bot in apiBots.contains(where: { $0 == bot }) }) ?? true else {
+            lastErrorMessage = L10n.pick("工作区或 Agent 已变更，请重新发送", "Workspace or agent changed. Send again.")
+            return false
+        }
+        let trimmed = userMsg.content
+        let targetName = selectedBot?.name ?? selectedEngine.displayName
+        let participantKey = selectedBot.map { "api:\($0.id)" } ?? "engine:\(selectedEngine.rawValue)"
         // Auto-title blank "新会话" / "New Chat" threads from the first user message
         if !trimmed.isEmpty,
-           let thread = threads.first(where: { $0.id == threadID }),
            (thread.title == "新会话" || thread.title == "New Chat") {
             let firstLine = trimmed
                 .components(separatedBy: .newlines)
@@ -1668,19 +1925,7 @@ final class AppStore {
             }
         }
 
-        let userMsg = PrototypeMessage(
-            role: .user,
-            authorName: "你",
-            content: trimmed,
-            replyPreview: replyPreview,
-            attachments: currentAttachments
-        )
         messagesByThread[threadID, default: []].append(userMsg)
-        composerText = ""
-        quotedMessage = nil
-        pendingAttachments = []
-        lastErrorMessage = nil
-
         // Persist user message
         _ = try? await core.insertMessage(MessageRecord(
             id: userMsg.id,
@@ -1689,14 +1934,6 @@ final class AppStore {
             content: trimmed,
             replyToID: replyToID
         ))
-
-        let selectedBot = activeAPIBotID.flatMap { id in apiBots.first(where: { $0.id == id }) }
-        let selectedEngine = activeEngineID
-        let targetName = selectedBot?.name ?? selectedEngine.displayName
-        let workingDir = RitaRuntimeCore.effectiveWorkingDirectory(
-            projectRoot: selectedProject?.rootPath,
-            threadWorktreePath: selectedThread?.worktreePath
-        )
 
         let runID = UUID().uuidString
         let runRecord = RunRecord(
@@ -1713,37 +1950,47 @@ final class AppStore {
             id: assistantMsgID,
             role: .assistant,
             authorName: targetName,
+            authorKey: participantKey,
             engineID: selectedBot == nil ? selectedEngine : nil,
             content: ""
         )
         messagesByThread[threadID, default: []].append(placeholder)
 
-        isStreaming = true
-        runningThreadIDs.insert(threadID)
         let startedAt = Date()
-        let preTurnCheckpoint: String? = workingDir.flatMap { core.worktreeManager.captureCheckpoint(repoPath: $0) }
 
         // Capture prior messages (excluding current user message & assistant placeholder) for watermark delta sync
-        let priorBeforeCurrent = (messagesByThread[threadID] ?? [])
+        let priorBeforeCurrent: [(id: String, author: String, content: String)] = selectedBot != nil ? [] : (messagesByThread[threadID] ?? [])
             .dropLast(2)
             .map { (id: $0.id, author: $0.authorName, content: $0.content) }
 
         // Capture prior turns (including current user message) for stateless API Bots
-        let priorTurns: [ChatTurn] = (messagesByThread[threadID] ?? [])
+        let priorTurns: [ChatTurn] = selectedBot == nil ? [] : (messagesByThread[threadID] ?? [])
             .dropLast()
             .filter { $0.role == .user || $0.role == .assistant }
             .map { ChatTurn(role: $0.role.rawValue, content: $0.content) }
 
-        let participantKey = selectedBot.map { "api:\($0.id)" } ?? "engine:\(selectedEngine.rawValue)"
-        let chosenModel = activeModel
-
-        let task = Task { [weak self] in
-            guard let self else { return }
+        startStream(threadID, single: true) {
             let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: assistantMsgID)
             defer { self.streamingBatcher.flush(streamKey) }
             var accumulated = ""
             var capturedSessionID: String?
             do {
+                try Task.checkCancellation()
+                let existingBinding = selectedBot == nil ? try? await core.getSessionBinding(
+                    threadID: threadID, participantKey: participantKey
+                )?.matching(model: chosenModel) : nil
+                let lease = selectedBot == nil ? try await WorkspaceLease.acquire(
+                    directory: workingDir, engine: selectedEngine, resumeSessionID: existingBinding?.externalSessionID,
+                    waiting: self.workspaceStatus(threadID, runID: runID)
+                ) : nil
+                defer { withExtendedLifetime(lease) {} }
+                try Task.checkCancellation()
+                let (preTurnCheckpoint, truth) = await Task.detached {
+                    let checkpoint = lease == nil ? nil : workingDir.flatMap { core.worktreeManager.captureCheckpoint(repoPath: $0) }
+                    let context = needsGitContext ? workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) } : nil
+                    return (checkpoint, context)
+                }.value
+                let promptText = truth.map { $0 + "\n\n" + basePrompt } ?? basePrompt
                 try Task.checkCancellation()
                 // Runtime Hook: `before_run` (allows enabled plugins to inject context or inspect the run)
                 var hookedPrompt = promptText
@@ -1766,7 +2013,7 @@ final class AppStore {
 
                 if let bot = selectedBot {
                     var effectiveTurns = priorTurns
-                    if hookedPrompt != promptText, let lastIdx = effectiveTurns.indices.last {
+                    if hookedPrompt != trimmed, let lastIdx = effectiveTurns.indices.last {
                         effectiveTurns[lastIdx] = ChatTurn(role: effectiveTurns[lastIdx].role, content: hookedPrompt)
                     }
                     let stream = try await core.streamAPIBot(bot: bot, turns: effectiveTurns, modelOverride: chosenModel)
@@ -1776,10 +2023,6 @@ final class AppStore {
                         self.streamingBatcher.submit(accumulated, for: streamKey)
                     }
                 } else {
-                    let existingBinding = try? await core.getSessionBinding(
-                        threadID: threadID,
-                        participantKey: participantKey
-                    )
                     capturedSessionID = existingBinding?.externalSessionID
                     let effectivePrompt = RitaRuntimeCore.buildDeltaPrompt(
                         prompt: hookedPrompt,
@@ -1793,7 +2036,7 @@ final class AppStore {
                             prompt: effectivePrompt,
                             workingDirectory: workingDir,
                             resumeSessionID: existingBinding?.externalSessionID,
-                            model: chosenModel
+                            model: chosenModel, workspaceLease: lease
                         )
                         for try await event in stream {
                             if Task.isCancelled { break }
@@ -1804,14 +2047,13 @@ final class AppStore {
                                 accumulated.append(chunk)
                                 self.streamingBatcher.submit(accumulated, for: streamKey)
                             case .error(let errMsg):
-                                self.updateAssistantMessage(threadID: threadID, messageID: assistantMsgID) { msg in
-                                    msg.errorText = errMsg
-                                }
+                                throw CLIRunnerError.processFailed(exitCode: 1, stderr: errMsg)
                             }
                         }
                     } catch {
-                        // Self-healing: if resume failed before emitting any text, clear stale session and retry fresh
-                        if existingBinding != nil && accumulated.isEmpty && !Task.isCancelled {
+                        // A network failure must not discard a valid session or reset its retry budget.
+                        if (error as? CLIRunnerError)?.isStaleSession == true,
+                           existingBinding?.externalSessionID != nil, accumulated.isEmpty, !Task.isCancelled {
                             try? await core.clearSessionBinding(threadID: threadID, participantKey: participantKey)
                             capturedSessionID = nil
                             let freshPrompt = RitaRuntimeCore.buildDeltaPrompt(
@@ -1824,7 +2066,7 @@ final class AppStore {
                                 prompt: freshPrompt,
                                 workingDirectory: workingDir,
                                 resumeSessionID: nil,
-                                model: chosenModel
+                                model: chosenModel, workspaceLease: lease
                             )
                             for try await event in retryStream {
                                 if Task.isCancelled { break }
@@ -1835,9 +2077,7 @@ final class AppStore {
                                     accumulated.append(chunk)
                                     self.streamingBatcher.submit(accumulated, for: streamKey)
                                 case .error(let errMsg):
-                                    self.updateAssistantMessage(threadID: threadID, messageID: assistantMsgID) { msg in
-                                        msg.errorText = errMsg
-                                    }
+                                    throw CLIRunnerError.processFailed(exitCode: 1, stderr: errMsg)
                                 }
                             }
                         } else {
@@ -1872,6 +2112,7 @@ final class AppStore {
                         binding: ThreadSessionBinding(
                             participantKey: participantKey,
                             externalSessionID: sid,
+                            model: chosenModel,
                             lastSyncedMessageID: persistedID ?? userMsg.id,
                             worktreePath: workingDir
                         )
@@ -1879,8 +2120,10 @@ final class AppStore {
                 }
                 // Compute lightweight post-turn Git diff summary for inline change pill & checkpoint rollback
                 var turnDiff: TurnDiffInfo?
-                if finalStatus != .cancelled, let workingDir,
-                   let summary = core.worktreeManager.diffSummary(repoPath: workingDir, since: preTurnCheckpoint) {
+                if lease != nil, finalStatus != .cancelled, let workingDir,
+                   let summary = await Task.detached(operation: {
+                       core.worktreeManager.diffSummary(repoPath: workingDir, since: preTurnCheckpoint)
+                   }).value {
                     turnDiff = TurnDiffInfo(
                         filesChanged: summary.filesChanged,
                         insertions: summary.insertions,
@@ -1903,7 +2146,7 @@ final class AppStore {
                 if self.selectedThreadID != threadID {
                     self.unreadThreadIDs.insert(threadID)
                 }
-                if finalStatus != .cancelled && !NSApp.isActive {
+                if finalStatus != .cancelled && NSApp?.isActive == false {
                     let subtitle: String
                     if let d = turnDiff {
                         subtitle = "\(d.filesChanged) 个文件变更 +\(d.insertions) -\(d.deletions)"
@@ -1945,20 +2188,15 @@ final class AppStore {
                         msg.latencyText = elapsed
                         msg.errorText = errDesc
                     }
-                    self.lastErrorMessage = errDesc
+                    if self.selectedThreadID == threadID { self.lastErrorMessage = errDesc }
                     try? await core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: errDesc)
-                    if !NSApp.isActive {
+                    if NSApp?.isActive == false {
                         self.postBackgroundNotification(title: "\(targetName) 需要处理", body: errDesc)
                     }
                 }
             }
-
-            self.runningThreadIDs.remove(threadID)
-            self.isStreaming = false
-            self.activeStreamTask = nil
         }
-
-        activeStreamTask = task
+        return true
     }
 
     func rollbackTurn(message: PrototypeMessage) {
@@ -2070,23 +2308,14 @@ final class AppStore {
             await openDirectChat(with: firstBot)
         }
 
-        for thread in loadedThreads {
-            // Message bodies are loaded on demand, not for every project on the launch path.
-            if let relay = try? await core.latestRelay(threadID: thread.id) {
-                activeRelayByThread[thread.id] = relay
-            }
-        }
+        activeRelayByThread = try await core.store.latestRelayRuns()
     }
 
     // MARK: - Lightweight Multi-Agent Relay Workflow (Desktop Integration)
 
     func pauseCurrentRelay() async {
         guard let threadID = selectedThreadID, let core = runtimeCore else { return }
-        streamingBatcher.flushAll()
-        activeStreamTask?.cancel()
-        activeStreamTask = nil
-        isStreaming = false
-        runningThreadIDs.remove(threadID)
+        streams[threadID]?.task.cancel()
         if let paused = try? await core.interruptRelay(threadID: threadID) {
             activeRelayByThread[threadID] = paused
         }
@@ -2157,6 +2386,7 @@ final class AppStore {
         core: RitaRuntimeCore
     ) async {
         guard let projectID = selectedProjectID else { return }
+        let repoPath = selectedProject?.rootPath
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt)
         messagesByThread[threadID, default: []].append(userMsg)
         composerText = ""
@@ -2175,7 +2405,7 @@ final class AppStore {
             let relay = try await core.relayCoordinator.beginRelay(
                 threadID: threadID,
                 projectID: projectID,
-                repoPath: selectedProject?.rootPath,
+                repoPath: repoPath,
                 plan: plan,
                 createIsolatedWorktree: true
             )
@@ -2192,17 +2422,16 @@ final class AppStore {
         threadID: String,
         core: RitaRuntimeCore
     ) async {
-        if wasRunning {
-            activeStreamTask?.cancel()
-            activeStreamTask = nil
-            _ = try? await core.interruptRelay(threadID: threadID)
-        }
-
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: humanPrompt)
         messagesByThread[threadID, default: []].append(userMsg)
         composerText = ""
         quotedMessage = nil
         pendingAttachments = []
+
+        if wasRunning {
+            streams[threadID]?.task.cancel()
+            _ = try? await core.interruptRelay(threadID: threadID)
+        }
 
         do {
             let resumed = try await core.resumeRelay(
@@ -2222,22 +2451,8 @@ final class AppStore {
         threadID: String,
         core: RitaRuntimeCore
     ) {
-        isStreaming = true
-        runningThreadIDs.insert(threadID)
-
-        let task = Task { [weak self] in
-            guard let self else { return }
+        let task = startStream(threadID) {
             var currentRun = initialRun
-            var spokenKeys = Set<String>()
-
-            defer {
-                Task { @MainActor in
-                    self.streamingBatcher.flushAll()
-                    self.isStreaming = false
-                    self.runningThreadIDs.remove(threadID)
-                }
-            }
-
             while currentRun.status == .running && !Task.isCancelled {
                 // P0-2: Never silently `break` leaving `status = 'running'` & unique index locked!
                 guard let participant = currentRun.activeParticipant,
@@ -2263,6 +2478,7 @@ final class AppStore {
                 let runRecordID = UUID().uuidString
                 let placeholderID = UUID().uuidString
                 let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: placeholderID)
+                defer { self.streamingBatcher.flush(streamKey) }
                 _ = try? await core.insertRun(RunRecord(
                     id: runRecordID,
                     threadID: threadID,
@@ -2281,11 +2497,15 @@ final class AppStore {
                     ))
                 }
 
-                let workDir = currentRun.worktreePath ?? self.selectedProject?.rootPath
-                let gitDiff = workDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
+                let workDir = currentRun.worktreePath ?? self.projects.first { $0.id == currentRun.projectID }?.rootPath
+                let gitDiff = await Task.detached {
+                    workDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
+                }.value
                 // P1-4: Give the most recent prior turn up to 3600 chars so reviewers read the full summary
                 let priorMsgs = await MainActor.run {
-                    let recent = Array((self.messagesByThread[threadID] ?? []).dropLast().suffix(6))
+                    let recent = (self.messagesByThread[threadID] ?? []).dropLast().suffix(4).filter {
+                        $0.role != .system && !($0.role == .user && $0.content == currentRun.goal)
+                    }
                     return recent.enumerated().map { idx, m in
                         let budget = (idx == recent.count - 1) ? 3600 : 900
                         return "\(m.authorName): \(m.content.prefix(budget))"
@@ -2300,15 +2520,16 @@ final class AppStore {
                 )
 
                 // Codex read-only reviewer enforces `--sandbox read-only` via `.ask` permission mode
-                let permMode: BotPermissionMode = participant.isReadOnlyReviewer ? .ask : .acceptEdits
+                let permMode: BotPermissionMode = participant.isReadOnlyReviewer || participant.role == "方案设计" ? .ask : .acceptEdits
+                let workspaceStatus = self.workspaceStatus(threadID, runID: runRecordID)
                 let activeRunID = currentRun.id
+                let roundModel = self.model(threadID: threadID, botID: "engine:\(engineID.rawValue)")
 
                 do {
                     let result = try await core.relayCoordinator.executeSerializedRound(
                         runID: activeRunID,
                         threadID: threadID,
-                        roundTimeoutSeconds: 180,
-                        spokenParticipantKeys: spokenKeys
+                        roundTimeoutSeconds: 180
                     ) { _, _ in
                         var acc = ""
                         var lastHeartbeat = Date()
@@ -2317,11 +2538,14 @@ final class AppStore {
                             prompt: relayPrompt,
                             workingDirectory: workDir,
                             resumeSessionID: nil,
-                            model: nil,
-                            permissionMode: permMode
+                            model: roundModel,
+                            permissionMode: permMode, waiting: workspaceStatus
                         )
                         for try await event in stream {
                             if Task.isCancelled { break }
+                            if case .error(let message) = event {
+                                throw CLIRunnerError.processFailed(exitCode: 1, stderr: message)
+                            }
                             if case .text(let chunk) = event {
                                 acc.append(chunk)
                                 let snap = acc
@@ -2341,17 +2565,10 @@ final class AppStore {
                         return acc
                     }
 
-                    spokenKeys.insert(participant.participantKey)
                     currentRun = result.run
-                    try? await core.finishRun(
-                        id: runRecordID,
-                        status: result.action == .discardStale ? .cancelled : .completed,
-                        exitCode: 0,
-                        errorMessage: nil
-                    )
-
+                    let failed = result.run.stopReason == .engineError || result.run.stopReason == .timedOut
                     await MainActor.run {
-                        self.activeRelayByThread[threadID] = result.run
+                        if !Task.isCancelled { self.activeRelayByThread[threadID] = result.run }
                         if result.action == .discardStale || result.cleanedOutput.isEmpty {
                             // P1-1: Remove empty ghost placeholder bubble on stale discard / empty output
                             self.messagesByThread[threadID]?.removeAll(where: { $0.id == placeholderID && $0.content.isEmpty })
@@ -2364,9 +2581,17 @@ final class AppStore {
                             id: placeholderID,
                             threadID: threadID,
                             role: .assistant,
-                            content: result.cleanedOutput
+                            content: result.cleanedOutput,
+                            runID: runRecordID
                         ))
                     }
+
+                    try? await core.finishRun(
+                        id: runRecordID,
+                        status: result.action == .discardStale ? .cancelled : (failed ? .failed : .completed),
+                        exitCode: failed ? 1 : 0,
+                        errorMessage: nil
+                    )
 
                     switch result.action {
                     case .dispatch(let nextKey, _, let reason):
@@ -2422,8 +2647,8 @@ final class AppStore {
             }
         }
 
-        activeStreamTask = task
         Task {
+            guard streams[threadID]?.task == task else { return }
             await core.relayCoordinator.registerActiveTask(task, for: threadID)
         }
     }

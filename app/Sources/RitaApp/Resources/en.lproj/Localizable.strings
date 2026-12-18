@@ -65,7 +65,7 @@
 "sidebar.confirm_delete_thread" = "Delete thread \"%@\"?";
 "sidebar.confirm_delete_thread_msg" = "Messages cannot be recovered after deletion. This action is recorded in the audit log.";
 
-"composer.placeholder" = "Message or @mention an agent…";
+"composer.placeholder" = "Message…";
 "composer.attach" = "Attach Files";
 "composer.mention_help" = "Insert @mention";
 "composer.model_default" = "Default Model";
@@ -125,8 +125,6 @@
 
 "quota.title" = "Usage";
 "quota.empty" = "No online engines connected";
-"quota.connected" = "Connected";
-"quota.official_online" = "Official Online";
 "quota.remaining" = "%d%% left";
 
 "palette.placeholder" = "Search threads, workspaces, or commands…";

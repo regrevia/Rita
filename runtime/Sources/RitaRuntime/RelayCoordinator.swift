@@ -108,7 +108,7 @@ public actor RelayCoordinator {
         runID: String,
         threadID: String,
         roundTimeoutSeconds: TimeInterval = 180,
-        spokenParticipantKeys: Set<String>,
+        spokenParticipantKeys _: Set<String> = [],
         runner: @escaping @Sendable (RelayRunRecord, RelayParticipant) async throws -> String
     ) async throws -> (run: RelayRunRecord, cleanedOutput: String, action: RelayNextAction) {
         return try await turnSerializer.withLock(key: "relay:\(runID)") { [store, worktreeManager] in
@@ -175,15 +175,13 @@ public actor RelayCoordinator {
             )
 
             let nextHash = fresh.worktreePath.map { worktreeManager.computeProgressHash(in: $0) }
-            var spoken = spokenParticipantKeys
-            spoken.insert(participant.participantKey)
 
             let action = RelayLifecycle.decide(
                 run: fresh,
                 capturedGeneration: capturedGeneration,
                 signal: signal,
                 currentProgressHash: nextHash,
-                spokenParticipantKeys: spoken
+                hasOutput: !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             )
 
             let now = Date()
@@ -224,10 +222,10 @@ public actor RelayCoordinator {
                 _ = try? await store.insertMessage(MessageRecord(threadID: threadID, role: .system, content: waitNotice))
                 await self.publishRelayEvent(fresh)
             case .complete(let stopReason):
-                fresh.status = .done
+                fresh.status = stopReason == .done ? .done : .aborted
                 fresh.stopReason = stopReason
                 // Lazy cleanup: if worktree has zero changes (pure discussion), clean it quietly
-                if let wt = fresh.worktreePath,
+                if fresh.status == .done, let wt = fresh.worktreePath,
                    worktreeManager.isWorkingTreeClean(in: wt),
                    let project = try? await store.listProjects().first(where: { $0.id == fresh.projectID }) {
                     try? worktreeManager.removeWorktree(repoPath: project.rootPath, worktreePath: wt, force: true)
@@ -250,7 +248,7 @@ public actor RelayCoordinator {
         case .done:
             return "↳ 接力已完成（共 \(rounds) 轮）。"
         case .maxRounds:
-            return "↳ 已达到最大轮次上限（\(maxRounds) 轮），接力自动停止。"
+            return "↳ 轮次预算不足，接力已停止，尚未验收（上限 \(maxRounds) 轮）。"
         case .implicitStop:
             return "↳ 接力已自动结束（第 \(rounds) 轮未指定下一棒）。"
         case .pingPongGuard:

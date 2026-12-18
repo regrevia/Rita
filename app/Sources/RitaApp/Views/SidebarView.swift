@@ -7,7 +7,7 @@ import RitaProtocol
 /// - Unified `Agents` list (local CLIs + custom API Agents with avatars)
 /// - Automatic `置顶` section when threads are pinned
 /// - Multi-workspace collapsible folder groups (`工作区`) with per-workspace compose button & `展开显示`
-/// - Bottom Liquid Glass Quota Pill with auto-rotating carousel across all quota-bearing engines
+/// - Online Agent icons open the usage popover
 struct SidebarView: View {
     @Bindable var store: AppStore
     @State private var renamingBot: RitaBotProfile?
@@ -21,10 +21,7 @@ struct SidebarView: View {
     @State private var showAllPluginTopItems: Bool = false
     @State private var isNewChatHovered: Bool = false
 
-    // Quota carousel state
-    @State private var quotaCarouselIndex: Int = 0
-    @State private var isFooterHovered: Bool = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.ritaScale) private var scale
 
     private let maxVisibleThreadsPerWorkspace = 5
 
@@ -249,11 +246,6 @@ struct SidebarView: View {
         .onChange(of: store.sidebarSelection) { _, newValue in
             Task { await store.handleSidebarSelectionChange(newValue) }
         }
-        .onChange(of: store.activeEngineID) { _, newEngine in
-            if let idx = store.carouselQuotas.firstIndex(where: { $0.engineID == newEngine }) {
-                quotaCarouselIndex = idx
-            }
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             sidebarFooter
         }
@@ -380,15 +372,18 @@ struct SidebarView: View {
 
     private func threadRow(_ thread: ThreadRecord, indented: Bool) -> some View {
         let isPinned = store.pinnedThreadIDs.contains(thread.id)
-        let customAvatar: String? = thread.apiBotID.map { store.agentAvatars["api:\($0)"] ?? "sparkles" }
 
         return HStack(spacing: RitaTokens.Space.sm) {
-            EngineIconView(engine: thread.engineID, customAvatar: customAvatar, size: RitaTokens.Icon.sm)
             Text(thread.title)
                 .font(.body)
                 .lineLimit(1)
             Spacer(minLength: RitaTokens.Space.xxs)
-            if store.runningThreadIDs.contains(thread.id) {
+            if store.isWaitingForWorkspace(thread.id) {
+                Image(systemName: "clock")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(L10n.pick("等待工作区空闲", "Waiting for workspace"))
+            } else if store.isRunning(thread.id) {
                 ProgressView()
                     .controlSize(.mini)
             } else if store.unreadThreadIDs.contains(thread.id) {
@@ -401,7 +396,7 @@ struct SidebarView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.leading, indented ? 12 : 0)
+        .padding(.leading, indented ? 22 : 0)
         .tag(SidebarSelection.thread(thread.id))
         .contextMenu {
             Button(isPinned ? L10n.t("sidebar.unpin") : L10n.t("sidebar.pin")) {
@@ -493,7 +488,10 @@ struct SidebarView: View {
                 renameDraft = bot.name
             }
             Button(L10n.t("sidebar.reprobe")) {
-                Task { await store.probeEngines() }
+                Task {
+                        await store.refreshBalances(force: true)
+                        await store.probeEngines()
+                    }
             }
         }
     }
@@ -507,7 +505,12 @@ struct SidebarView: View {
                 .font(.subheadline)
                 .lineLimit(1)
             Spacer(minLength: RitaTokens.Space.xxs)
-            if store.runningThreadIDs.contains(thread.id) {
+            if store.isWaitingForWorkspace(thread.id) {
+                Image(systemName: "clock")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(L10n.pick("等待工作区空闲", "Waiting for workspace"))
+            } else if store.isRunning(thread.id) {
                 ProgressView()
                     .controlSize(.mini)
             } else if store.unreadThreadIDs.contains(thread.id) {
@@ -617,91 +620,50 @@ struct SidebarView: View {
         store.threads.filter { $0.projectID == projectID && !store.isDirectBotThread($0) }
     }
 
-    // MARK: - Bottom Quota Carousel Pill
+    // MARK: - Online Agents
 
     private var sidebarFooter: some View {
-        let quotas = store.carouselQuotas
-        let safeIndex = quotas.isEmpty ? 0 : (quotaCarouselIndex % quotas.count)
-        let currentQuota: EngineQuotaInfo? = quotas.isEmpty ? nil : quotas[safeIndex]
+        let online = store.bots.filter(\.isOnline)
+        let names = online.isEmpty ? L10n.t("quota.empty") : online.map(\.name).joined(separator: L10n.pick("、", ", "))
 
         return RitaGlassContainer(spacing: 8) {
-            VStack(spacing: 0) {
-                Button {
-                    store.showQuotaPopover.toggle()
-                } label: {
-                    HStack(spacing: 8) {
-                        if let quota = currentQuota {
-                            QuotaRingView(
-                                engine: quota.engineID,
-                                title: quota.engineID.displayName,
-                                remainingRatio: quota.remainingRatio,
-                                resetCountdown: quota.formattedResetCountdown,
-                                compact: true
-                            )
-                            .id(quota.engineID)
-                            .transition(.opacity)
-                        } else {
-                            Circle()
-                                .fill(store.readyEngineCount > 0 ? RitaPalette.statusReady : RitaPalette.statusWarning)
-                                .frame(width: 7, height: 7)
-                            Text("\(store.readyEngineCount)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.primary)
-                            Text("就绪")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                        }
-
-                        if quotas.count > 1 {
-                            VStack(spacing: 3) {
-                                ForEach(Array(quotas.enumerated()), id: \.element.engineID) { idx, _ in
-                                    Circle()
-                                        .fill(idx == safeIndex ? Color.primary.opacity(0.6) : Color.primary.opacity(0.18))
-                                        .frame(width: 3.5, height: 3.5)
-                                }
-                            }
-                            .accessibilityHidden(true)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                }
-                .buttonStyle(.plain)
-                .ritaGlass(in: Capsule(), interactive: true)
-                .onHover { hovering in
-                    isFooterHovered = hovering
-                }
-                .task(id: quotas.map(\.engineID)) {
-                    guard quotas.count > 1 else { return }
-                    while !Task.isCancelled {
-                        try? await Task.sleep(for: .seconds(5))
-                        guard !Task.isCancelled else { break }
-                        if !isFooterHovered && !store.showQuotaPopover && !reduceMotion {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                quotaCarouselIndex = (quotaCarouselIndex + 1) % quotas.count
-                            }
+            Button {
+                store.showQuotaPopover.toggle()
+            } label: {
+                HStack(spacing: -6 * scale) {
+                    if online.isEmpty {
+                        Image(systemName: "person.slash")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(online.prefix(10)) { bot in
+                            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.md)
+                                .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 5 * scale))
                         }
                     }
                 }
-                .contextMenu {
-                    if quotas.count > 1 {
-                        Button("切换下一个额度") {
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                                quotaCarouselIndex = (quotaCarouselIndex + 1) % quotas.count
-                            }
-                        }
-                    }
-                    Button("刷新额度") {
-                        Task { await store.probeEngines() }
-                    }
-                    Button("查看全部用量") {
-                        store.showQuotaPopover = true
+                .frame(maxWidth: .infinity, minHeight: RitaTokens.Icon.md * scale, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .ritaGlass(in: Capsule(), interactive: true)
+            .accessibilityLabel(L10n.t("quota.title"))
+            .accessibilityValue(names)
+            .help(names)
+            .contextMenu {
+                Button(L10n.pick("刷新额度", "Refresh Usage")) {
+                    Task {
+                        await store.refreshBalances(force: true)
+                        await store.probeEngines()
                     }
                 }
-                .popover(isPresented: $store.showQuotaPopover, arrowEdge: .trailing) {
-                    QuotaPopoverView(store: store)
+                Button(L10n.pick("查看全部用量", "Show All Usage")) {
+                    store.showQuotaPopover = true
                 }
+            }
+            .popover(isPresented: $store.showQuotaPopover, arrowEdge: .trailing) {
+                QuotaPopoverView(store: store)
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 10)

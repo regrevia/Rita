@@ -70,10 +70,6 @@ final class StreamingMessageBatcher {
         }
     }
 
-    func flushAll() {
-        for key in entries.keys { flush(key) }
-    }
-
     private func schedule(_ entry: inout Entry, for key: Key) {
         guard entry.text != entry.publishedText, let deadline = entry.scheduledPublish else { return }
         entry.task = Task { [weak self] in

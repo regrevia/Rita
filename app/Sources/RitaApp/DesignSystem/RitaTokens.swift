@@ -23,9 +23,9 @@ enum RitaTokens {
     }
 
     enum Ring {
-        static let sm: CGFloat = 18
-        static let md: CGFloat = 20
-        static let stroke: CGFloat = 2.5
+        static let sm: CGFloat = 12
+        static let md: CGFloat = 16
+        static let stroke: CGFloat = 2
     }
 
     enum StatusDot {

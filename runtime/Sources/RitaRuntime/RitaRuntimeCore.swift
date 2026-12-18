@@ -183,14 +183,14 @@ public actor RitaRuntimeCore {
         try await store.listThreads(projectID: projectID)
     }
 
-    public func createThread(_ req: CreateThreadRequest) async throws -> ThreadRecord {
+    public func createThread(_ req: CreateThreadRequest, members: [EngineID] = []) async throws -> ThreadRecord {
         let thread = ThreadRecord(
             projectID: req.projectID,
             title: req.title,
             engineID: req.engineID,
             apiBotID: req.apiBotID
         )
-        return try await store.createThread(thread)
+        return try await store.createThread(thread, members: members)
     }
 
     public func renameThread(id: String, title: String) async throws {
@@ -559,7 +559,9 @@ public actor RitaRuntimeCore {
         workingDirectory: String?,
         resumeSessionID: String? = nil,
         model: String? = nil,
-        permissionMode: BotPermissionMode = .ask
+        permissionMode: BotPermissionMode = .ask,
+        workspaceLease: WorkspaceLease? = nil,
+        waiting: @Sendable (Bool) async -> Void = { _ in }
     ) async -> AsyncThrowingStream<CLIStreamEvent, Error> {
         var effectiveModel = model
         if engine == .codex {
@@ -574,13 +576,23 @@ public actor RitaRuntimeCore {
                 effectiveModel = resolvedModel
             }
         }
+        let lease: WorkspaceLease?
+        do {
+            lease = try await WorkspaceLease.acquire(
+                directory: workingDirectory, engine: engine, resumeSessionID: resumeSessionID,
+                permissionMode: permissionMode, existing: workspaceLease, waiting: waiting
+            )
+            try Task.checkCancellation()
+        } catch {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
         return cliRunner.streamEvents(
             engine: engine,
             prompt: prompt,
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
             model: effectiveModel,
-            permissionMode: permissionMode
+            permissionMode: permissionMode, workspaceLease: lease
         )
     }
 
@@ -612,10 +624,12 @@ public actor RitaRuntimeCore {
         return "以下是本线程中你尚未看到的增量消息上下文：\n\(contextBlock)\n\n当前指令：\n\(prompt)"
     }
 
+    private static let mentionPattern = try? NSRegularExpression(pattern: #"(?<![\w.+-])@([A-Za-z0-9_-]+)(?![\w.-])"#)
+
     /// Parses `@Engine` mentions (e.g. `@Claude`, `@DSH`, `@Codex`, `@Antigravity`, `@WorkBuddy`)
     /// in order of appearance, deduplicated, shared across macOS Desktop and Web.
     public static func parseMentionedEngines(in prompt: String) -> [EngineID] {
-        guard let regex = try? NSRegularExpression(pattern: "@([A-Za-z0-9_-]+)") else { return [] }
+        guard prompt.contains("@"), let regex = mentionPattern else { return [] }
         let ns = prompt as NSString
         let matches = regex.matches(in: prompt, range: NSRange(location: 0, length: ns.length))
         var result: [EngineID] = []
@@ -651,9 +665,13 @@ public actor RitaRuntimeCore {
             proc.standardError = FileHandle.nullDevice
             do {
                 try proc.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                // Drain the pipe to avoid blocking Git, retaining only the prompt budget.
+                var data = Data()
+                while let chunk = try pipe.fileHandleForReading.read(upToCount: 32_768), !chunk.isEmpty {
+                    data.append(chunk.prefix(4096 - data.count))
+                }
                 proc.waitUntilExit()
-                return String(data: data.prefix(4096), encoding: .utf8) ?? ""
+                return String(decoding: data, as: UTF8.self)
             } catch {
                 return ""
             }

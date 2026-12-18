@@ -130,6 +130,7 @@ public enum PluginHookName: String, Codable, Sendable, CaseIterable {
     case beforeToolCall = "before_tool_call"
     case afterToolCall = "after_tool_call"
     case onMessage = "on_message"
+    case quota
 }
 
 public enum PluginRenderMode: String, Codable, Sendable {
