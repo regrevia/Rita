@@ -29,8 +29,8 @@ struct APIBotSettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section(L10n.pick("默认协调者", "Default Coordinator")) {
-                    Picker(L10n.pick("主协调 Harness", "Coordinator Harness"), selection: $store.preferredCoordinatorRaw) {
+                Section(L10n.pick("群聊", "Group Chat")) {
+                    Picker(L10n.pick("优先发言", "First speaker"), selection: $store.preferredCoordinatorRaw) {
                         Text(L10n.pick("自动（首个就绪 Agent）", "Auto (First Ready Agent)")).tag("")
                         ForEach(EngineID.allCases) { engine in
                             Text(engine.displayName).tag(engine.rawValue)

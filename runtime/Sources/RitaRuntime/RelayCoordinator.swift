@@ -58,7 +58,11 @@ public actor RelayCoordinator {
         var pinnedWorktree: String? = nil
         var pinnedBranch: String? = nil
 
-        if let thread = try await store.listThreads(projectID: projectID).first(where: { $0.id == threadID }),
+        if plan.mode == .discussion {
+            guard plan.maxRounds >= plan.participants.count + (plan.participants.first?.openFloor == true ? 0 : 1) else {
+                throw NSError(domain: "RitaRelay", code: 422, userInfo: [NSLocalizedDescriptionKey: "请增加发言预算或减少参与者"])
+            }
+        } else if let thread = try await store.listThreads(projectID: projectID).first(where: { $0.id == threadID }),
            let existingWT = thread.worktreePath,
            !existingWT.isEmpty,
            FileManager.default.fileExists(atPath: existingWT) {
@@ -108,6 +112,8 @@ public actor RelayCoordinator {
         runID: String,
         threadID: String,
         roundTimeoutSeconds: TimeInterval = 180,
+        messageID: String? = nil,
+        model: String? = nil,
         spokenParticipantKeys _: Set<String> = [],
         runner: @escaping @Sendable (RelayRunRecord, RelayParticipant) async throws -> String
     ) async throws -> (run: RelayRunRecord, cleanedOutput: String, action: RelayNextAction) {
@@ -128,6 +134,7 @@ public actor RelayCoordinator {
             // Execute round with wall-clock deadline (R10)
             let runSnapshot = current
             let rawOutput: String
+            var missed: String?
             do {
                 rawOutput = try await withThrowingTaskGroup(of: String.self) { group in
                     group.addTask {
@@ -146,22 +153,27 @@ public actor RelayCoordinator {
             } catch {
                 // Re-read to see if human interrupted while running
                 let latest = try await store.getLatestRelayRun(threadID: threadID) ?? current
-                if latest.generation != capturedGeneration || latest.status != .running {
+                if latest.id != runID || latest.generation != capturedGeneration || latest.status != .running {
                     return (latest, "", .discardStale)
                 }
                 var timedOutRun = latest
                 let isTimeout = (error as NSError).code == 408
-                timedOutRun.status = .waitingUser
-                timedOutRun.stopReason = isTimeout ? .timedOut : .engineError
-                timedOutRun.generation += 1
-                timedOutRun.updatedAt = Date()
-                try await store.updateRelayRun(timedOutRun)
-                await self.publishRelayEvent(timedOutRun)
-                return (
-                    timedOutRun,
-                    "",
-                    .waitForUser(question: error.localizedDescription, stopReason: timedOutRun.stopReason ?? .engineError)
-                )
+                if latest.isDiscussion && latest.currentRound < latest.synthesisRound && !Task.isCancelled && !(error is CancellationError) {
+                    missed = isTimeout ? "超时" : "未回应"
+                    rawOutput = ""
+                } else {
+                    timedOutRun.status = .waitingUser
+                    timedOutRun.stopReason = isTimeout ? .timedOut : .engineError
+                    timedOutRun.generation += 1
+                    timedOutRun.updatedAt = Date()
+                    try await store.updateRelayRun(timedOutRun)
+                    await self.publishRelayEvent(timedOutRun)
+                    return (
+                        timedOutRun,
+                        "",
+                        .waitForUser(question: error.localizedDescription, stopReason: timedOutRun.stopReason ?? .engineError)
+                    )
+                }
             }
 
             // Re-read authoritative row after slow execution for Freshness Check (R5)
@@ -174,7 +186,25 @@ public actor RelayCoordinator {
                 allowedParticipants: fresh.participants
             )
 
-            let nextHash = fresh.worktreePath.map { worktreeManager.computeProgressHash(in: $0) }
+            if fresh.isDiscussion, fresh.generation == capturedGeneration, fresh.status == .running,
+               let index = fresh.participants.firstIndex(where: { $0.participantKey == participant.participantKey }) {
+                let empty = cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                var followUp: String?
+                var question: String?
+                if !empty, fresh.currentRound <= fresh.participants.count,
+                   case .handoff(let target, let reason) = signal, target != participant.participantKey {
+                    question = reason
+                    followUp = target
+                }
+                let turn = DiscussionTurn(round: fresh.currentRound, messageID: empty ? nil : messageID,
+                                          model: model, text: cleaned, followUp: followUp,
+                                          failure: empty ? (missed ?? "未回应") : nil, question: question)
+                var turns = fresh.participants[index].turns ?? []
+                turns.removeAll { $0.round == fresh.currentRound }
+                turns.append(turn)
+                fresh.participants[index].turns = turns
+            }
+            let nextHash = fresh.isDiscussion ? nil : fresh.worktreePath.map { worktreeManager.computeProgressHash(in: $0) }
 
             let action = RelayLifecycle.decide(
                 run: fresh,
@@ -225,7 +255,7 @@ public actor RelayCoordinator {
                 fresh.status = stopReason == .done ? .done : .aborted
                 fresh.stopReason = stopReason
                 // Lazy cleanup: if worktree has zero changes (pure discussion), clean it quietly
-                if fresh.status == .done, let wt = fresh.worktreePath,
+                if !fresh.isDiscussion, fresh.status == .done, let wt = fresh.worktreePath,
                    worktreeManager.isWorkingTreeClean(in: wt),
                    let project = try? await store.listProjects().first(where: { $0.id == fresh.projectID }) {
                     try? worktreeManager.removeWorktree(repoPath: project.rootPath, worktreePath: wt, force: true)
@@ -234,8 +264,10 @@ public actor RelayCoordinator {
                     fresh.branchName = nil
                 }
                 try await store.updateRelayRun(fresh)
-                let doneNotice = Self.humanReadableStopNotice(stopReason: stopReason, rounds: fresh.currentRound, maxRounds: fresh.maxRounds)
-                _ = try? await store.insertMessage(MessageRecord(threadID: threadID, role: .system, content: doneNotice))
+                if !fresh.isOpenFloor {
+                    let doneNotice = Self.humanReadableStopNotice(stopReason: stopReason, rounds: fresh.currentRound, maxRounds: fresh.maxRounds)
+                    _ = try? await store.insertMessage(MessageRecord(threadID: threadID, role: .system, content: doneNotice))
+                }
                 await self.publishRelayEvent(fresh)
             }
 
@@ -296,12 +328,11 @@ public actor RelayCoordinator {
     /// P0-3 / R5: Human chime-in or pause button immediately cancels the active task & bumps `generation += 1`.
     @discardableResult
     public func interruptRelay(threadID: String) async throws -> RelayRunRecord? {
-        if let task = activeTasks.removeValue(forKey: threadID) {
-            task.cancel()
-        }
+        let interruptedTask = activeTasks.removeValue(forKey: threadID)
         guard let paused = try await store.interruptActiveRelay(threadID: threadID) else {
             return nil
         }
+        interruptedTask?.cancel()
         await publishRelayEvent(paused)
         return paused
     }
@@ -317,6 +348,11 @@ public actor RelayCoordinator {
             throw NSError(domain: "RitaRelay", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前会话没有可恢复的接力"])
         }
         if let prompt = humanPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+            if latest.isDiscussion {
+                var revisions = latest.participants[0].revisions ?? []
+                revisions.append(String(prompt.prefix(1200)))
+                latest.participants[0].revisions = Array(revisions.suffix(4))
+            }
             _ = try await store.insertMessage(
                 MessageRecord(threadID: threadID, role: .user, content: prompt)
             )

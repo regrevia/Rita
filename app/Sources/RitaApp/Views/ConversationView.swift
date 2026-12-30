@@ -113,7 +113,15 @@ struct ConversationView: View {
                                     onOpenInspector: { tab in store.openInspector(tab: tab) }
                                 )
                                 .equatable()
+                                .background(store.searchTargetID == message.id ? Color.yellow.opacity(0.15) : Color.clear)
                                 .id(message.id)
+                                if let relay = store.currentThreadRelay, relay.isDiscussion, !relay.isOpenFloor, relay.status == .done,
+                                   relay.activeParticipant?.turns?.last?.messageID == message.id {
+                                    DiscussionActions(run: relay, conclusion: message.content) { id in
+                                        Task { await store.revealMessage(id, in: relay.threadID) }
+                                    }
+                                    .id(relay.id)
+                                }
                             }
                         }
 
@@ -164,16 +172,28 @@ struct ConversationView: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .ritaSoftScrollEdge()
+                .task(id: store.searchTargetID) {
+                    guard let id = store.searchTargetID,
+                          let index = store.currentMessages.firstIndex(where: { $0.id == id }) else { return }
+                    visibleMessageLimit = max(visibleMessageLimit, store.currentMessages.count - index)
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(id, anchor: .top)
+                    try? await Task.sleep(for: .seconds(2))
+                    if !Task.isCancelled && store.searchTargetID == id { store.searchTargetID = nil }
+                }
                 .task(id: store.selectedThreadID) {
+                    guard store.searchTargetID == nil else { hasAnchoredBottom = true; return }
                     hasAnchoredBottom = false
                     visibleMessageLimit = 30
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     try? await Task.sleep(for: .milliseconds(80))
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    guard !Task.isCancelled else { return }
+                    if store.searchTargetID == nil { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
                     hasAnchoredBottom = true
                 }
                 .onChange(of: store.currentMessages.last?.id) { _, newID in
-                    guard newID != nil, !isLoadingOlderMessages else { return }
+                    guard store.searchTargetID == nil, newID != nil, !isLoadingOlderMessages else { return }
                     if hasAnchoredBottom {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
@@ -183,18 +203,18 @@ struct ConversationView: View {
                     }
                 }
                 .onChange(of: store.currentMessages.last?.content.count ?? 0) { _, newLen in
-                    guard store.isStreaming, newLen > 0 else { return }
+                    guard store.searchTargetID == nil, store.isStreaming, newLen > 0 else { return }
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
                 .onChange(of: store.currentTypingEngines.count) { _, newCount in
-                    guard newCount > 0 else { return }
+                    guard store.searchTargetID == nil, newCount > 0 else { return }
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
 
             VStack(spacing: 10) {
                 if let relay = store.currentThreadRelay,
-                   relay.status == .running || isResumable(relay) || (relay.status == .done && relay.worktreePath != nil) {
+                   relay.status == .running || isResumable(relay) {
                     relayStatusStrip(relay)
                 }
 
@@ -481,8 +501,8 @@ struct ConversationView: View {
                 }
 
                 if !store.pendingAttachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 8) {
                             ForEach(store.pendingAttachments) { item in
                                 RitaAttachmentThumbnail(
                                     attachment: item,
@@ -494,17 +514,21 @@ struct ConversationView: View {
                         .padding(.horizontal, 2)
                         .padding(.top, 2)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 HStack(alignment: .bottom, spacing: 10) {
                     MentionComposerTextView(
                         text: $store.composerText,
                         placeholder: L10n.t("composer.placeholder"),
+                        scale: scale,
+                        onPaste: { store.pasteAttachments($0) },
                         onSubmit: {
                             Task { await store.sendMessage() }
                         }
                     )
                     .focused($composerFocused)
+                    .disabled(store.showCommandPalette)
 
                     if store.isStreaming {
                         Button {
@@ -521,6 +545,7 @@ struct ConversationView: View {
                         }
                         .buttonStyle(.plain)
                         .ritaGlass(in: Circle(), interactive: true)
+                        .accessibilityLabel(L10n.t("composer.stop"))
                         .help(L10n.t("composer.stop"))
                     }
                     let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -631,6 +656,7 @@ struct ConversationView: View {
     }
 
     private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        let threadID = store.selectedThreadID
         var accepted = false
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             accepted = true
@@ -643,9 +669,10 @@ struct ConversationView: View {
                 } else {
                     url = nil
                 }
-                if let path = url?.path {
+                if let url, url.isFileURL {
                     Task { @MainActor in
-                        store.attachFile(path: path)
+                        guard store.selectedThreadID == threadID else { return }
+                        store.attachFile(path: url.path)
                     }
                 }
             }
@@ -708,18 +735,7 @@ struct ConversationView: View {
                             Task { await store.dismissCurrentRelay() }
                         }
                     }
-                    if relay.worktreePath != nil, relay.branchName != nil {
-                        RitaIconButton("arrow.triangle.merge", help: L10n.pick("预检并合回主分支", "Preflight & Merge")) {
-                            Task { await store.mergeCurrentRelayWorktree() }
-                        }
-                    }
                 }
-            }
-
-            if let mergeMsg = store.relayMergeStatusMessage {
-                Text(mergeMsg)
-                    .font(.caption)
-                    .foregroundStyle(store.relayMergeIsError ? RitaPalette.statusError : .secondary)
             }
         }
         .padding(.horizontal, 12)
@@ -988,6 +1004,7 @@ private struct ThreadModelPicker: View {
 }
 
 private struct MessageRowView: View, Equatable {
+    @Environment(\.ritaScale) private var scale
     let message: PrototypeMessage
     let customAvatar: String?
     let isLatest: Bool
@@ -1076,14 +1093,15 @@ private struct MessageRowView: View, Equatable {
             Spacer(minLength: 120)
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.attachments.isEmpty {
-                    HStack(spacing: 8) {
-                        ForEach(message.attachments) { item in
-                            RitaAttachmentThumbnail(
-                                attachment: item,
-                                onQuoteToComposer: onQuoteFile
-                            )
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 8) {
+                            ForEach(message.attachments) { item in
+                                RitaAttachmentThumbnail(attachment: item, onQuoteToComposer: onQuoteFile)
+                            }
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .defaultScrollAnchor(.trailing)
                 }
 
                 if let replyPreview = message.replyPreview, !replyPreview.isEmpty {
@@ -1096,7 +1114,7 @@ private struct MessageRowView: View, Equatable {
 
                 if !message.content.isEmpty {
                     Text(MentionHighlighter.attributedString(for: message.content))
-                        .font(.body)
+                        .font(.system(size: 13 * scale))
                         .foregroundStyle(.primary)
                         .lineSpacing(4)
                         .textSelection(.enabled)
@@ -1268,7 +1286,7 @@ private enum MentionHighlighter {
                   let lower = AttributedString.Index(swiftRange.lowerBound, within: result),
                   let upper = AttributedString.Index(swiftRange.upperBound, within: result) else { continue }
             result[lower..<upper].foregroundColor = Color.accentColor
-            result[lower..<upper].font = .body.weight(.semibold)
+            result[lower..<upper].inlinePresentationIntent = .stronglyEmphasized
         }
         return result
     }
@@ -1276,9 +1294,42 @@ private enum MentionHighlighter {
 
 /// Lightweight, IME-safe native `NSTextView` composer that highlights `@mentions` in real time,
 /// sends on `Enter`, inserts newline on `Shift+Enter`, and auto-sizes cleanly from 1 to 6 lines.
+final class AttachmentTextView: NSTextView {
+    var onPaste: ((NSPasteboard) -> Bool)?
+
+    override func paste(_ sender: Any?) {
+        if onPaste?(.general) != true { super.paste(sender) }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if window?.firstResponder === self, event.charactersIgnoringModifiers?.lowercased() == "v",
+           flags == .control || flags == .command {
+            paste(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command,.control,.option,.shift]) == .control,
+           event.charactersIgnoringModifiers?.lowercased() == "v" {
+            paste(nil)
+        } else { super.keyDown(with: event) }
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)),
+           NSPasteboard.general.availableType(from: [.fileURL, .png, .tiff, .init("public.jpeg")]) != nil { return true }
+        return super.validateUserInterfaceItem(item)
+    }
+}
+
 private struct MentionComposerTextView: View {
     @Binding var text: String
     let placeholder: String
+    let scale: CGFloat
+    let onPaste: (NSPasteboard) -> Bool
     let onSubmit: () -> Void
     @State private var measuredHeight: CGFloat = 24
 
@@ -1286,7 +1337,7 @@ private struct MentionComposerTextView: View {
         ZStack(alignment: .topLeading) {
             if text.isEmpty {
                 Text(placeholder)
-                    .font(.body)
+                    .font(.system(size: NSFont.systemFontSize * scale))
                     .foregroundStyle(.tertiary)
                     .padding(.top, 2)
                     .padding(.leading, 2)
@@ -1295,9 +1346,9 @@ private struct MentionComposerTextView: View {
             MentionComposerRepresentable(
                 text: $text,
                 measuredHeight: $measuredHeight,
-                onSubmit: onSubmit
+                scale: scale, onPaste: onPaste, onSubmit: onSubmit
             )
-            .frame(height: min(max(measuredHeight, 24), 124))
+            .frame(height: min(max(measuredHeight, 24 * scale), 124 * scale))
         }
     }
 }
@@ -1305,6 +1356,8 @@ private struct MentionComposerTextView: View {
 private struct MentionComposerRepresentable: NSViewRepresentable {
     @Binding var text: String
     @Binding var measuredHeight: CGFloat
+    let scale: CGFloat
+    let onPaste: (NSPasteboard) -> Bool
     let onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1319,7 +1372,8 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
         scrollView.borderType = .noBorder
         scrollView.autohidesScrollers = true
 
-        let textView = NSTextView()
+        let textView = AttachmentTextView()
+        textView.onPaste = { [weak coordinator = context.coordinator] board in coordinator?.parent.onPaste(board) ?? false }
         textView.delegate = context.coordinator
         textView.drawsBackground = false
         textView.isRichText = false
@@ -1328,7 +1382,7 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
-        textView.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        textView.font = NSFont.systemFont(ofSize: NSFont.systemFontSize * scale)
         textView.textColor = .labelColor
         textView.insertionPointColor = .labelColor
         textView.textContainerInset = NSSize(width: 0, height: 2)
@@ -1346,8 +1400,13 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        let resized = context.coordinator.parent.scale != scale
         context.coordinator.parent = self
         guard let textView = context.coordinator.textView else { return }
+        if resized {
+            context.coordinator.applyHighlighting(to: textView)
+            context.coordinator.updateHeight(for: textView)
+        }
         if !textView.hasMarkedText(), textView.string != text {
             let selected = textView.selectedRange()
             textView.string = text
@@ -1397,8 +1456,8 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
             guard !textView.hasMarkedText(), let storage = textView.textStorage else { return }
             let raw = textView.string
             let fullRange = NSRange(location: 0, length: (raw as NSString).length)
-            let baseFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-            let mentionFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+            let baseFont = NSFont.systemFont(ofSize: NSFont.systemFontSize * parent.scale)
+            let mentionFont = NSFont.systemFont(ofSize: NSFont.systemFontSize * parent.scale, weight: .semibold)
             let mentionBg = NSColor.controlAccentColor.withAlphaComponent(0.11)
 
             storage.beginEditing()
@@ -1425,13 +1484,77 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
                   let container = textView.textContainer else { return }
             layoutManager.ensureLayout(for: container)
             let used = layoutManager.usedRect(for: container).height + 6
-            let target = min(max(ceil(used), 24), 124)
+            let target = min(max(ceil(used), 24 * parent.scale), 124 * parent.scale)
             if abs(parent.measuredHeight - target) > 0.5 {
                 DispatchQueue.main.async {
                     self.parent.measuredHeight = target
                 }
             }
-            textView.enclosingScrollView?.hasVerticalScroller = used > 124
+            textView.enclosingScrollView?.hasVerticalScroller = used > 124 * parent.scale
+        }
+    }
+}
+
+
+private struct DiscussionActions: View {
+    let run: RelayRunRecord
+    let conclusion: String
+    let reveal: (String) -> Void
+    @State private var draft = ""
+    @State private var editing = false
+    @State private var saveError: String?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Menu {
+                ForEach(run.participants) { member in
+                    ForEach(member.turns ?? [], id: \.round) { turn in
+                        if turn.round < run.currentRound {
+                            Button {
+                                if let id = turn.messageID { reveal(id) }
+                            } label: {
+                                Text("\(member.displayName)  \(turn.round)  \(turn.failure ?? String(turn.excerpt.prefix(24)))")
+                                    .monospacedDigit()
+                            }
+                            .disabled(turn.messageID == nil)
+                        }
+                    }
+                }
+            } label: {
+                Label(L10n.pick("发言依据", "Sources"), systemImage: "text.quote")
+            }
+            .fixedSize()
+            RitaIconButton("square.and.pencil", help: L10n.pick("编辑并导出结论", "Edit and export summary")) {
+                draft = conclusion
+                saveError = nil
+                editing = true
+            }
+            .sheet(isPresented: $editing) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(L10n.pick("主持人建议", "Moderator proposal")).font(.headline)
+                    TextEditor(text: $draft).font(.body)
+                    if let saveError { Text(saveError).foregroundStyle(RitaPalette.statusError) }
+                    HStack {
+                        Button(L10n.pick("关闭", "Close")) { editing = false }.keyboardShortcut(.cancelAction)
+                        Spacer()
+                        Button(L10n.pick("复制", "Copy")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(draft, forType: .string)
+                        }
+                        Button(L10n.pick("保存 Markdown", "Save Markdown")) {
+                            let panel = NSSavePanel()
+                            panel.nameFieldStringValue = "Rita.md"
+                            guard panel.runModal() == .OK, let url = panel.url else { return }
+                            do {
+                                try draft.write(to: url, atomically: true, encoding: .utf8)
+                                editing = false
+                            } catch { saveError = error.localizedDescription }
+                        }
+                    }
+                }
+                .padding(20)
+                .frame(width: 540, height: 380)
+            }
         }
     }
 }

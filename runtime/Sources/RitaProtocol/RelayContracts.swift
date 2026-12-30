@@ -32,6 +32,28 @@ public enum RelayResumeTarget: Codable, Sendable, Equatable {
 }
 
 /// A participant in a lightweight natural-language relay workflow.
+public enum RelayMode: String, Codable, Sendable { case discussion, workflow }
+
+public struct DiscussionTurn: Codable, Sendable, Equatable {
+    public let round: Int
+    public let messageID: String?
+    public let model: String?
+    public let excerpt: String
+    public let followUp: String?
+    public let failure: String?
+    public let question: String?
+
+    public init(round: Int, messageID: String?, model: String?, text: String, followUp: String?, failure: String?, question: String? = nil) {
+        self.round = round
+        self.messageID = messageID
+        self.model = model
+        self.excerpt = text.count > 1500 ? String(text.prefix(1100)) + "…[截断]…" + text.suffix(400) : text
+        self.followUp = followUp
+        self.failure = failure
+        self.question = question.map { String($0.prefix(300)) }
+    }
+}
+
 public struct RelayParticipant: Codable, Sendable, Equatable, Identifiable {
     public var id: String { participantKey }
     /// Participant key: `"engine:codex"` or `"api:<botID>"`.
@@ -44,14 +66,25 @@ public struct RelayParticipant: Codable, Sendable, Equatable, Identifiable {
     public let isReadOnlyReviewer: Bool
     /// Optional model alias requested in natural language (e.g. `"opus"`, `"sonnet"`, `"gpt-5.4"`).
     public let modelHint: String?
+    public var mode: RelayMode?
+    public var allowsEdits: Bool?
+    public var turns: [DiscussionTurn]?
+    public var revisions: [String]?
+    public var moderatorKey: String?
+    public var openFloor: Bool?
+    public var isDiscussion: Bool { mode == .discussion || (mode == nil && role == "圆桌讨论") }
 
     public init(
         engineID: EngineID,
         role: String,
+        mode: RelayMode = .workflow,
+        allowsEdits: Bool = false,
         isReadOnlyReviewer: Bool = false,
         modelHint: String? = nil
     ) {
         self.participantKey = "engine:\(engineID.rawValue)"
+        self.mode = mode
+        self.allowsEdits = allowsEdits
         self.engineID = engineID
         self.apiBotID = nil
         self.displayName = modelHint.map { "\(engineID.displayName) (\($0))" } ?? engineID.displayName
@@ -83,7 +116,7 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
     public let threadID: String
     public let projectID: String
     public let goal: String
-    public let participants: [RelayParticipant]
+    public var participants: [RelayParticipant]
     public var status: RelayStatus
     public var currentRound: Int
     public let maxRounds: Int
@@ -149,6 +182,26 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
         self.updatedAt = updatedAt
     }
 
+    public var isDiscussion: Bool { participants.contains(where: \.isDiscussion) }
+    public var isOpenFloor: Bool { isDiscussion && participants.first?.openFloor == true }
+    public var followUps: [String] {
+        var keys: [String] = []
+        for member in participants {
+            if let key = member.turns?.first?.followUp, !keys.contains(key) { keys.append(key) }
+        }
+        return Array(keys.prefix(min(2, max(0, maxRounds - participants.count - 1))))
+    }
+    public var synthesisRound: Int { participants.count + followUps.count + 1 }
+    public var discussionContext: String {
+        let evidence = participants.flatMap { member in
+            (member.turns ?? []).map { turn in
+                let question = turn.question.map { " 追问 \(turn.followUp ?? "")：\($0)" } ?? ""
+                return "[\(turn.messageID ?? "—")] \(member.displayName) #\(turn.round) \(turn.failure ?? turn.excerpt)\(question)"
+            }
+        }
+        return (evidence + (participants.first?.revisions ?? []).map { "用户修订：\($0)" }).joined(separator: "\n")
+    }
+
     public var activeParticipant: RelayParticipant? {
         guard let key = activeParticipantKey else { return participants.first }
         return participants.first(where: { $0.participantKey == key })
@@ -173,6 +226,7 @@ public enum RelayNextAction: Sendable, Equatable {
 
 /// Result of natural-language relay intent parsing.
 public struct RelayIntentPlan: Sendable, Equatable {
+    public var mode: RelayMode { participants.contains(where: \.isDiscussion) ? .discussion : .workflow }
     public let goal: String
     public let participants: [RelayParticipant]
     public let maxRounds: Int

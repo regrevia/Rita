@@ -2,6 +2,11 @@ import XCTest
 @testable import RitaApp
 
 final class MarkdownParserTests: XCTestCase {
+    func testTablePreservesPipes() {
+        let blocks = MarkdownParser().blocks(for: "| Key | Value |\n| --- | --- |\n| a\\|b | `x|y` |")
+        XCTAssertEqual(blocks, [.table(id: 0, headers: ["Key", "Value"], rows: [["a|b", "`x|y`"]])])
+    }
+
     func testStreamingMatchesFullParseThroughFencesAndReplacements() {
         let parser = MarkdownParser()
         var source = ""

@@ -561,6 +561,7 @@ public actor RitaRuntimeCore {
         resumeSessionID: String? = nil,
         model: String? = nil,
         permissionMode: BotPermissionMode = .ask,
+        discussion: Bool = false,
         workspaceLease: WorkspaceLease? = nil,
         waiting: @Sendable (Bool) async -> Void = { _ in }
     ) async -> AsyncThrowingStream<CLIStreamEvent, Error> {
@@ -593,7 +594,7 @@ public actor RitaRuntimeCore {
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
             model: effectiveModel,
-            permissionMode: permissionMode, workspaceLease: lease
+            permissionMode: permissionMode, discussion: discussion, workspaceLease: lease
         )
     }
 

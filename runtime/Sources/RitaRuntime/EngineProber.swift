@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import RitaProtocol
 
 public struct CodexConfigInspection: Sendable, Equatable {
@@ -34,7 +35,7 @@ public struct EngineProber: Sendable {
     public init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = NSHomeDirectory(),
-        versionTimeoutSeconds: TimeInterval = 3.0
+        versionTimeoutSeconds: TimeInterval = 6.0
     ) {
         self.environment = environment
         self.homeDirectory = homeDirectory
@@ -728,6 +729,7 @@ public struct EngineProber: Sendable {
                 process.arguments = arguments
                 process.environment = env
 
+                process.standardInput = FileHandle.nullDevice
                 let outPipe = Pipe()
                 let errPipe = Pipe()
                 process.standardOutput = outPipe
@@ -740,19 +742,32 @@ public struct EngineProber: Sendable {
                     return
                 }
 
-                let deadline = Date().addingTimeInterval(timeout)
-                while process.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.03)
+                // Drain both streams while the child is alive. Keep stdout preferred over diagnostics.
+                let handles = [outPipe.fileHandleForReading, errPipe.fileHandleForReading]
+                let descriptors = handles.map(\.fileDescriptor)
+                for fd in descriptors { _ = fcntl(fd, F_SETFL, O_NONBLOCK) }
+                var data = [Data(), Data()]
+                var buffer = [UInt8](repeating: 0, count: 16_384)
+                let deadline = ContinuousClock.now + .seconds(timeout)
+                while true {
+                    var drained = false
+                    for (index, fd) in descriptors.enumerated() {
+                        let count = read(fd, &buffer, buffer.count)
+                        if count > 0 {
+                            data[index].append(contentsOf: buffer.prefix(min(count, 524_288 - data[index].count)))
+                            drained = true
+                        }
+                    }
+                    if !process.isRunning && !drained { break }
+                    if ContinuousClock.now >= deadline {
+                        if process.isRunning { process.terminate() }
+                        continuation.resume(returning: .failure(ProbeExecError.timedOut))
+                        return
+                    }
+                    if !drained { Thread.sleep(forTimeInterval: 0.02) }
                 }
-
-                if process.isRunning {
-                    process.terminate()
-                    continuation.resume(returning: .failure(ProbeExecError.timedOut))
-                    return
-                }
-
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let outData = data[0]
+                let errData = data[1]
                 let outStr = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 

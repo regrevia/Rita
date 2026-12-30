@@ -488,6 +488,93 @@ final class PipelineCLITests: XCTestCase {
         }
     }
 
+    func testDiscussionCoverageRecoveryAndSynthesis() async throws {
+        let dir = try makeTempDir()
+        let core = try makeCore(dir: dir, environment: [:])
+        let project = try await core.createProject(CreateProjectRequest(name: "Demo", rootPath: dir.path))
+        let plan = try XCTUnwrap(RelayLifecycle.parseIntent(
+            from: "@Codex @Claude Code @Antigravity @WorkBuddy @DeepSeek Harness 你们能聊会天，给一个 Rita 的开发 spec 吗"))
+        XCTAssertEqual(plan.mode, .discussion)
+        XCTAssertEqual(plan.maxRounds, 8)
+        XCTAssertTrue(plan.participants.allSatisfy { $0.allowsEdits == false })
+        for extra in [false, true] {
+            let thread = try await core.createThread(CreateThreadRequest(projectID: project.id, title: "Test", engineID: .codex))
+            var run = try await core.relayCoordinator.beginRelay(threadID: thread.id, projectID: project.id, repoPath: dir.path, plan: plan)
+            XCTAssertNil(run.worktreePath)
+            var order: [String] = []
+            while run.status == .running && order.count < 9 {
+                let n = run.currentRound
+                order.append(run.activeParticipantKey ?? "")
+                if n == 2 {
+                    _ = try await core.recoverStaleRelays(staleThresholdSeconds: 0, now: Date().addingTimeInterval(10))
+                    let saved = try await core.latestRelay(threadID: thread.id)
+                    XCTAssertEqual(saved?.status, .waitingUser)
+                    run = try await core.resumeRelay(threadID: thread.id, humanPrompt: "只考虑个人版")
+                    XCTAssertEqual(run.currentRound, n)
+                }
+                if n == (extra ? 8 : 6) {
+                    let prompt = RelayLifecycle.buildRelayPromptHarness(run: run, participant: plan.participants[0], deltaContext: "", gitDiffStat: nil)
+                    for token in ["反对", "截断", "id-1", "超时", "只考虑个人版"] { XCTAssertTrue(prompt.contains(token)) }
+                }
+                let result = try await core.relayCoordinator.executeSerializedRound(
+                    runID: run.id, threadID: thread.id, roundTimeoutSeconds: n == 3 ? 0.06 : 2,
+                    messageID: "id-\(n)", model: "test"
+                ) { _, _ in
+                    if n == 1 { return "反对" + String(repeating: "长", count: 5000) + "\n[DONE]" }
+                    if n == 3 { try await Task.sleep(for: .seconds(1)) }
+                    if extra && n == 2 { return "有争议\n[HANDOFF: @codex 成本]" }
+                    if extra && n == 4 { return "有争议\n[HANDOFF: @claude 范围]" }
+                    return "建议\n[DONE]"
+                }
+                run = result.run
+            }
+            XCTAssertEqual(run.status, .done)
+            XCTAssertEqual(order, plan.participants.map(\.participantKey) + (extra ? ["engine:codex", "engine:claude"] : []) + ["engine:codex"])
+            XCTAssertEqual(run.participants.first?.turns?.first?.model, "test")
+        }
+    }
+
+    func testOpenFloorForwardsOriginalAndStopsWithoutSynthesis() throws {
+        let input = "自由发言，比较一下这两个设计"
+        let plan = try XCTUnwrap(RelayLifecycle.parseIntent(from: input, availableEngines: [.claude, .codex, .workbuddy]))
+        XCTAssertEqual(plan.maxRounds, 3)
+        var run = RelayRunRecord(threadID: "t", projectID: "p", goal: plan.goal, participants: plan.participants,
+                                 currentRound: 1, maxRounds: 3, activeParticipantKey: plan.participants[0].participantKey)
+        for (i, member) in plan.participants.enumerated() {
+            run.currentRound = i + 1
+            run.activeParticipantKey = member.participantKey
+            let prompt = RelayLifecycle.buildRelayPromptHarness(run: run, participant: member, deltaContext: "", gitDiffStat: nil)
+            XCTAssertTrue(prompt.contains(input))
+            let action = RelayLifecycle.decide(run: run, capturedGeneration: run.generation, signal: .done, currentProgressHash: nil)
+            if i == 2 { XCTAssertEqual(action, .complete(stopReason: .done)) }
+            else { XCTAssertEqual(action, .dispatch(participantKey: plan.participants[i+1].participantKey,
+                                                     nextRound: i+2, handoffReason: "请回应上一轮观点")) }
+        }
+    }
+
+    func testDiscussionReadOnlyAndNoEvidence() throws {
+        for engine in [EngineID.claude, .workbuddy, .codex] {
+            let args = CLIRunner.buildArguments(engine: engine, prompt: "hello", workingDirectory: nil, discussion: true)
+            XCTAssertFalse(args.contains("acceptEdits"))
+            if engine == .codex { XCTAssertTrue(args.contains("read-only")) }
+            else {
+                XCTAssertEqual(args[try XCTUnwrap(args.firstIndex(of: "--tools")) + 1], "")
+                XCTAssertTrue(args.contains("--strict-mcp-config"))
+            }
+        }
+        for engine in [EngineID.antigravity, .dsh] {
+            XCTAssertFalse(CLIRunner.supportsDiscussion(engine, path: "/tmp/test"))
+        }
+        XCTAssertNil(RelayLifecycle.parseIntent(from: "给一个 spec", allowImplicitDiscussion: false))
+        XCTAssertEqual(RelayLifecycle.parseIntent(from: "先讨论再开发，Codex 实现，Claude 审阅")?.mode, .discussion)
+        let plan = try XCTUnwrap(RelayLifecycle.parseIntent(from: "Codex Claude 给一份开发方案"))
+        XCTAssertEqual(plan.mode, .discussion)
+        let run = RelayRunRecord(threadID: "t", projectID: "p", goal: plan.goal, participants: plan.participants,
+                                 currentRound: 2, activeParticipantKey: "engine:claude")
+        guard case .waitForUser = RelayLifecycle.decide(run: run, capturedGeneration: 1, signal: .done,
+            currentProgressHash: nil, hasOutput: false) else { return XCTFail("No evidence") }
+    }
+
     func testRoundTableDiscussionIntentAutoSelectsReadyEnginesAndPingPongsCleanly() {
         // Unnamed discussion prompt picks first 2 ready engines in order (coordinator first).
         let plan = RelayLifecycle.parseIntent(
@@ -497,7 +584,7 @@ final class PipelineCLITests: XCTestCase {
         XCTAssertNotNil(plan)
         XCTAssertEqual(plan?.participants.map(\.engineID), [.codex, .claude])
         XCTAssertEqual(plan?.participants.map(\.role), ["圆桌讨论", "圆桌讨论"])
-        XCTAssertEqual(plan?.maxRounds, 4)
+        XCTAssertEqual(plan?.maxRounds, 5)
 
         // Multi-turn ping-pong: round 1 (codex) -> round 2 (claude) -> round 3 (codex) -> [DONE] completes.
         guard let plan else { return }
@@ -517,7 +604,7 @@ final class PipelineCLITests: XCTestCase {
         run.currentRound = 2
         run.activeParticipantKey = "engine:claude"
         let r3 = RelayLifecycle.decide(run: run, capturedGeneration: run.generation, signal: .none, currentProgressHash: nil)
-        XCTAssertEqual(r3, .dispatch(participantKey: "engine:codex", nextRound: 3, handoffReason: "请回应上一轮观点"))
+        XCTAssertEqual(r3, .dispatch(participantKey: "engine:codex", nextRound: 3, handoffReason: "主持人综合"))
 
         run.currentRound = 3
         run.activeParticipantKey = "engine:codex"

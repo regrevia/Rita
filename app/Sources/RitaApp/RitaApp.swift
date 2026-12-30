@@ -24,6 +24,7 @@ struct RitaDesktopApp: App {
             MainWorkspaceView(store: store)
                 .frame(minWidth: 960, minHeight: 640)
                 .environment(\.ritaScale, store.uiScale)
+                .environment(store)
                 .dynamicTypeSize(RitaTokens.dynamicTypeSize(for: store.uiScale))
                 .task {
                     await store.bootstrap()
@@ -99,10 +100,11 @@ struct RitaDesktopApp: App {
 
         NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
             if event.modifierFlags.contains(.control), event.scrollingDeltaY != 0 {
-                let step: CGFloat = event.scrollingDeltaY > 0 ? 0.04 : -0.04
-                Task { @MainActor in
-                    store.adjustZoom(delta: step)
-                }
+                guard event.momentumPhase.isEmpty else { return nil }
+                let delta = event.hasPreciseScrollingDeltas
+                    ? min(0.04, max(-0.04, event.scrollingDeltaY * 0.005))
+                    : (event.scrollingDeltaY > 0 ? 0.04 : -0.04)
+                store.adjustZoom(delta: delta)
                 return nil
             }
             return event

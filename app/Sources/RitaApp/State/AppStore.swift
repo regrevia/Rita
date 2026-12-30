@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import UniformTypeIdentifiers
 import Observation
 import UserNotifications
 import RitaProtocol
@@ -26,13 +27,12 @@ struct MessageAttachment: Identifiable, Equatable {
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
         let ext = url.pathExtension.lowercased()
-        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"]
         let name = url.lastPathComponent.isEmpty ? path : url.lastPathComponent
         return MessageAttachment(
             id: UUID().uuidString,
             path: path,
             displayName: isDir.boolValue ? "\(name)/" : name,
-            isImage: !isDir.boolValue && imageExts.contains(ext),
+            isImage: !isDir.boolValue && UTType(filenameExtension: ext)?.conforms(to: .image) == true,
             isDirectory: isDir.boolValue
         )
     }
@@ -304,6 +304,7 @@ final class AppStore {
     var selectedThreadID: String? {
         didSet {
             guard oldValue != selectedThreadID else { return }
+            searchTargetID = nil
             if let id = oldValue, !composerText.isEmpty || quotedMessage != nil || !pendingAttachments.isEmpty,
                threads.contains(where: { $0.id == id }) {
                 drafts[id] = ComposerDraft(text: composerText, quote: quotedMessage, attachments: pendingAttachments)
@@ -332,7 +333,7 @@ final class AppStore {
     func orderedOnlineEngines(in threadID: String) -> [EngineID] {
         let readyIDs = Set(engines.filter { $0.status == .ready }.map(\.id))
         let room = roomMembers(for: threadID).filter { readyIDs.contains($0) }
-        var base = room.isEmpty ? engines.filter { $0.status == .ready }.map(\.id) : room
+        var base = room
         let coord = effectiveCoordinatorEngine
         if let idx = base.firstIndex(of: coord), idx != 0 {
             base.remove(at: idx)
@@ -468,12 +469,26 @@ final class AppStore {
     var showAPIBotSheet = false
     var showCommandPalette = false
     var showInspector = false
+    var previewFileURL: URL?
+
+    func previewFile(_ url: URL) {
+        if url.hasDirectoryPath {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        previewFileURL = url
+        openInspector(tab: .files)
+    }
+
     var inspectorTab: InspectorTab = .files
     var expandedAgentIDs: Set<String> = []
     var expandedAgentThreadListIDs: Set<String> = []
     var activeRelayByThread: [String: RelayRunRecord] = [:]
-    var relayMergeStatusMessage: String?
-    var relayMergeIsError: Bool = false
+    var searchTargetID: String?
+    var canMergeRelay: Bool {
+        guard let relay = currentThreadRelay else { return false }
+        return relay.status == .done && !relay.isDiscussion && relay.worktreePath != nil && relay.branchName != nil
+    }
 
     var currentThreadRelay: RelayRunRecord? {
         guard let tid = selectedThreadID else { return nil }
@@ -1084,8 +1099,31 @@ final class AppStore {
             authorKey: key,
             engineID: engine,
             content: record.content,
+            attachments: record.attachmentPaths.map(MessageAttachment.from),
             timestamp: record.createdAt
         )
+    }
+
+    func searchMessages(_ query: String) async throws -> [(threadID: String, id: String, snippet: String)] {
+        guard let core = runtimeCore else { return [] }
+        return try await core.store.searchMessages(query)
+    }
+
+    func revealMessage(_ id: String, in threadID: String) async {
+        guard threads.contains(where: { $0.id == threadID }) else { return }
+        sidebarSelection = .thread(threadID)
+        await handleSidebarSelectionChange(.thread(threadID))
+        while selectedThreadID == threadID, !currentMessages.contains(where: { $0.id == id }),
+              let cursor = olderMessageCursors[threadID] {
+            await loadOlderMessages(threadID: threadID)
+            if olderMessageCursors[threadID] == cursor { return }
+        }
+        guard selectedThreadID == threadID, sidebarSelection == .thread(threadID) else { return }
+        if currentMessages.contains(where: { $0.id == id }) {
+            searchTargetID = id
+        } else {
+            errorByThread[threadID] = L10n.pick("找不到这条消息", "Message unavailable")
+        }
     }
 
     func loadOlderMessages(threadID: String) async {
@@ -1722,6 +1760,33 @@ final class AppStore {
         composerText = "请接手继续处理上述结论："
     }
 
+    func pasteAttachments(_ board: NSPasteboard, directory: URL? = nil) -> Bool {
+        let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        if !files.isEmpty {
+            for url in files { attachFile(path: url.path) }
+            return true
+        }
+        guard let items = board.pasteboardItems else { return false }
+        var handled = false
+        for item in items {
+            guard let type = item.availableType(from: [.png, .init("public.jpeg"), .tiff]),
+                  let data = item.data(forType: type) else { continue }
+            handled = true
+            do {
+                guard CGImageSourceCreateWithData(data as CFData, nil) != nil else { throw CocoaError(.fileReadCorruptFile) }
+                let folder = directory ?? RuntimeConfig.fromEnvironment().dataDir.appendingPathComponent("Attachments")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let ext = type == .png ? "png" : type == .tiff ? "tiff" : "jpg"
+                let file = folder.appendingPathComponent("Paste-\(UUID().uuidString).\(ext)")
+                try data.write(to: file, options: .atomic)
+                attachFile(path: file.path)
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+        return handled
+    }
+
     func attachFile(path: String) {
         let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
         if !pendingAttachments.contains(where: { $0.path == normalized }) {
@@ -1766,11 +1831,7 @@ final class AppStore {
         let replyToID = quotedMessage?.id
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt,
                                        replyPreview: quotedMessage?.content, attachments: pendingAttachments)
-        let cleanedBody = Self.stripMentionTokens(from: rawPrompt)
-        let cleanMsg = PrototypeMessage(id: userMsg.id, role: .user, authorName: userMsg.authorName,
-                                        content: cleanedBody, replyPreview: userMsg.replyPreview,
-                                        attachments: userMsg.attachments)
-        let prompt = promptWithContext(cleanMsg)
+        let prompt = promptWithContext(userMsg)
         messagesByThread[threadID, default: []].append(userMsg)
         composerText = ""
         quotedMessage = nil
@@ -1783,7 +1844,8 @@ final class AppStore {
             threadID: threadID,
             role: .user,
             content: rawPrompt,
-            replyToID: replyToID
+            replyToID: replyToID,
+            attachmentPaths: userMsg.attachments.map(\.path)
         ))
 
         let priorBeforeCurrent = (messagesByThread[threadID] ?? [])
@@ -1985,11 +2047,20 @@ final class AppStore {
 
         // Check if this message explicitly starts a fresh relay plan (e.g. "@所有人 聊会天..." in an old thread).
         let availableForRelay = orderedOnlineEngines(in: threadID)
-        let effectiveAvailable = availableForRelay.isEmpty ? EngineID.allCases : availableForRelay
+        let room = roomMembers(for: threadID)
+        let invited = availableForRelay.filter { room.contains($0) } + room.filter { !availableForRelay.contains($0) }
+        let direct = selectedThread.map { isDirectBotThread($0) } ?? false
         let relayPlan = RelayLifecycle.parseIntent(
             from: rawTrimmed,
-            availableEngines: effectiveAvailable
+            availableEngines: direct || invited.isEmpty ? availableForRelay : invited,
+            allowImplicitDiscussion: !direct
         )
+
+        if !pendingAttachments.isEmpty,
+           relayPlan?.mode == .discussion || currentThreadRelay?.status == .running || currentThreadRelay?.status == .waitingUser {
+            lastErrorMessage = L10n.pick("讨论或接力进行中，请直接粘贴内容。", "Paste the contents directly during discussions or active relays.")
+            return
+        }
 
         // P0-1 / P0-3 / R5 / R15: Human chime-in while a relay is running OR waiting_user resumes deterministically.
         // If a previous session had a paused `waiting_user` relay and the user starts a brand-new relay plan,
@@ -2017,9 +2088,13 @@ final class AppStore {
 
         let enqueue = streams[threadID] != nil
         guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
+        if RitaRuntimeCore.containsAllMention(in: rawTrimmed), availableForRelay.isEmpty {
+            lastErrorMessage = L10n.pick("群内暂无在线成员", "No online members in this chat")
+            return
+        }
         let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(
             in: rawTrimmed,
-            availableEngines: effectiveAvailable
+            availableEngines: availableForRelay
         )
         if enqueue && (relayPlan != nil || multiMentionedEngines.count > 1) {
             lastErrorMessage = L10n.pick("本轮结束后再发起多人任务", "Start group tasks after this turn")
@@ -2027,12 +2102,31 @@ final class AppStore {
         }
 
         // Natural-language lightweight relay detection (e.g. "开发登录模块，Codex 实现，Claude Code 审阅")
-        if let relayPlan {
+        if var relayPlan {
+            if relayPlan.mode == .discussion {
+                let eligible = relayPlan.participants.filter { member in
+                    guard let id = member.engineID,
+                          let engine = engines.first(where: { $0.id == id && $0.status == .ready }),
+                          let path = engine.executablePath else { return false }
+                    return CLIRunner.supportsDiscussion(id, path: path)
+                }
+                let excluded = relayPlan.participants.filter { !eligible.contains($0) }.map(\.displayName).joined(separator: ", ")
+                if eligible.count < 2 {
+                    lastErrorMessage = L10n.pick("至少需要两位只读成员。不可用：\(excluded)", "Two read-only agents required. Unavailable: \(excluded)")
+                    return
+                }
+                guard let confirmed = confirmDiscussion(goal: relayPlan.goal, eligible: eligible, excluded: excluded, openFloor: relayPlan.participants.first?.openFloor == true) else { return }
+                relayPlan = confirmed
+            }
             if let missing = relayPlan.participants.compactMap(\.engineID).first(where: { id in
                 engines.contains { $0.id == id && $0.status != .ready }
             }) {
                 lastErrorMessage = L10n.pick("\(missing.displayName) 未就绪，请调整分工或刷新状态。", "\(missing.displayName) is not ready. Adjust roles or refresh.")
                 return
+            }
+            if !pendingAttachments.isEmpty {
+                let goal = promptWithContext(PrototypeMessage(role: .user, authorName: "", content: relayPlan.goal, attachments: pendingAttachments))
+                relayPlan = RelayIntentPlan(goal: goal, participants: relayPlan.participants, maxRounds: relayPlan.maxRounds)
             }
             await runNaturalLanguageRelay(plan: relayPlan, rawPrompt: rawTrimmed, threadID: threadID, core: core)
             return
@@ -2103,19 +2197,6 @@ final class AppStore {
         }
     }
 
-    private static let mentionStripRegex = try? NSRegularExpression(
-        pattern: #"(?<![\w.+-])(?:@所有人|@全体|@全部|@(?:all|claude\s+code|deepseek\s+harness|claude|codex|dsh|antigravity|agy|workbuddy|deepseek|opus|sonnet|haiku|gpt-5(?:\.4)?)\b)\s*"#,
-        options: [.caseInsensitive]
-    )
-
-    private static func stripMentionTokens(from text: String) -> String {
-        guard let regex = mentionStripRegex else { return text }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return stripped.isEmpty ? text : stripped
-    }
-
     private func sendSingle(
         _ userMsg: PrototypeMessage, threadID: String, replyToID: String?, basePrompt: String,
         selectedBot: APIBotRecord?, selectedEngine: EngineID, workingDir: String?,
@@ -2151,7 +2232,8 @@ final class AppStore {
             threadID: threadID,
             role: .user,
             content: trimmed,
-            replyToID: replyToID
+            replyToID: replyToID,
+            attachmentPaths: userMsg.attachments.map(\.path)
         ))
 
         let runID = UUID().uuidString
@@ -2535,15 +2617,16 @@ final class AppStore {
 
     func pauseCurrentRelay() async {
         guard let threadID = selectedThreadID, let core = runtimeCore else { return }
-        streams[threadID]?.task.cancel()
+        let interrupted = streams[threadID]?.task
         if let paused = try? await core.interruptRelay(threadID: threadID) {
+            interrupted?.cancel()
             activeRelayByThread[threadID] = paused
         }
     }
 
     func mergeCurrentRelayWorktree() async {
         guard let threadID = selectedThreadID,
-              let relay = activeRelayByThread[threadID],
+              let relay = activeRelayByThread[threadID], canMergeRelay,
               let wt = relay.worktreePath,
               let br = relay.branchName,
               let core = runtimeCore else { return }
@@ -2556,8 +2639,7 @@ final class AppStore {
             )
             if res.merged {
                 let successMsg = L10n.pick("已安全合回主分支 \(res.targetBranch) 并清理隔离 Worktree。", "Merged cleanly into \(res.targetBranch) and cleaned up worktree.")
-                relayMergeIsError = false
-                relayMergeStatusMessage = nil
+                errorByThread.removeValue(forKey: threadID)
                 var updated = relay
                 updated.worktreePath = nil
                 updated.branchName = nil
@@ -2574,12 +2656,10 @@ final class AppStore {
                     content: notice.content
                 ))
             } else {
-                relayMergeIsError = true
-                relayMergeStatusMessage = res.conflictSummary ?? L10n.pick("合回被拒绝，主分支保持原样。", "Merge refused; main branch untouched.")
+                errorByThread[threadID] = res.conflictSummary ?? L10n.pick("合回被拒绝，主分支保持原样。", "Merge refused; main branch untouched.")
             }
         } catch {
-            relayMergeIsError = true
-            relayMergeStatusMessage = error.localizedDescription
+            errorByThread[threadID] = error.localizedDescription
         }
     }
 
@@ -2614,6 +2694,55 @@ final class AppStore {
         }
     }
 
+    private func confirmDiscussion(goal: String, eligible: [RelayParticipant], excluded: String, openFloor: Bool) -> RelayIntentPlan? {
+        let alert = NSAlert()
+        alert.messageText = openFloor ? L10n.pick("自由发言", "Open floor") : L10n.pick("只读圆桌", "Read-only discussion")
+        if !excluded.isEmpty {
+            alert.informativeText = L10n.pick("离线或无法禁写：\(excluded)", "Offline or unavailable in read-only mode: \(excluded)")
+        }
+        let host = NSPopUpButton()
+        host.addItems(withTitles: eligible.map(\.displayName))
+        let extra = NSPopUpButton()
+        extra.addItems(withTitles: ["0", "1", "2"])
+        extra.selectItem(at: 2)
+        let checks = eligible.map { member in
+            let check = NSButton(checkboxWithTitle: member.displayName, target: nil, action: nil)
+            check.state = .on
+            return check
+        }
+        let grid = NSGridView(views: [
+            [NSTextField(labelWithString: L10n.pick("主持人", "Moderator")), host],
+            [NSTextField(labelWithString: L10n.pick("最多追问", "Follow-ups")), extra]
+        ])
+        let stack = NSStackView(views: openFloor ? checks : checks + [grid])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.setFrameSize(stack.fittingSize)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: L10n.pick("开始", "Start"))
+        alert.addButton(withTitle: L10n.pick("取消", "Cancel"))
+        while alert.runModal() == .alertFirstButtonReturn {
+            let selected = eligible.indices.filter { checks[$0].state == .on }
+            if openFloor {
+                guard selected.count >= 2 else {
+                    alert.informativeText = L10n.pick("至少选择两位成员", "Select at least two members")
+                    continue
+                }
+                var members = selected.map { eligible[$0] }
+                members[0].openFloor = true
+                return RelayIntentPlan(goal: goal, participants: members, maxRounds: members.count)
+            }
+            guard selected.count >= 2, selected.contains(host.indexOfSelectedItem) else {
+                alert.informativeText = L10n.pick("请勾选主持人和至少一位成员。", "Select the moderator and at least one other member.")
+                continue
+            }
+            var members = selected.map { eligible[$0] }
+            members[0].moderatorKey = eligible[host.indexOfSelectedItem].participantKey
+            return RelayIntentPlan(goal: goal, participants: members, maxRounds: members.count + 1 + extra.indexOfSelectedItem)
+        }
+        return nil
+    }
+
     private func runNaturalLanguageRelay(
         plan: RelayIntentPlan,
         rawPrompt: String,
@@ -2623,23 +2752,22 @@ final class AppStore {
         let thread = threads.first(where: { $0.id == threadID })
         guard let projectID = thread?.projectID ?? selectedProjectID else { return }
         let repoPath = projects.first(where: { $0.id == projectID })?.rootPath ?? selectedProject?.rootPath
-        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt)
+        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt, attachments: pendingAttachments)
         messagesByThread[threadID, default: []].append(userMsg)
         composerText = ""
         quotedMessage = nil
         pendingAttachments = []
         errorByThread.removeValue(forKey: threadID)
         lastErrorMessage = nil
-        relayMergeStatusMessage = nil
 
-        _ = try? await core.insertMessage(MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: rawPrompt))
+        _ = try? await core.insertMessage(MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: rawPrompt, attachmentPaths: userMsg.attachments.map(\.path)))
         let participantEngines = plan.participants.compactMap(\.engineID)
         if !participantEngines.isEmpty {
             await ensureRoomMembers(participantEngines, in: threadID)
         }
 
         do {
-            let needsWorktree = plan.participants.contains { $0.role == "开发实现" || $0.role == "协同处理" }
+            let needsWorktree = plan.mode == .workflow && plan.participants.contains { $0.allowsEdits == true }
             let relay = try await core.relayCoordinator.beginRelay(
                 threadID: threadID,
                 projectID: projectID,
@@ -2670,8 +2798,9 @@ final class AppStore {
         lastErrorMessage = nil
 
         if wasRunning {
-            streams[threadID]?.task.cancel()
+            let interrupted = streams[threadID]?.task
             _ = try? await core.interruptRelay(threadID: threadID)
+            interrupted?.cancel()
         }
 
         do {
@@ -2739,12 +2868,13 @@ final class AppStore {
                     ))
                 }
 
-                let workDir = currentRun.worktreePath ?? self.projects.first { $0.id == currentRun.projectID }?.rootPath
-                let gitDiff = await Task.detached {
+                let discussion = currentRun.isDiscussion
+                let workDir = discussion ? nil : currentRun.worktreePath ?? self.projects.first { $0.id == currentRun.projectID }?.rootPath
+                let gitDiff = discussion ? nil : await Task.detached {
                     workDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
                 }.value
                 // P1-4: Give the most recent prior turn up to 3600 chars so reviewers read the full summary
-                let priorMsgs = await MainActor.run {
+                let priorMsgs = discussion ? "" : await MainActor.run {
                     let recent = (self.messagesByThread[threadID] ?? []).dropLast().suffix(4).filter {
                         $0.role != .system && !($0.role == .user && $0.content == currentRun.goal)
                     }
@@ -2761,8 +2891,7 @@ final class AppStore {
                     gitDiffStat: gitDiff
                 )
 
-                // Only implementation/general coding roles write files; design/copywriting/review/discussion stay read-only.
-                let permMode: BotPermissionMode = (participant.role == "开发实现" || participant.role == "协同处理") ? .acceptEdits : .ask
+                let permMode: BotPermissionMode = !discussion && participant.allowsEdits == true ? .acceptEdits : .ask
                 let workspaceStatus = self.workspaceStatus(threadID, runID: runRecordID)
                 let activeRunID = currentRun.id
                 let roundModel = participant.modelHint ?? self.model(threadID: threadID, botID: "engine:\(engineID.rawValue)")
@@ -2771,17 +2900,22 @@ final class AppStore {
                     let result = try await core.relayCoordinator.executeSerializedRound(
                         runID: activeRunID,
                         threadID: threadID,
-                        roundTimeoutSeconds: 180
+                        roundTimeoutSeconds: 180,
+                        messageID: placeholderID,
+                        model: roundModel
                     ) { _, _ in
+                        let scratch = discussion ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
+                        if let scratch { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false) }
+                        defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
                         var acc = ""
                         var lastHeartbeat = Date()
                         let stream = await core.streamEngineEvents(
                             engine: engineID,
                             prompt: relayPrompt,
-                            workingDirectory: workDir,
+                            workingDirectory: scratch?.path ?? workDir,
                             resumeSessionID: nil,
                             model: roundModel,
-                            permissionMode: permMode, waiting: workspaceStatus
+                            permissionMode: permMode, discussion: discussion, waiting: workspaceStatus
                         )
                         for try await event in stream {
                             if Task.isCancelled { break }
@@ -2808,12 +2942,18 @@ final class AppStore {
                     }
 
                     currentRun = result.run
-                    let failed = result.run.stopReason == .engineError || result.run.stopReason == .timedOut
+                    let failed = (discussion && result.cleanedOutput.isEmpty) || result.run.stopReason == .engineError || result.run.stopReason == .timedOut
                     await MainActor.run {
-                        if !Task.isCancelled { self.activeRelayByThread[threadID] = result.run }
+                        if !Task.isCancelled && result.action != .discardStale { self.activeRelayByThread[threadID] = result.run }
                         if result.action == .discardStale || result.cleanedOutput.isEmpty {
                             // P1-1: Remove empty ghost placeholder bubble on stale discard / empty output
-                            self.messagesByThread[threadID]?.removeAll(where: { $0.id == placeholderID && $0.content.isEmpty })
+                            self.messagesByThread[threadID]?.removeAll(where: { $0.id == placeholderID })
+                            if discussion && result.action != .discardStale {
+                                self.messagesByThread[threadID, default: []].append(PrototypeMessage(
+                                    role: .system, authorName: "Rita",
+                                    content: participant.displayName + L10n.pick(" 未回应", " did not respond")
+                                ))
+                            }
                         } else if let idx = self.messagesByThread[threadID]?.firstIndex(where: { $0.id == placeholderID }) {
                             self.messagesByThread[threadID]?[idx].content = result.cleanedOutput
                         }
@@ -2837,6 +2977,7 @@ final class AppStore {
 
                     switch result.action {
                     case .dispatch(let nextKey, _, let reason):
+                        if currentRun.isOpenFloor { continue }
                         let nextName = currentRun.participants.first(where: { $0.participantKey == nextKey })?.displayName ?? nextKey
                         let dividerText = "↳ \(L10n.pick("交接给", "Handoff to")) \(nextName)  \(reason)"
                         await MainActor.run {
@@ -2856,6 +2997,7 @@ final class AppStore {
                         }
                         return
                     case .complete(let stopReason):
+                        if currentRun.isOpenFloor { return }
                         let notice = RelayCoordinator.humanReadableStopNotice(
                             stopReason: stopReason,
                             rounds: currentRun.currentRound,

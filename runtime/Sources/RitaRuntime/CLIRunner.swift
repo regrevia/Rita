@@ -88,6 +88,7 @@ public struct CLIRunner: Sendable {
         resumeSessionID: String? = nil,
         model: String? = nil,
         permissionMode: BotPermissionMode = .ask,
+        discussion: Bool = false,
         workspaceLease: WorkspaceLease? = nil
     ) -> AsyncThrowingStream<CLIStreamEvent, Error> {
         guard let execPath = prober.resolveExecutable(for: engine) else {
@@ -100,13 +101,17 @@ public struct CLIRunner: Sendable {
             return AsyncThrowingStream { $0.finish(throwing: CLIRunnerError.processFailed(
                 exitCode: 2, stderr: "DSH headless 不支持指定模型，请使用默认模型。")) }
         }
+        if discussion && (permissionMode != .ask || resumeSessionID != nil || !Self.supportsDiscussion(engine, path: execPath)) {
+            return AsyncThrowingStream { $0.finish(throwing: CLIRunnerError.processFailed(
+                exitCode: 2, stderr: "当前引擎不支持只读圆桌")) }
+        }
         let args = Self.buildArguments(
             engine: engine,
             prompt: prompt,
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
             model: model,
-            permissionMode: permissionMode
+            permissionMode: permissionMode, discussion: discussion
         )
         let env = Self.sanitizedEnvironment(from: baseEnvironment)
         return AsyncThrowingStream { continuation in
@@ -320,13 +325,22 @@ public struct CLIRunner: Sendable {
 
     // MARK: - Command Builders & Parsers
 
+    public static func supportsDiscussion(_ engine: EngineID, path: String) -> Bool {
+        switch engine {
+        case .codex, .claude: return true
+        case .workbuddy: return URL(fileURLWithPath: path).lastPathComponent == "codebuddy"
+        case .antigravity, .dsh: return false
+        }
+    }
+
     public static func buildArguments(
         engine: EngineID,
         prompt: String,
         workingDirectory: String?,
         resumeSessionID: String? = nil,
         model: String? = nil,
-        permissionMode: BotPermissionMode = .ask
+        permissionMode: BotPermissionMode = .ask,
+        discussion: Bool = false
     ) -> [String] {
         let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveModel = (trimmedModel?.isEmpty == false) ? trimmedModel : nil
@@ -357,6 +371,7 @@ public struct CLIRunner: Sendable {
 
         case .claude:
             var args = ["-p", prompt]
+            if discussion { args += ["--tools", "", "--strict-mcp-config"] }
             switch permissionMode {
             case .ask:
                 args.append(contentsOf: ["--permission-mode", "default"])
@@ -394,6 +409,7 @@ public struct CLIRunner: Sendable {
 
         case .workbuddy:
             var args = ["-p", prompt]
+            if discussion { args += ["--tools", "", "--strict-mcp-config"] }
             switch permissionMode {
             case .ask:
                 args.append(contentsOf: ["--permission-mode", "default"])

@@ -44,21 +44,23 @@ public enum RelayLifecycle {
     public static func parseIntent(
         from prompt: String,
         availableEngines: [EngineID] = EngineID.allCases,
-        maxRounds: Int = 6
+        maxRounds: Int? = nil,
+        allowImplicitDiscussion: Bool = true
     ) -> RelayIntentPlan? {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lowered = trimmed.lowercased()
 
         // R1: Reject parallel comparison prompts so "@Claude @Codex 比较一下" stays parallel!
-        for kw in comparisonExclusionKeywords {
+        let openFloor = allowImplicitDiscussion && (lowered.contains("自由发言") || lowered.contains("open floor"))
+        for kw in comparisonExclusionKeywords where !openFloor {
             if lowered.contains(kw) {
                 return nil
             }
         }
 
         // Must express either a coding workflow/role intent or a round-table discussion intent.
-        let isDiscussion = discussionKeywords.contains(where: { lowered.contains($0) })
+        let isDiscussion = openFloor || lowered.contains("spec") && lowered.range(of: #"\bspec\b"#, options: .regularExpression) != nil || lowered.contains("开发方案") || discussionKeywords.contains(where: { lowered.contains($0) })
         let hasRelayIntent = relayRoleKeywords.contains(where: { lowered.contains($0) })
         guard hasRelayIntent || isDiscussion else { return nil }
 
@@ -122,11 +124,13 @@ public enum RelayLifecycle {
 
         // Round-table discussion: trigger read-only round-table when discussion intent is present
         // without explicit per-agent role assignments (e.g. "@所有人 聊会天 给一个开发 spec").
-        if isDiscussion && !hasPerAgentRoleAssignment {
+        if openFloor || isDiscussion && (!hasPerAgentRoleAssignment || lowered.contains("先讨论")) {
             let chosen: [(EngineID, String?)]
-            if matched.count >= 2 {
+            if openFloor && matched.count < 2 && availableEngines.count >= 2 {
+                chosen = availableEngines.map { ($0, nil) }
+            } else if matched.count >= 2 {
                 chosen = matched.sorted { $0.range.lowerBound < $1.range.lowerBound }.map { ($0.engine, $0.modelHint) }
-            } else if availableEngines.count >= 2 {
+            } else if allowImplicitDiscussion && availableEngines.count >= 2 {
                 var picks: [(EngineID, String?)] = matched.map { ($0.engine, $0.modelHint) }
                 for eng in availableEngines where !picks.contains(where: { $0.0 == eng }) {
                     picks.append((eng, nil))
@@ -136,10 +140,14 @@ public enum RelayLifecycle {
             } else {
                 return nil
             }
-            let participants = chosen.map {
-                RelayParticipant(engineID: $0.0, role: "圆桌讨论", isReadOnlyReviewer: true, modelHint: $0.1)
+            var participants = chosen.map {
+                RelayParticipant(engineID: $0.0, role: "圆桌讨论", mode: .discussion, isReadOnlyReviewer: true, modelHint: $0.1)
             }
-            return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds, max(4, participants.count)))
+            if openFloor {
+                participants[0].openFloor = true
+                return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds ?? participants.count, participants.count))
+            }
+            return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds ?? 12, participants.count + 3))
         }
 
         guard matched.count >= 2 else { return nil }
@@ -170,6 +178,7 @@ public enum RelayLifecycle {
             return RelayParticipant(
                 engineID: item.engine,
                 role: roleLabel,
+                allowsEdits: isImpl,
                 isReadOnlyReviewer: isReview && !isImpl,
                 modelHint: item.modelHint
             )
@@ -182,7 +191,7 @@ public enum RelayLifecycle {
             participants.insert(impl, at: 0)
         }
 
-        return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: maxRounds)
+        return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: maxRounds ?? 6)
     }
 
     /// Parses `[HANDOFF: ...]`, `[DONE]`, or `[NEEDS_USER: ...]` ONLY on the last non-empty line
@@ -300,6 +309,31 @@ public enum RelayLifecycle {
         guard let index = run.participants.firstIndex(where: { $0.participantKey == run.activeParticipantKey }) else {
             return .waitForUser(question: "找不到当前成员，请确认分工。", stopReason: .engineError)
         }
+        if run.isDiscussion {
+            if run.isOpenFloor && run.currentRound >= run.participants.count {
+                let answered = hasOutput || run.participants.contains { $0.turns?.contains { $0.failure == nil } == true }
+                return answered ? .complete(stopReason: .done) : .waitForUser(question: "没有有效发言，请重试。", stopReason: .engineError)
+            }
+            if run.currentRound >= run.synthesisRound {
+                return hasOutput ? .complete(stopReason: .done)
+                    : .waitForUser(question: "主持人未能综合，请重试。", stopReason: .engineError)
+            }
+            guard run.currentRound < run.maxRounds else {
+                return .waitForUser(question: "发言预算不足，请调整名单。", stopReason: .maxRounds)
+            }
+            let next: String
+            if run.currentRound < run.participants.count {
+                next = run.participants[run.currentRound].participantKey
+            } else {
+                guard hasOutput || run.participants.contains(where: { $0.turns?.contains { $0.failure == nil } == true }) else {
+                    return .waitForUser(question: "没有有效发言，请重试。", stopReason: .engineError)
+                }
+                let offset = run.currentRound - run.participants.count
+                next = offset < run.followUps.count ? run.followUps[offset] : (run.participants[0].moderatorKey ?? run.participants[0].participantKey)
+            }
+            return .dispatch(participantKey: next, nextRound: run.currentRound + 1,
+                             handoffReason: run.currentRound + 1 == run.synthesisRound ? "主持人综合" : "请回应上一轮观点")
+        }
         let current = run.participants[index]
         let next = run.participants.dropFirst(index + 1).first
         let unchanged = run.progressHash != nil && run.progressHash == currentProgressHash
@@ -310,19 +344,6 @@ public enum RelayLifecycle {
         if !hasOutput || missingChange {
             let question = missingChange ? "实现阶段未检测到代码变化，请确认是否继续。" : "本轮没有交付内容，请确认是否重试。"
             return .waitForUser(question: question, stopReason: .needsUser)
-        }
-
-        // Round-table discussion: ping-pong cleanly across participants until maxRounds or [DONE].
-        let isDiscussion = !run.participants.isEmpty && run.participants.allSatisfy { $0.role == "圆桌讨论" }
-        if isDiscussion {
-            if signal == .done { return .complete(stopReason: .done) }
-            guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
-            let nextParticipant = next ?? run.participants.first!
-            return .dispatch(
-                participantKey: nextParticipant.participantKey,
-                nextRound: run.currentRound + 1,
-                handoffReason: "请回应上一轮观点"
-            )
         }
 
         // The plan owns the order. Only the final reviewer may return work to an implementer.
@@ -372,21 +393,19 @@ public enum RelayLifecycle {
         deltaContext: String,
         gitDiffStat: String?
     ) -> String {
-        if participant.role == "圆桌讨论" {
-            let peers = run.participants.filter { $0.participantKey != participant.participantKey }.map(\.displayName).joined(separator: "、")
-            var lines = [
-                "议题：\(run.goal)",
-                "身份：你是群聊圆桌中的 \(participant.displayName)（其他成员：\(peers)），当前第 \(run.currentRound)/\(run.maxRounds) 轮。只读讨论，不要修改文件，不要代其他成员发言。"
-            ]
-            if run.currentRound <= 1 {
-                lines.append("请直接亮出你的核心观点与依据，简明扼要。")
-            } else if run.currentRound >= run.maxRounds {
-                lines.append("这是收尾轮：请综合各方已发表的观点，直接给出共同结论、核心分歧与可执行建议，末行写 [DONE]。")
+        if run.isDiscussion {
+            let instruction: String
+            if run.isOpenFloor {
+                instruction = "直接回应原话或前面的观点。只发言一次，不主持、不派单。"
+            } else if run.currentRound >= run.synthesisRound {
+                instruction = "综合建议、异议、缺席和验收条件。按消息 ID 引用依据，不可核实的标为主持人建议。"
+            } else if run.currentRound > run.participants.count {
+                instruction = "回应针对你的争议，补充证据。"
             } else {
-                lines.append("请直接回应上一位成员的观点（赞同、反驳或补充盲区），不要重复已说过的内容。若已达成共识，末行写 [DONE]。")
+                instruction = "提出一项决定和依据，回应已有观点。如有争议可在末行写 [HANDOFF: @成员 问题]。"
             }
-            if !deltaContext.isEmpty { lines.append("前面发言：\n\(deltaContext.suffix(3600))") }
-            return lines.joined(separator: "\n")
+            let names = run.participants.compactMap { $0.engineID?.rawValue }.joined(separator: "、")
+            return "成员：\(names)\n议题：\(run.goal)\n你是\(participant.displayName)。只读讨论，不代他人发言。\(instruction)\n\(run.discussionContext)"
         }
 
         var lines = ["目标：\(run.goal)", "职责：\(participant.role)。只交付本阶段结果和依据。"]

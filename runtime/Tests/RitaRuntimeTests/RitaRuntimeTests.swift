@@ -56,6 +56,17 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(current?.remaining, 75)
     }
 
+    func testProbeDrainsLargeDiagnosticStreamBeforeExit() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("probe")
+        try "#!/bin/sh\n/usr/bin/head -c 1048576 /dev/zero >&2\necho version-test\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let prober = EngineProber(environment: ["RITA_CLI_CLAUDE_PATH": script.path], homeDirectory: dir.path)
+        let result = await prober.probe(.claude)
+        XCTAssertEqual(result.version, "version-test")
+    }
+
     func testFinderProbeUsesRunnerPathForNodeCLIs() async throws {
         let home = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: home) }

@@ -1,6 +1,8 @@
 import SwiftUI
 import AppKit
 import WebKit
+import Quartz
+import UniformTypeIdentifiers
 import RitaProtocol
 
 /// DSH-inspired plugin-extensible right Inspector:
@@ -17,7 +19,6 @@ struct InspectorView: View {
     @State private var gitDiffGeneration = 0
 
     @State private var workspaceFiles: [URL] = []
-    @State private var selectedFileURL: URL?
     @State private var filePreviewContent: String = ""
 
     @State private var loadingGitStatus = false
@@ -63,7 +64,7 @@ struct InspectorView: View {
         .onChange(of: store.activeInspectorTabID) { _, _ in
             refreshCurrentPanel()
         }
-        .onChange(of: selectedFileURL) { _, url in loadPreview(for: url) }
+        .onChange(of: store.previewFileURL) { _, url in loadPreview(for: url) }
         .onChange(of: selectedDiffPath) { _, path in loadGitDiff(path: path) }
         .onChange(of: store.selectedProject?.rootPath) { _, _ in
             workspaceFilesGeneration += 1
@@ -71,7 +72,7 @@ struct InspectorView: View {
             gitStatusGeneration += 1
             gitDiffGeneration += 1
             workspaceFiles = []
-            selectedFileURL = nil
+            store.previewFileURL = nil
             filePreviewContent = ""
             gitChangedFiles = []
             selectedDiffPath = nil
@@ -284,9 +285,14 @@ struct InspectorView: View {
 
     // MARK: - Files Tab (Native NSTextView top-left aligned)
 
+    private var visibleFiles: [URL] {
+        if let url = store.previewFileURL, !workspaceFiles.contains(url) { return [url] + workspaceFiles }
+        return workspaceFiles
+    }
+
     private var filesTab: some View {
         VSplitView {
-            List(workspaceFiles, id: \.self, selection: $selectedFileURL) { fileURL in
+            List(visibleFiles, id: \.self, selection: $store.previewFileURL) { fileURL in
                 HStack(spacing: 6) {
                     Image(systemName: iconName(for: fileURL))
                         .font(.caption)
@@ -299,7 +305,7 @@ struct InspectorView: View {
                 .tag(fileURL)
                 .contextMenu {
                     Button("引用文件到对话") {
-                        store.appendToComposer("请查看文件 `\(relativePath(for: fileURL))`：")
+                        store.attachFile(path: fileURL.path)
                     }
                     Button("复制路径") {
                         copyToPasteboard(fileURL.path)
@@ -317,14 +323,14 @@ struct InspectorView: View {
             .frame(minHeight: 140)
 
             VStack(alignment: .leading, spacing: 0) {
-                if let url = selectedFileURL {
+                if let url = store.previewFileURL {
                     HStack {
                         Text(url.lastPathComponent)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("引用") {
-                            store.appendToComposer("请分析 `\(relativePath(for: url))`：")
+                        Button(L10n.t("inspector.quote_to_chat")) {
+                            store.attachFile(path: url.path)
                         }
                         .buttonStyle(.borderless)
                         .font(.caption)
@@ -333,16 +339,26 @@ struct InspectorView: View {
                     .padding(.vertical, 6)
                     Divider()
 
-                    NativeCodeTextView(text: filePreviewContent, isDiff: false)
+                    if usesQuickLook(url) {
+                        FileQuickLook(url: url).id(url)
+                    } else if ["md", "markdown"].contains(url.pathExtension.lowercased()) {
+                        ScrollView {
+                            RitaMarkdownView(markdown: filePreviewContent, onQuoteFile: { store.attachFile(path: $0) })
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                        }.id(url)
+                    } else {
+                        NativeCodeTextView(text: filePreviewContent, isDiff: false)
                         .contextMenu {
                             Button(L10n.pick("复制预览", "Copy Preview")) { copyToPasteboard(filePreviewContent) }
                             Button("引用到对话") {
-                                store.appendToComposer("请查看 `\(relativePath(for: url))`：")
+                                store.attachFile(path: url.path)
                             }
                             Button("在 Finder 中显示") {
                                 NSWorkspace.shared.activateFileViewerSelecting([url])
                             }
                         }
+                    }
                 } else {
                     Text(L10n.pick("选择文件预览", "Select a file to preview"))
                         .font(.caption)
@@ -602,7 +618,7 @@ struct InspectorView: View {
     }
 
     private func loadWorkspaceFiles() {
-        guard let root = store.selectedProject?.rootPath else { return }
+        guard let root = store.selectedProject?.rootPath else { loadPreview(for: store.previewFileURL); return }
         workspaceFilesGeneration += 1
         let generation = workspaceFilesGeneration
         Task {
@@ -611,18 +627,25 @@ struct InspectorView: View {
             }.value
             guard generation == workspaceFilesGeneration, !Task.isCancelled else { return }
             workspaceFiles = files
-            if let selectedFileURL, files.contains(selectedFileURL) {
-                loadPreview(for: selectedFileURL)
+            if let selected = store.previewFileURL {
+                loadPreview(for: selected)
             } else {
-                selectedFileURL = files.first
+                store.previewFileURL = files.first
             }
         }
+    }
+
+    private func usesQuickLook(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ["doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "rtf"].contains(ext) { return true }
+        guard let type = UTType(filenameExtension: ext) else { return false }
+        return [UTType.image, .pdf, .movie, .audio].contains { type.conforms(to: $0) }
     }
 
     private func loadPreview(for url: URL?) {
         selectedFileGeneration += 1
         filePreviewContent = ""
-        guard let url else { return }
+        guard let url, !usesQuickLook(url) else { return }
         let generation = selectedFileGeneration
         Task {
             let content = await Task.detached(priority: .utility) {
@@ -777,9 +800,28 @@ struct InspectorView: View {
     }
 }
 
+private struct FileQuickLook: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> QLPreviewView {
+        let view = QLPreviewView(frame: .zero, style: .normal)!
+        view.autostarts = false
+        view.previewItem = url as NSURL
+        return view
+    }
+
+    func updateNSView(_ view: QLPreviewView, context: Context) {}
+    static func dismantleNSView(_ view: QLPreviewView, coordinator: ()) { view.close() }
+}
+
 /// Native AppKit `NSTextView` inside `NSScrollView`:
 /// Guaranteed top-left alignment, 120Hz scrolling, native selection & `⌘F` find bar, and diff line coloring.
 private struct NativeCodeTextView: NSViewRepresentable {
+    @Environment(\.ritaScale) private var scale
+    final class Coordinator {
+        var previous: (String, Bool, CGFloat)?
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
     let text: String
     let isDiff: Bool
 
@@ -803,20 +845,20 @@ private struct NativeCodeTextView: NSViewRepresentable {
         textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
 
         scrollView.documentView = textView
-        applyText(to: textView)
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NSTextView else { return }
-        if textView.string != text {
-            applyText(to: textView)
-            textView.scrollToBeginningOfDocument(nil)
-        }
+        let previous = context.coordinator.previous
+        if let previous, previous == (text, isDiff, scale) { return }
+        context.coordinator.previous = (text, isDiff, scale)
+        applyText(to: textView)
+        if previous?.0 != text { textView.scrollToBeginningOfDocument(nil) }
     }
 
     private func applyText(to textView: NSTextView) {
-        let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let font = NSFont.monospacedSystemFont(ofSize: 11.5 * scale, weight: .regular)
         let attr = NSMutableAttributedString()
         if !isDiff {
             attr.append(NSAttributedString(string: text, attributes: [

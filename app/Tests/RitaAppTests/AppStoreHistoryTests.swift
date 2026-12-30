@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import RitaProtocol
 import RitaRuntime
 import SQLite3
@@ -7,6 +8,79 @@ import XCTest
 
 @MainActor
 final class AppStoreHistoryTests: XCTestCase {
+    func testClipboardAttachmentsAndHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try makeCore(root: root, databaseURL: root.appendingPathComponent("history.db"))
+        let project = try await core.createProject(CreateProjectRequest(name: "P", rootPath: root.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Chat"))
+        let store = AppStore(runtimeCore: core)
+        store.threads = [thread]
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("normal text", forType: .string)
+        XCTAssertFalse(store.pasteAttachments(board, directory: root))
+        board.clearContents()
+        let files = ["A B.md", "附件.unknown"].map { root.appendingPathComponent($0) }
+        for url in files { try Data().write(to: url) }
+        XCTAssertTrue(board.writeObjects(files as [NSURL]))
+        for _ in 0..<2 { XCTAssertTrue(store.pasteAttachments(board, directory: root)) }
+        XCTAssertEqual(store.pendingAttachments.count, 2)
+        board.clearContents()
+        let data = try XCTUnwrap(NSImage(systemSymbolName: "doc", accessibilityDescription: nil)?.tiffRepresentation)
+        board.setData(data, forType: .tiff)
+        XCTAssertTrue(store.pasteAttachments(board, directory: root))
+        let paths = store.pendingAttachments.map(\.path)
+        XCTAssertEqual(paths.count, 3)
+        XCTAssertTrue(store.pendingAttachments.last?.isImage == true)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(paths.last))), data)
+        let msg = try await core.insertMessage(MessageRecord(threadID: thread.id, role: .user, content: "", attachmentPaths: paths))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(msg), as: UTF8.self).contains("unknown"))
+        let hits = try await store.searchMessages("附件.unknown")
+        XCTAssertEqual(hits.map(\.id), [msg.id])
+        XCTAssertEqual(hits.first?.snippet, "附件.unknown")
+        await store.revealMessage(msg.id, in: thread.id)
+        XCTAssertEqual(store.currentMessages.first?.attachments.map(\.path), paths)
+        store.previewFile(files[0])
+        XCTAssertTrue(store.showInspector)
+        XCTAssertEqual(store.previewFileURL, files[0])
+    }
+
+    func testGlobalHistorySearchAndScopedMerge() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try makeCore(root: root, databaseURL: root.appendingPathComponent("history.db"))
+        let project = try await core.createProject(CreateProjectRequest(name: "Project", rootPath: root.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Direct", engineID: .codex, botID: "engine:codex"))
+        let other = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Other"))
+        for n in 0..<185 {
+            _ = try await core.insertMessage(MessageRecord(id: "m-\(n)", threadID: thread.id, role: .user,
+                content: n == 0 ? "早期 Rita 100%_测试" : "later", createdAt: Date(timeIntervalSince1970: Double(1700000000+n))))
+        }
+        _ = try await core.insertMessage(MessageRecord(threadID: other.id, role: .assistant, content: "RITA 100X"))
+        let store = AppStore(runtimeCore: core)
+        store.threads = [thread, other]
+        let hits = try await store.searchMessages("  %_测试 ")
+        XCTAssertEqual(hits.map(\.id), ["m-0"])
+        let more = try await store.searchMessages("rita")
+        XCTAssertEqual(Set(more.map(\.threadID)), [thread.id, other.id])
+        let limited = try await store.searchMessages("later")
+        XCTAssertEqual(limited.count, 30)
+        await store.revealMessage("m-0", in: thread.id)
+        XCTAssertEqual(store.searchTargetID, "m-0")
+        XCTAssertEqual(store.currentMessages.first?.id, "m-0")
+        var relay = RelayRunRecord(threadID: thread.id, projectID: project.id, goal: "test", participants: [],
+                                   status: .waitingUser, worktreePath: root.path, branchName: "test")
+        store.activeRelayByThread[thread.id] = relay
+        XCTAssertFalse(store.canMergeRelay)
+        relay.status = .done
+        store.activeRelayByThread[thread.id] = relay
+        XCTAssertTrue(store.canMergeRelay)
+        await store.handleSidebarSelectionChange(.thread(other.id))
+        XCTAssertNil(store.searchTargetID)
+        XCTAssertFalse(store.canMergeRelay)
+    }
+
     func testOlderPageReadFailureKeepsCursorAndRetryHasNoDuplicates() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("rita-history-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

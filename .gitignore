@@ -20,3 +20,25 @@ Icon?
 *.sock
 dist/
 build/
+
+# Private developer settings and local Rita state
+.env
+.env.*
+!.env.example
+.rita/
+.codex/
+.claude/
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+*.log
+*.jsonl
+*.p12
+*.pem
+*.key
+/Attachments/
+/usage/
+/sessions/
+/worktrees/
+/Rita.app/

@@ -1016,6 +1016,14 @@ public actor SQLiteStore {
 
     public func insertMessage(_ message: MessageRecord) throws -> MessageRecord {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let attached = !message.attachmentPaths.isEmpty
+        if attached { try Self.exec(db, sql: "SAVEPOINT message_files") }
+        var committed = false
+        defer {
+            if attached && !committed {
+                try? Self.exec(db, sql: "ROLLBACK TO message_files; RELEASE message_files")
+            }
+        }
         let sql = """
         INSERT INTO messages (id, thread_id, role, content, reply_to_id, run_id, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?);
@@ -1035,12 +1043,81 @@ public actor SQLiteStore {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw SQLiteStoreError.stepFailed(lastError(db))
         }
+        if attached {
+            let insert = """
+            INSERT INTO attachments (id,message_id,file_name,file_path,mime_type,byte_size,created_at)
+            VALUES (?,?,?,?,'application/octet-stream',?,?)
+            """
+            var file: OpaquePointer?
+            defer { sqlite3_finalize(file) }
+            guard sqlite3_prepare_v2(db, insert, -1, &file, nil) == SQLITE_OK else {
+                throw SQLiteStoreError.prepareFailed(lastError(db))
+            }
+            for path in message.attachmentPaths {
+                sqlite3_reset(file)
+                bindText(file, 1, UUID().uuidString)
+                bindText(file, 2, message.id)
+                bindText(file, 3, (path as NSString).lastPathComponent)
+                bindText(file, 4, path)
+                let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+                sqlite3_bind_int64(file, 5, (attrs?[.size] as? NSNumber)?.int64Value ?? 0)
+                bindText(file, 6, formatDate(message.createdAt))
+                guard sqlite3_step(file) == SQLITE_DONE else { throw SQLiteStoreError.stepFailed(lastError(db)) }
+            }
+            try Self.exec(db, sql: "RELEASE message_files")
+            committed = true
+        }
         return message
+    }
+
+    // Separate WAL reader so a missing keyword cannot stall streaming writes on the store actor.
+    public nonisolated func searchMessages(_ query: String) async throws -> [(threadID: String, id: String, snippet: String)] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return [] }
+        let worker = Task.detached(priority: .userInitiated) { [path] in
+            var reader: OpaquePointer?
+            defer { sqlite3_close(reader) }
+            guard sqlite3_open_v2(path, &reader, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+                throw SQLiteStoreError.openFailed("History")
+            }
+            sqlite3_progress_handler(reader, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+            let sql = """
+            WITH matching_files AS (
+                SELECT message_id, min(file_name) AS name FROM attachments
+                WHERE instr(lower(file_name),lower(?1)) > 0 GROUP BY message_id
+            )
+            SELECT m.thread_id, m.id, coalesce(f.name, substr(m.content, max(1, instr(lower(m.content),lower(?1))-18), 90))
+            FROM messages m LEFT JOIN matching_files f ON f.message_id = m.id
+            WHERE m.role IN ('user','assistant') AND (f.name IS NOT NULL OR instr(lower(m.content),lower(?1)) > 0)
+            ORDER BY m.created_at DESC, m.id DESC LIMIT 30
+            """
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(reader, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw SQLiteStoreError.prepareFailed(String(cString: sqlite3_errmsg(reader)))
+            }
+            sqlite3_bind_text(stmt, 1, term, -1, sqliteTransient)
+            var matches: [(String, String, String)] = []
+            while true {
+                try Task.checkCancellation()
+                switch sqlite3_step(stmt) {
+                case SQLITE_DONE: return matches
+                case SQLITE_ROW:
+                    matches.append((String(cString: sqlite3_column_text(stmt, 0)),
+                                    String(cString: sqlite3_column_text(stmt, 1)),
+                                    String(cString: sqlite3_column_text(stmt, 2))))
+                default: throw SQLiteStoreError.stepFailed(String(cString: sqlite3_errmsg(reader)))
+                }
+            }
+        }
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
 
     private static let messageQuery = """
     SELECT m.id, m.thread_id, m.role, m.content, m.reply_to_id, m.run_id, m.created_at,
-           CASE r.target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || r.target_id
+           CASE r.target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || r.target_id,
+           CASE WHEN m.role = 'user' THEN (SELECT json_group_array(file_path) FROM
+               (SELECT file_path FROM attachments WHERE message_id = m.id ORDER BY rowid)) END
     FROM messages m LEFT JOIN runs r ON r.id = m.run_id AND r.thread_id = m.thread_id AND m.role = 'assistant'
     """
 
@@ -1100,6 +1177,7 @@ public actor SQLiteStore {
                 replyToID: columnText(stmt, 4),
                 runID: columnText(stmt, 5),
                 authorKey: columnText(stmt, 7),
+                attachmentPaths: columnText(stmt, 8).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                 createdAt: parseDate(createdAt)
             ))
         }
@@ -1144,6 +1222,7 @@ public actor SQLiteStore {
                 replyToID: columnText(stmt, 4),
                 runID: columnText(stmt, 5),
                 authorKey: columnText(stmt, 7),
+                attachmentPaths: columnText(stmt, 8).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                 createdAt: parseDate(createdAt)
             ))
         }
@@ -2621,8 +2700,9 @@ public actor SQLiteStore {
             status = ?, current_round = ?, active_participant_key = ?,
             worktree_path = ?, branch_name = ?, generation = ?,
             progress_hash = ?, no_progress_streak = ?, last_handoff_reason = ?,
-            stop_reason = ?, heartbeat_at = ?, round_deadline_at = ?, updated_at = ?
-        WHERE id = ?;
+            stop_reason = ?, heartbeat_at = ?, round_deadline_at = ?, updated_at = ?,
+            participants_json = COALESCE(?, participants_json)
+        WHERE id = ? AND generation <= ?;
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -2642,10 +2722,14 @@ public actor SQLiteStore {
         bindText(stmt, 11, formatDate(run.heartbeatAt))
         bindOptionalText(stmt, 12, run.roundDeadlineAt.map { formatDate($0) })
         bindText(stmt, 13, formatDate(Date()))
-        bindText(stmt, 14, run.id)
+        let members = run.isDiscussion ? String(decoding: try JSONEncoder().encode(run.participants), as: UTF8.self) : nil
+        bindOptionalText(stmt, 14, members)
+        bindText(stmt, 15, run.id)
+        sqlite3_bind_int(stmt, 16, Int32(run.generation))
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw SQLiteStoreError.stepFailed(lastError(db))
         }
+        guard sqlite3_changes(db) == 1 else { throw CancellationError() }
     }
 
     public func getActiveRelayRun(threadID: String) throws -> RelayRunRecord? {
@@ -2803,7 +2887,7 @@ public actor SQLiteStore {
         }
         var recovered: [RelayRunRecord] = []
         for var run in staleRuns {
-            run.status = .aborted
+            run.status = run.isDiscussion ? .waitingUser : .aborted
             run.stopReason = .staleRecovered
             run.generation += 1
             run.updatedAt = now
@@ -2811,7 +2895,7 @@ public actor SQLiteStore {
             let notice = MessageRecord(
                 threadID: run.threadID,
                 role: .system,
-                content: "检测到上次多 Agent 接力（第 \(run.currentRound)/\(run.maxRounds) 轮）异常中断，已自动恢复并释放接力锁。"
+                content: run.isDiscussion ? "圆桌已暂停，等待继续。" : "检测到上次多 Agent 接力（第 \(run.currentRound)/\(run.maxRounds) 轮）异常中断，已自动恢复并释放接力锁。"
             )
             _ = try? insertMessage(notice)
             recovered.append(run)

@@ -1,6 +1,8 @@
 import SwiftUI
 import AppKit
 import ImageIO
+import QuickLookThumbnailing
+
 import UniformTypeIdentifiers
 
 struct CustomFileOpener: Identifiable, Codable, Equatable {
@@ -127,7 +129,7 @@ private actor FileArtwork {
 
     init() { images.totalCostLimit = 12 * 1024 * 1024 }
 
-    func load(path: String, thumbnail: Bool) -> CGImage? {
+    func load(path: String, thumbnail: Bool) async -> CGImage? {
         let url = URL(fileURLWithPath: path)
         let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         let key = "\(thumbnail):\(modified?.timeIntervalSince1970 ?? 0):\(path)" as NSString
@@ -137,9 +139,13 @@ private actor FileArtwork {
             image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 160,
+                kCGImageSourceThumbnailMaxPixelSize: 360,
                 kCGImageSourceShouldCacheImmediately: true
             ] as CFDictionary)
+        } else if thumbnail {
+            let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 174, height: 138),
+                                                       scale: 2, representationTypes: .thumbnail)
+            image = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).cgImage
         } else {
             var rect = CGRect(x: 0, y: 0, width: 28, height: 28)
             image = NSWorkspace.shared.icon(forFile: path).cgImage(forProposedRect: &rect, context: nil, hints: nil)
@@ -157,7 +163,7 @@ private struct FileArtworkView: View {
     var body: some View {
         Group {
             if let image { Image(decorative: image, scale: 2).resizable() }
-            else { Image(systemName: thumbnail ? "photo" : "doc").resizable().scaledToFit() }
+            else { Image(systemName: thumbnail ? "questionmark" : "doc").foregroundStyle(.secondary) }
         }
         .task(id: path) {
             image = nil
@@ -167,28 +173,14 @@ private struct FileArtworkView: View {
     }
 }
 
-/// Compact file/folder link chip rendered in transcripts and composer strips.
-/// Supports left-click open + right-click `dsh-chat-link-actions` presets.
+/// Compact links in Markdown. Attachments use the larger preview below.
 struct RitaFileLinkChip: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.ritaScale) private var scale
     let displayName: String
     let path: String
     let onQuoteToComposer: (String) -> Void
-    let onRemove: (() -> Void)?
-
     @State private var isHovered = false
-    @State private var showActionPopover = false
-
-    init(
-        displayName: String,
-        path: String,
-        onQuoteToComposer: @escaping (String) -> Void,
-        onRemove: (() -> Void)? = nil
-    ) {
-        self.displayName = displayName
-        self.path = path
-        self.onQuoteToComposer = onQuoteToComposer
-        self.onRemove = onRemove
-    }
 
     private var parentFolderHint: String? {
         let parent = URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent
@@ -198,7 +190,7 @@ struct RitaFileLinkChip: View {
     var body: some View {
         HStack(spacing: 6) {
             FileArtworkView(path: path, thumbnail: false)
-                .frame(width: 16, height: 16)
+                .frame(width: 16 * scale, height: 16 * scale)
 
             VStack(alignment: .leading, spacing: 0.5) {
                 Text(displayName)
@@ -208,22 +200,12 @@ struct RitaFileLinkChip: View {
 
                 if let parent = parentFolderHint {
                     Text(parent)
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 9.5 * scale))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
             }
 
-            if let onRemove {
-                Button(action: onRemove) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16, height: 16)
-                        .background(Color.primary.opacity(0.06), in: Circle())
-                }
-                .buttonStyle(.plain)
-            }
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
@@ -240,7 +222,7 @@ struct RitaFileLinkChip: View {
             isHovered = hovering
         }
         .onTapGesture {
-            RitaFileActionHelper.openWithDefaultApp(path: path)
+            store.previewFile(URL(fileURLWithPath: path))
         }
         .contextMenu {
             Button(L10n.t("inspector.quote_to_chat")) { onQuoteToComposer(path) }
@@ -270,6 +252,8 @@ struct RitaFileLinkChip: View {
 /// Antigravity-style rounded square image attachment thumbnail (60×60pt)
 /// with native `dsh-chat-link-actions` right-click & click-to-open.
 struct RitaAttachmentThumbnail: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.ritaScale) private var scale
     let attachment: MessageAttachment
     let onQuoteToComposer: (String) -> Void
     let onRemove: (() -> Void)?
@@ -287,78 +271,80 @@ struct RitaAttachmentThumbnail: View {
     }
 
     var body: some View {
-        if attachment.isImage {
-            ZStack(alignment: .topTrailing) {
-                ZStack(alignment: .bottomLeading) {
-                    FileArtworkView(path: attachment.path, thumbnail: true)
-                        .scaledToFill()
-                        .frame(width: 76, height: 64)
-                        .clipped()
-
-                    if isHovered {
-                        Text(attachment.displayName)
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.black.opacity(0.55))
+        let url = URL(fileURLWithPath: attachment.path)
+        let known = attachment.isDirectory || UTType(filenameExtension: url.pathExtension)?.isDeclared == true
+        Button {
+            store.previewFile(url)
+        } label: {
+            VStack(alignment: .leading, spacing: 6 * scale) {
+                Group {
+                    if known {
+                        FileArtworkView(path: attachment.path, thumbnail: !attachment.isDirectory)
+                            .scaledToFit()
+                    } else {
+                        Image(systemName: "questionmark").foregroundStyle(.secondary)
                     }
                 }
-                .frame(width: 76, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(isHovered ? 0.22 : 0.10), lineWidth: 0.75)
-                )
-                .shadow(color: Color.black.opacity(0.06), radius: 5, y: 2)
-                .onHover { isHovered = $0 }
-                .onTapGesture {
-                    RitaFileActionHelper.openWithDefaultApp(path: attachment.path)
-                }
-
-                if let onRemove {
-                    Button(action: onRemove) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.primary, Color(nsColor: .windowBackgroundColor))
+                .font(.system(size: 26 * scale))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack(spacing: 5 * scale) {
+                    if known {
+                        FileArtworkView(path: attachment.path, thumbnail: false)
+                            .frame(width: 14 * scale, height: 14 * scale)
+                    } else {
+                        Image(systemName: "questionmark").foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .offset(x: 4, y: -4)
+                    Text(attachment.displayName)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
+                .font(.system(size: 12 * scale))
             }
-            .contextMenu {
-                Button(L10n.t("inspector.quote_to_chat")) { onQuoteToComposer(attachment.path) }
-                Button(L10n.t("sidebar.reveal_finder")) { RitaFileActionHelper.revealInFinder(path: attachment.path) }
-                Button(L10n.t("sidebar.copy_path")) { RitaFileActionHelper.copyPath(attachment.path) }
-                Button(L10n.t("inspector.send_to")) { RitaFileActionHelper.shareFile(path: attachment.path) }
-                Divider()
-                Button(L10n.pick("打开图片", "Open Image")) { RitaFileActionHelper.openWithDefaultApp(path: attachment.path) }
-                Menu(L10n.pick("用指定应用打开", "Open With")) {
-                    ForEach(RitaFileActionHelper.availableOpeners()) { opener in
-                        Button(opener.name) {
-                            RitaFileActionHelper.open(path: attachment.path, withAppAt: opener.appPath)
-                        }
-                    }
-                    Divider()
-                    Button(L10n.pick("添加自定义应用…", "Add Custom App…")) {
-                        if let added = RitaFileActionHelper.pickAndAddCustomOpener() {
-                            RitaFileActionHelper.open(path: attachment.path, withAppAt: added.appPath)
-                        }
-                    }
-                }
-            }
-            .help(attachment.displayName)
-        } else {
-            RitaFileLinkChip(
-                displayName: attachment.displayName,
-                path: attachment.path,
-                onQuoteToComposer: onQuoteToComposer,
-                onRemove: onRemove
-            )
+            .padding(9 * scale)
+            .frame(width: 122 * scale, height: 122 * scale)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .overlay {
+            RoundedRectangle(cornerRadius: 10 * scale)
+                .strokeBorder(Color.primary.opacity(isHovered ? 0.24 : 0.09))
+        }
+        .overlay(alignment: .topTrailing) {
+            if let onRemove, isHovered {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16 * scale))
+                        .foregroundStyle(.primary, Color(nsColor: .windowBackgroundColor))
+                        .padding(5)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.pick("移除附件", "Remove attachment"))
+            }
+        }
+        .onHover { isHovered = $0 }
+        .contextMenu {
+            if let onRemove { Button(L10n.pick("移除附件", "Remove attachment"), action: onRemove) }
+            Button(L10n.t("inspector.quote_to_chat")) { onQuoteToComposer(attachment.path) }
+            Button(L10n.t("sidebar.reveal_finder")) { RitaFileActionHelper.revealInFinder(path: attachment.path) }
+            Button(L10n.t("sidebar.copy_path")) { RitaFileActionHelper.copyPath(attachment.path) }
+            Button(L10n.t("inspector.send_to")) { RitaFileActionHelper.shareFile(path: attachment.path) }
+            Divider()
+            Button(L10n.pick("打开", "Open")) { RitaFileActionHelper.openWithDefaultApp(path: attachment.path) }
+            Menu(L10n.pick("用指定应用打开", "Open With")) {
+                ForEach(RitaFileActionHelper.availableOpeners()) { opener in
+                    Button(opener.name) {
+                        RitaFileActionHelper.open(path: attachment.path, withAppAt: opener.appPath)
+                    }
+                }
+                Divider()
+                Button(L10n.pick("添加自定义应用…", "Add Custom App…")) {
+                    if let added = RitaFileActionHelper.pickAndAddCustomOpener() {
+                        RitaFileActionHelper.open(path: attachment.path, withAppAt: added.appPath)
+                    }
+                }
+            }
+        }
+        .help(attachment.displayName)
     }
 }
 
@@ -401,6 +387,7 @@ private struct ExtractedFileLink: Identifiable, Hashable {
 /// - Fenced code blocks with language badge & one-click copy
 /// - Extracted `file://` links rendered as interactive `RitaFileLinkChip`s with `dsh-chat-link-actions`
 struct RitaMarkdownView: View {
+    @Environment(\.ritaScale) private var scale
     let markdown: String
     let onQuoteFile: (String) -> Void
 
@@ -446,12 +433,8 @@ struct RitaMarkdownView: View {
         case .heading(_, let level, let text):
             VStack(alignment: .leading, spacing: 4) {
                 InlineMarkdown(raw: text).equatable()
-                    .font(
-                        level == 1 ? .title2.weight(.bold) :
-                        level == 2 ? .title3.weight(.semibold) :
-                        level == 3 ? .headline.weight(.semibold) :
-                        .subheadline.weight(.semibold)
-                    )
+                    .font(.system(size: (level == 1 ? 21 : level == 2 ? 17 : level == 3 ? 15 : 13) * scale,
+                                  weight: level == 1 ? .bold : .semibold))
                     .foregroundStyle(level <= 3 ? .primary : .secondary)
                     .textSelection(.enabled)
                 if level == 1 {
@@ -472,7 +455,7 @@ struct RitaMarkdownView: View {
                     .frame(width: 4.5, height: 4.5)
                     .offset(y: -2)
                 InlineMarkdown(raw: text).equatable()
-                    .font(.body)
+                    .font(.system(size: 13 * scale))
                     .foregroundStyle(.primary.opacity(0.88))
                     .lineSpacing(4.5)
                     .textSelection(.enabled)
@@ -482,11 +465,11 @@ struct RitaMarkdownView: View {
         case .numbered(_, let idx, let text):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(idx).")
-                    .font(.callout.weight(.medium).monospacedDigit())
+                    .font(.system(size: 12 * scale).weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 18, alignment: .trailing)
                 InlineMarkdown(raw: text).equatable()
-                    .font(.body)
+                    .font(.system(size: 13 * scale))
                     .foregroundStyle(.primary.opacity(0.88))
                     .lineSpacing(4.5)
                     .textSelection(.enabled)
@@ -499,7 +482,7 @@ struct RitaMarkdownView: View {
                     .fill(RitaPalette.slateIndigo.opacity(0.55))
                     .frame(width: 3)
                 InlineMarkdown(raw: text).equatable()
-                    .font(.callout)
+                    .font(.system(size: 12 * scale))
                     .foregroundStyle(.secondary)
                     .lineSpacing(4.5)
                     .textSelection(.enabled)
@@ -524,7 +507,7 @@ struct RitaMarkdownView: View {
 
         case .paragraph(_, let text):
             InlineMarkdown(raw: text).equatable()
-                .font(.body)
+                .font(.system(size: 13 * scale))
                 .foregroundStyle(.primary.opacity(0.88))
                 .lineSpacing(5)
                 .padding(.vertical, 2)
@@ -577,7 +560,10 @@ struct RitaMarkdownView: View {
 }
 
 private struct InlineMarkdown: View, Equatable {
+    @Environment(\.ritaScale) private var scale
     let raw: String
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.raw == rhs.raw }
 
     var body: some View {
         let cleaned = stripFileSchemeLinks(raw)
@@ -589,12 +575,11 @@ private struct InlineMarkdown: View, Equatable {
                 let range = run.range
                 if let intent = run.inlinePresentationIntent {
                     if intent.contains(.code) {
-                        attr[range].font = .system(.callout, design: .monospaced)
+                        attr[range].font = .system(size: 12 * scale, design: .monospaced)
                         attr[range].foregroundColor = Color(nsColor: .systemIndigo)
                         attr[range].backgroundColor = Color.primary.opacity(0.065)
                     }
                     if intent.contains(.stronglyEmphasized) {
-                        attr[range].font = .body.weight(.semibold)
                         attr[range].foregroundColor = .primary
                     }
                     if intent.contains(.emphasized) {
@@ -791,24 +776,45 @@ final class MarkdownParser {
         var trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("|") { trimmed.removeFirst() }
         if trimmed.hasSuffix("|") { trimmed.removeLast() }
-        return trimmed.split(separator: "|", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var cells: [String] = []
+        var cell = ""
+        var code = false
+        for ch in trimmed {
+            if ch == "`" { code.toggle() }
+            if ch == "|", cell.last == "\\" {
+                cell.removeLast()
+            } else if ch == "|", !code {
+                cells.append(cell.trimmingCharacters(in: .whitespaces))
+                cell = ""
+                continue
+            }
+            cell.append(ch)
+        }
+        return cells + [cell.trimmingCharacters(in: .whitespaces)]
     }
 }
 
 private struct MarkdownTableView: View {
+    @Environment(\.ritaScale) private var scale
     let headers: [String]
     let rows: [[String]]
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let widths = headers.indices.map { index in
+            let length = rows.reduce(headers[index].prefix(32).count) { width, row in
+                max(width, row.indices.contains(index) ? row[index].prefix(32).count : 0)
+            }
+            return CGFloat(min(288, max(86, length * 10))) * scale
+        }
+        ScrollView(.horizontal) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 0) {
-                    ForEach(Array(headers.enumerated()), id: \.offset) { _, header in
+                    ForEach(Array(headers.enumerated()), id: \.offset) { index, header in
                         InlineMarkdown(raw: header).equatable()
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 12 * scale, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 110, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: widths[index], alignment: .leading)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                     }
@@ -822,9 +828,10 @@ private struct MarkdownTableView: View {
                         ForEach(0..<headers.count, id: \.self) { colIdx in
                             let cell = colIdx < row.count ? row[colIdx] : ""
                             InlineMarkdown(raw: cell).equatable()
-                                .font(.callout.monospacedDigit())
+                                .font(.system(size: 12 * scale).monospacedDigit())
                                 .foregroundStyle(.primary)
-                                .frame(minWidth: 110, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: widths[colIdx], alignment: .leading)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .textSelection(.enabled)
@@ -845,6 +852,7 @@ private struct MarkdownTableView: View {
 }
 
 private struct CodeBlockCard: View {
+    @Environment(\.ritaScale) private var scale
     let language: String?
     let code: String
     @State private var copied = false
@@ -880,9 +888,9 @@ private struct CodeBlockCard: View {
 
             Divider().opacity(0.35)
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 Text(Self.highlight(code: code, language: language))
-                    .font(.system(.callout, design: .monospaced))
+                    .font(.system(size: 12 * scale, design: .monospaced))
                     .lineSpacing(3)
                     .textSelection(.enabled)
                     .padding(12)
