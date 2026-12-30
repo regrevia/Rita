@@ -89,7 +89,9 @@ public struct CLIRunner: Sendable {
         model: String? = nil,
         permissionMode: BotPermissionMode = .ask,
         discussion: Bool = false,
-        workspaceLease: WorkspaceLease? = nil
+        workspaceLease: WorkspaceLease? = nil,
+        freshPrompt: String? = nil,
+        onStale: @escaping @Sendable () async throws -> Void = {}
     ) -> AsyncThrowingStream<CLIStreamEvent, Error> {
         guard let execPath = prober.resolveExecutable(for: engine) else {
             return AsyncThrowingStream { continuation in
@@ -116,6 +118,8 @@ public struct CLIRunner: Sendable {
         let env = Self.sanitizedEnvironment(from: baseEnvironment)
         return AsyncThrowingStream { continuation in
             let task = Task {
+                var arguments = args
+                var resumed = resumeSessionID
                 var waited = 0.0
                 var retry = 0
                 do {
@@ -123,11 +127,21 @@ public struct CLIRunner: Sendable {
                         try Task.checkCancellation()
                         do {
                             // Deliver deltas directly. Only process completion crosses the retry loop.
-                            let completion = attempt(engine, execPath, args, env, workingDirectory, workspaceLease: workspaceLease, output: continuation)
+                            let completion = attempt(engine, execPath, arguments, env, workingDirectory, resumed: resumed, workspaceLease: workspaceLease, output: continuation)
                             for try await _ in completion {}
                             continuation.finish()
                             return
                         } catch let failure as BeforeWork {
+                            if failure.error.isStaleSession {
+                                guard resumed != nil, let freshPrompt else { throw failure.error }
+                                try Task.checkCancellation()
+                                try await onStale()
+                                resumed = nil
+                                arguments = Self.buildArguments(engine: engine, prompt: freshPrompt,
+                                    workingDirectory: workingDirectory, resumeSessionID: nil, model: model,
+                                    permissionMode: permissionMode, discussion: discussion)
+                                continue
+                            }
                             retry += 1
                             guard let delay = CLIRetry.delay(failure.error.localizedDescription, retry: retry,
                                                            waited: waited, jitter: .random(in: 0.85...1.15)) else {
@@ -151,7 +165,7 @@ public struct CLIRunner: Sendable {
 
     private func attempt(_ engine: EngineID, _ execPath: String, _ args: [String],
                          _ env: [String: String], _ workingDirectory: String?,
-                         workspaceLease: WorkspaceLease?,
+                         resumed: String?, workspaceLease: WorkspaceLease?,
                          output: AsyncThrowingStream<CLIStreamEvent, Error>.Continuation) -> AsyncThrowingStream<Void, Error> {
         let usesLineParser = (engine == .codex || engine == .claude || engine == .antigravity || engine == .workbuddy)
 
@@ -182,6 +196,7 @@ public struct CLIRunner: Sendable {
                 var finished = false
             }
             let state = StreamState()
+            state.capturedSessionID = resumed
 
             let handleParsedLine: @Sendable (String) -> Void = { line in
                 if engine == .claude && line.contains("rate_limit_event") {

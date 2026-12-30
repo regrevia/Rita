@@ -572,30 +572,27 @@ public actor SQLiteStore {
         }
     }
 
-    public func listThreads(projectID: String? = nil) throws -> [ThreadRecord] {
+    public func listThreads(projectID: String? = nil, threadID: String? = nil) throws -> [ThreadRecord] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        let sql: String
-        if projectID != nil {
-            sql = """
-            SELECT id, project_id, title, engine_id, api_bot_id, bot_id, worktree_path, created_at, updated_at
-            FROM threads WHERE project_id = ? ORDER BY updated_at DESC;
-            """
-        } else {
-            sql = """
-            SELECT id, project_id, title, engine_id, api_bot_id, bot_id, worktree_path, created_at, updated_at
-            FROM threads ORDER BY updated_at DESC;
-            """
-        }
+        var sql = """
+        SELECT id, project_id, title, engine_id, api_bot_id, bot_id, worktree_path, created_at, updated_at
+        FROM threads WHERE 1
+        """
+        if projectID != nil { sql += " AND project_id = ?1" }
+        if threadID != nil { sql += " AND id = ?2" }
+        sql += " ORDER BY updated_at DESC"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw SQLiteStoreError.prepareFailed(lastError(db))
         }
-        if let projectID {
-            bindText(stmt, 1, projectID)
-        }
+        if let projectID { bindText(stmt, 1, projectID) }
+        if let threadID { bindText(stmt, 2, threadID) }
         var items: [ThreadRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw SQLiteStoreError.stepFailed(lastError(db)) }
             guard
                 let id = columnText(stmt, 0),
                 let pid = columnText(stmt, 1),
@@ -657,19 +654,20 @@ public actor SQLiteStore {
     }
 
     public func clearMessages(threadID: String) throws {
-        guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        let sql = "DELETE FROM messages WHERE thread_id = ?;"
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStoreError.prepareFailed(lastError(db))
+        try withDirectWriteTransaction { db, _ in
+            let sql = "DELETE FROM messages WHERE thread_id = ?;"
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw SQLiteStoreError.prepareFailed(lastError(db))
+            }
+            bindText(stmt, 1, threadID)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw SQLiteStoreError.stepFailed(lastError(db))
+            }
+            try saveSessionBindings(threadID: threadID, bindings: [:])
+            try retireAllActiveThreadSessions(threadID: threadID, reason: .manual, now: Date())
         }
-        bindText(stmt, 1, threadID)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw SQLiteStoreError.stepFailed(lastError(db))
-        }
-        try saveSessionBindings(threadID: threadID, bindings: [:])
-        try? retireAllActiveThreadSessions(threadID: threadID, reason: .manual, now: Date())
     }
 
     // MARK: - Normalized Thread Sessions (`thread_sessions` + partial unique index `ux_active_session`)
@@ -821,7 +819,7 @@ public actor SQLiteStore {
         let sql = """
         UPDATE thread_sessions
         SET state = 'retired', retire_reason = ?, last_active_at = ?
-        WHERE thread_id = ? AND state = 'active';
+        WHERE thread_id = ? AND (state = 'active' OR retire_reason = 'drift');
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -917,10 +915,21 @@ public actor SQLiteStore {
                         now: now
                     )
                 }
+                // A reset or branch revival can leave newer, retired epochs in this thread.
+                var latest: OpaquePointer?
+                defer { sqlite3_finalize(latest) }
+                let query = "SELECT COALESCE(MAX(epoch), 0) FROM thread_sessions WHERE thread_id = ? AND participant_key = ?"
+                guard sqlite3_prepare_v2(db, query, -1, &latest, nil) == SQLITE_OK else {
+                    throw SQLiteStoreError.prepareFailed(lastError(db))
+                }
+                bindText(latest, 1, threadID)
+                bindText(latest, 2, participantKey)
+                guard sqlite3_step(latest) == SQLITE_ROW else { throw SQLiteStoreError.stepFailed(lastError(db)) }
+                let nextEpoch = max(epoch, Int(sqlite3_column_int(latest, 0)) + 1)
                 let nextRec = ThreadSessionRecord(
                     threadID: threadID,
                     participantKey: participantKey,
-                    epoch: epoch,
+                    epoch: nextEpoch,
                     sessionID: sessionID,
                     state: .active,
                     turnCount: 1,
@@ -983,15 +992,20 @@ public actor SQLiteStore {
     }
 
     public func upsertSessionBinding(threadID: String, binding: ThreadSessionBinding) throws {
-        var map = try getSessionBindings(threadID: threadID)
-        map[binding.participantKey] = binding
-        try saveSessionBindings(threadID: threadID, bindings: map)
+        try withDirectWriteTransaction { _, _ in
+            var map = try getSessionBindings(threadID: threadID)
+            map[binding.participantKey] = binding
+            try saveSessionBindings(threadID: threadID, bindings: map)
+        }
     }
 
-    public func removeSessionBinding(threadID: String, participantKey: String) throws {
-        var map = try getSessionBindings(threadID: threadID)
-        map.removeValue(forKey: participantKey)
-        try saveSessionBindings(threadID: threadID, bindings: map)
+    public func removeSessionBinding(threadID: String, participantKey: String, expected: ThreadSessionBinding? = nil) throws {
+        try withDirectWriteTransaction { _, _ in
+            var map = try getSessionBindings(threadID: threadID)
+            if let expected, map[participantKey] != expected { return }
+            map.removeValue(forKey: participantKey)
+            try saveSessionBindings(threadID: threadID, bindings: map)
+        }
     }
 
     private func saveSessionBindings(threadID: String, bindings: [String: ThreadSessionBinding]) throws {
@@ -1111,6 +1125,70 @@ public actor SQLiteStore {
             }
         }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+    }
+
+    public func preferredModel(thread: ThreadRecord, participant: String) throws -> String? {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        guard participant != "engine:dsh" else { return nil }
+        let sql = """
+        SELECT value FROM workspace_state, json_each(payload_json, '$.project_models')
+        WHERE workspace_state.id = 1 AND key IN (?1, ?2) AND type = 'text' AND value != ''
+        ORDER BY key = ?1 DESC LIMIT 1
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindText(stmt, 1, "thread:\(thread.id)::\(participant)")
+        bindText(stmt, 2, "\(thread.projectID)::\(participant)")
+        switch sqlite3_step(stmt) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW: return columnText(stmt, 0)
+        default: throw SQLiteStoreError.stepFailed(lastError(db))
+        }
+    }
+
+    // Read a bounded snapshot before inserting the next user message. Never load attachment paths or UI notices.
+    public func chatHistory(threadID: String) throws -> [ChatHistoryItem] {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        SELECT m.id, m.role, r.target_kind, r.target_id,
+               CASE WHEN r.status = 'cancelled' THEN NULL ELSE substr(CAST(m.content AS BLOB), 1, 16385) END
+        FROM messages m LEFT JOIN runs r ON r.id = m.run_id AND r.thread_id = m.thread_id
+        WHERE m.thread_id = ? AND m.role IN ('user','assistant') AND m.content != ''
+          AND (m.run_id IS NULL OR r.status IN ('completed','cancelled'))
+        ORDER BY m.created_at DESC, m.id DESC LIMIT 8
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindText(stmt, 1, threadID)
+        var items: [ChatHistoryItem] = []
+        var remaining = 16384
+        while remaining > 0 {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let id = columnText(stmt, 0), let raw = columnText(stmt, 1),
+                  let role = MessageRole(rawValue: raw) else {
+                throw SQLiteStoreError.stepFailed(lastError(db))
+            }
+            // Retain cancelled IDs as sync boundaries without replaying incomplete replies.
+            guard let data = sqlite3_column_blob(stmt, 4) else {
+                items.append(ChatHistoryItem(id: id, role: role, author: "", content: ""))
+                continue
+            }
+            let bytes = UnsafeRawBufferPointer(start: data, count: Int(sqlite3_column_bytes(stmt, 4)))
+            let content = ChatHistoryItem.clip(bytes, limit: remaining)
+            guard !content.isEmpty else { break }
+            let engine = columnText(stmt, 2) == "engine" ? columnText(stmt, 3).flatMap(EngineID.init(rawValue:)) : nil
+            let author = role == .user ? "用户" : engine?.displayName ?? "Agent"
+            items.append(ChatHistoryItem(id: id, role: role, author: author, content: content))
+            remaining -= content.utf8.count
+        }
+        return items.reversed()
     }
 
     private static let messageQuery = """

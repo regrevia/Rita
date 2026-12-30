@@ -1,6 +1,24 @@
 import Foundation
 import RitaProtocol
 
+public struct ChatHistoryItem: Sendable {
+    public let id: String
+    public let role: MessageRole
+    public let author: String
+    public let content: String
+
+    static func clip<Bytes: Collection>(_ bytes: Bytes, limit: Int) -> String where Bytes.Element == UInt8 {
+        guard bytes.count > limit else { return String(decoding: bytes, as: UTF8.self) }
+        guard limit >= 4 else { return "" }
+        var prefix = bytes.prefix(limit - 3)
+        for _ in 0..<4 where !prefix.isEmpty {
+            if let text = String(validating: prefix, as: UTF8.self) { return text + "…" }
+            prefix = prefix.dropLast()
+        }
+        return ""
+    }
+}
+
 /// Central single-process runtime coordinator.
 /// On macOS, `Rita.app` embeds `RitaRuntimeCore` directly in-process for zero-copy calls;
 /// `LocalServer` exposes the exact same operations over UDS / loopback HTTP+SSE.
@@ -554,6 +572,22 @@ public actor RitaRuntimeCore {
         )
     }
 
+    /// One native chat path for the CLI, direct chats and parallel mentions.
+    public func chatEvents(threadID: String, engine: EngineID, prompt: String, history: [ChatHistoryItem],
+                           binding: ThreadSessionBinding?, directory: String?, model: String?,
+                           workspaceLease: WorkspaceLease? = nil,
+                           waiting: @Sendable (Bool) async -> Void = { _ in }) async -> AsyncThrowingStream<CLIStreamEvent, Error> {
+        let key = "engine:\(engine.rawValue)"
+        let resume = binding?.participantKey == key ? binding?.matching(model: model, directory: directory) : nil
+        return await streamEngineEvents(engine: engine, prompt: Self.chatPrompt(prompt, history: history, binding: resume),
+            workingDirectory: directory, resumeSessionID: resume?.externalSessionID, model: model,
+            workspaceLease: workspaceLease,
+            freshPrompt: resume == nil ? nil : Self.chatPrompt(prompt, history: history, binding: nil),
+            onStale: {
+                if let resume { try await self.store.removeSessionBinding(threadID: threadID, participantKey: key, expected: resume) }
+            }, waiting: waiting)
+    }
+
     public func streamEngineEvents(
         engine: EngineID,
         prompt: String,
@@ -563,6 +597,8 @@ public actor RitaRuntimeCore {
         permissionMode: BotPermissionMode = .ask,
         discussion: Bool = false,
         workspaceLease: WorkspaceLease? = nil,
+        freshPrompt: String? = nil,
+        onStale: @escaping @Sendable () async throws -> Void = {},
         waiting: @Sendable (Bool) async -> Void = { _ in }
     ) async -> AsyncThrowingStream<CLIStreamEvent, Error> {
         var effectiveModel = model
@@ -594,7 +630,8 @@ public actor RitaRuntimeCore {
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
             model: effectiveModel,
-            permissionMode: permissionMode, discussion: discussion, workspaceLease: lease
+            permissionMode: permissionMode, discussion: discussion, workspaceLease: lease,
+            freshPrompt: freshPrompt, onStale: onStale
         )
     }
 
@@ -606,24 +643,25 @@ public actor RitaRuntimeCore {
         priorMessages: [(id: String, author: String, content: String)],
         lastSyncedMessageID: String?
     ) -> String {
-        let unseen: [(id: String, author: String, content: String)]
-        if let watermark = lastSyncedMessageID,
-           let idx = priorMessages.lastIndex(where: { $0.id == watermark }) {
-            let nextIdx = priorMessages.index(after: idx)
-            unseen = nextIdx < priorMessages.endIndex ? Array(priorMessages[nextIdx...]) : []
-        } else {
-            unseen = Array(priorMessages.suffix(8))
+        var lines: [String] = []
+        var remaining = 16384
+        for item in priorMessages.suffix(8).reversed() {
+            if item.id == lastSyncedMessageID { break }
+            guard !item.content.isEmpty else { continue }
+            let prefix = String(item.author.prefix(64)) + ": "
+            let available = remaining - prefix.utf8.count
+            guard available >= 4 else { break }
+            let body = ChatHistoryItem.clip(item.content.utf8.prefix(available + 1), limit: available)
+            lines.append(prefix + body)
+            remaining -= prefix.utf8.count + body.utf8.count + 1
         }
+        guard !lines.isEmpty else { return prompt }
+        return lines.reversed().joined(separator: "\n") + "\n\n当前请求：\n" + prompt
+    }
 
-        let nonEmpty = unseen.filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !nonEmpty.isEmpty else {
-            return prompt
-        }
-
-        let contextBlock = nonEmpty
-            .map { "\($0.author): \($0.content)" }
-            .joined(separator: "\n\n")
-        return "以下是本线程中你尚未看到的增量消息上下文：\n\(contextBlock)\n\n当前指令：\n\(prompt)"
+    public static func chatPrompt(_ prompt: String, history: [ChatHistoryItem], binding: ThreadSessionBinding?) -> String {
+        buildDeltaPrompt(prompt: prompt, priorMessages: history.map { ($0.id, $0.author, $0.content) },
+                         lastSyncedMessageID: binding?.lastSyncedMessageID)
     }
 
     private static let mentionPattern = try? NSRegularExpression(pattern: #"(?<![\w.+-])@([A-Za-z0-9_-]+)(?![\w.-])"#)

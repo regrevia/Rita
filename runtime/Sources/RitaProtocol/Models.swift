@@ -377,7 +377,10 @@ public struct ThreadRecord: Codable, Sendable, Identifiable, Equatable {
 public struct ThreadSessionBinding: Codable, Sendable, Equatable {
     public let participantKey: String
     public let model: String?
-    public func matching(model: String?) -> Self? { self.model == model ? self : nil }
+    public func matching(model: String?, directory: String?) -> Self? {
+        guard self.model == model, !externalSessionID.isEmpty, worktreePath == directory else { return nil }
+        return self
+    }
     public let externalSessionID: String
     public let lastSyncedMessageID: String?
     public let worktreePath: String?

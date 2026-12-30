@@ -79,6 +79,7 @@ struct RitaCLIMain {
 
     private static func cmdChat(core: RitaRuntimeCore, args: [String]) async throws {
         var engine: EngineID = .claude
+        var explicitEngine = false
         var model: String? = nil
         var threadIDArg: String? = nil
         var workdir: String = FileManager.default.currentDirectoryPath
@@ -87,11 +88,22 @@ struct RitaCLIMain {
         var i = 0
         while i < args.count {
             let arg = args[i]
+            if arg == "--" {
+                promptParts += args.dropFirst(i + 1)
+                break
+            }
+            if ["-e", "--engine", "-m", "--model", "-t", "--thread", "-C", "--dir"].contains(arg) {
+                guard i + 1 < args.count, !args[i+1].hasPrefix("-"),
+                      !args[i+1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw PipelineError.validation("\(arg) 缺少有效参数")
+                }
+            }
             if (arg == "-e" || arg == "--engine") && i + 1 < args.count {
                 guard let parsed = EngineID(rawValue: args[i + 1].lowercased()) else {
                     throw PipelineError.validation("未知 Agent")
                 }
                 engine = parsed
+                explicitEngine = true
                 i += 2
             } else if (arg == "-m" || arg == "--model") && i + 1 < args.count {
                 model = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -115,45 +127,49 @@ struct RitaCLIMain {
             Darwin.exit(1)
         }
 
+        workdir = URL(fileURLWithPath: (workdir as NSString).expandingTildeInPath).standardizedFileURL.path
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: workdir, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw PipelineError.validation("工作目录不可用")
+        }
         // Resolve or register project & thread in shared SQLite WAL so Rita.app and CLI share history & sessions
         let projects = try await core.listProjects()
-        let project: ProjectRecord
-        if let existing = projects.first(where: { $0.rootPath == workdir }) {
-            project = existing
-        } else {
-            let name = URL(fileURLWithPath: workdir).lastPathComponent
-            project = try await core.createProject(CreateProjectRequest(name: name, rootPath: workdir))
-        }
-
-        let allThreads = try await core.listThreads(projectID: project.id)
         let thread: ThreadRecord
-        if let requestedID = threadIDArg, let found = allThreads.first(where: { $0.id == requestedID }) {
+        let found = threadIDArg == nil ? nil : try await core.store.listThreads(threadID: threadIDArg).first
+        if let found {
+            guard let project = projects.first(where: { $0.id == found.projectID }),
+                  project.rootPath == workdir || found.worktreePath == workdir else {
+                throw PipelineError.validation("会话不属于当前工作区，请用 -C 指定原项目或工作树")
+            }
             thread = found
-        } else if let requestedID = threadIDArg {
-            thread = try await core.store.createThread(
-                ThreadRecord(id: requestedID, projectID: project.id, title: String(prompt.prefix(32)), engineID: engine)
-            )
         } else {
-            thread = try await core.createThread(
-                CreateThreadRequest(projectID: project.id, title: String(prompt.prefix(32)), engineID: engine)
-            )
-            fputs("[thread: \(thread.id)]\n", stderr)
+            let project: ProjectRecord
+            if let existing = projects.first(where: { $0.rootPath == workdir }) {
+                project = existing
+            } else {
+                let name = URL(fileURLWithPath: workdir).lastPathComponent
+                project = try await core.createProject(CreateProjectRequest(name: name, rootPath: workdir))
+            }
+            thread = try await core.store.createThread(ThreadRecord(id: threadIDArg ?? UUID().uuidString,
+                projectID: project.id, title: String(prompt.prefix(32)), engineID: engine))
+            if threadIDArg == nil { fputs("[thread: \(thread.id)]\n", stderr) }
         }
 
+        if !explicitEngine {
+            if thread.apiBotID != nil { throw PipelineError.validation("此会话使用 API Agent，请显式指定 CLI 引擎") }
+            engine = thread.engineID ?? engine
+        }
+        if let path = thread.worktreePath, !path.isEmpty, path != "__direct_bot__" {
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                throw PipelineError.validation("会话工作树不可用")
+            }
+            workdir = path
+        }
         let participantKey = "engine:\(engine.rawValue)"
-        let existingBinding = try await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)?.matching(model: model)
-        // Fresh sessions only consume the last eight messages. Page back to a known watermark otherwise.
-        let watermark = existingBinding?.lastSyncedMessageID
-        var page = try await core.listMessagePage(threadID: thread.id, limit: watermark == nil ? 8 : 160)
-        var pages = [page.messages]
-        while let watermark, !page.messages.contains(where: { $0.id == watermark }), let cursor = page.olderCursor {
-            page = try await core.listMessagePage(threadID: thread.id, before: cursor)
-            pages.append(page.messages)
-        }
-        let priorMessages = pages.reversed().joined().map {
-            (id: $0.id, author: $0.role == .user ? "你" : ($0.authorKey ?? "Assistant"), content: $0.content)
-        }
-
+        if model == nil { model = try await core.store.preferredModel(thread: thread, participant: participantKey) }
+        let existingBinding = try await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)?
+            .matching(model: model, directory: workdir)
+        let history = try await core.store.chatHistory(threadID: thread.id)
         let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
         _ = try await core.insertMessage(userMsg)
 
@@ -166,22 +182,13 @@ struct RitaCLIMain {
             status: .running
         ))
 
-        let effectivePrompt = RitaRuntimeCore.buildDeltaPrompt(
-            prompt: prompt,
-            priorMessages: priorMessages,
-            lastSyncedMessageID: existingBinding?.lastSyncedMessageID
-        )
-
+        let config = await core.config
+        defer { notifyRunningRuntimeIfPresent(config: config, threadID: thread.id) }
         var accumulated = ""
-        var capturedSessionID = existingBinding?.externalSessionID
-
+        var capturedSessionID: String?
         do {
-            let stream = await core.streamEngineEvents(
-                engine: engine,
-                prompt: effectivePrompt,
-                workingDirectory: workdir,
-                resumeSessionID: existingBinding?.externalSessionID,
-                model: model,
+            let stream = await core.chatEvents(threadID: thread.id, engine: engine, prompt: prompt,
+                history: history, binding: existingBinding, directory: workdir, model: model,
                 waiting: { waiting in
                     if waiting { FileHandle.standardError.write(Data("等待工作区空闲…\n".utf8)) }
                 }
@@ -193,9 +200,7 @@ struct RitaCLIMain {
                     FileHandle.standardOutput.write(Data(chunk.utf8))
                     fflush(stdout)
                 case .error(let msg):
-                    try? await core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: msg)
-                    fputs("\n错误: \(msg)\n", stderr)
-                    Darwin.exit(1)
+                    throw CLIError(msg)
                 case .sessionID(let sid):
                     capturedSessionID = sid
                 }
@@ -230,8 +235,6 @@ struct RitaCLIMain {
             }
             try? await core.finishRun(id: runID, status: .completed, exitCode: 0, errorMessage: nil)
 
-            // If Rita.app is running, notify its local UDS server so the desktop UI refreshes immediately
-            notifyRunningRuntimeIfPresent(dataDir: await core.config.dataDir, threadID: thread.id)
         } catch {
             try? await core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: error.localizedDescription)
             throw error
@@ -325,8 +328,7 @@ struct RitaCLIMain {
                     emitPipeline(event, json: json)
                 }
             }
-            let dataDir = await core.config.dataDir
-            notifyRunningRuntimeIfPresent(dataDir: dataDir, threadID: outcome.record.threadID)
+            notifyRunningRuntimeIfPresent(config: await core.config, threadID: outcome.record.threadID)
 
         case .resume(let runID, let unlimited, let json):
             let outcome = try await runWithSignalCancellation {
@@ -338,8 +340,7 @@ struct RitaCLIMain {
                     emitPipeline(event, json: json)
                 }
             }
-            let dataDir = await core.config.dataDir
-            notifyRunningRuntimeIfPresent(dataDir: dataDir, threadID: outcome.record.threadID)
+            notifyRunningRuntimeIfPresent(config: await core.config, threadID: outcome.record.threadID)
         }
     }
 
@@ -388,21 +389,9 @@ struct RitaCLIMain {
         var errorDescription: String? { message }
     }
 
-    private static func notifyRunningRuntimeIfPresent(dataDir: URL, threadID: String) {
-        guard let hs = LocalServer.discoverRunningRuntime(dataDir: dataDir),
-              let sock = hs.socket else { return }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        proc.arguments = [
-            "-sS", "-m", "1", "-X", "POST",
-            "--unix-socket", sock,
-            "-H", "Authorization: Bearer \(hs.token)",
-            "http://localhost/v1/events/notify?thread_id=\(threadID)"
-        ]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
+    private static func notifyRunningRuntimeIfPresent(config: RuntimeConfig, threadID: String) {
+        guard let encoded = threadID.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
+        _ = sendUDSRequest(config: config, method: "POST", path: "/v1/events/notify?thread_id=\(encoded)", body: nil)
     }
 
     private static func cmdSecret(core: RitaRuntimeCore, args: [String]) async throws {
@@ -724,13 +713,21 @@ struct RitaCLIMain {
         let runtimeFileURL = config.dataDir.appendingPathComponent("runtime.json")
         guard let runtimeData = try? Data(contentsOf: runtimeFileURL),
               let handshake = try? RitaJSON.makeDecoder().decode(RuntimeHandshake.self, from: runtimeData),
-              let socketPath = handshake.socket else {
+              handshake.dbPath == config.dbPath, let socketPath = handshake.socket else {
             return nil
         }
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
+        var noSignal: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+        if path.hasPrefix("/v1/events/notify?") {
+            var timeout = timeval(tv_sec: 1, tv_usec: 0)
+            for option in [SO_SNDTIMEO, SO_RCVTIMEO] {
+                _ = setsockopt(fd, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+            }
+        }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)

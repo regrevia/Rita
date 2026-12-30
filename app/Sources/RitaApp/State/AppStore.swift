@@ -1025,6 +1025,10 @@ final class AppStore {
                 switch event.topic {
                 case .runCompleted:
                     if let threadID = event.threadID {
+                        if case .object(let payload) = event.payload, case .string("cli") = payload["source"],
+                           !self.threads.contains(where: { $0.id == threadID }) {
+                            await self.syncFromAuthoritativeState()
+                        }
                         await self.reloadThreadMessages(threadID: threadID)
                     }
                 case .relayUpdated:
@@ -1461,9 +1465,18 @@ final class AppStore {
 
     func clearCurrentThread(threadID: String) async {
         guard let core = runtimeCore else { return }
+        guard streams[threadID] == nil, activeRelayByThread[threadID]?.status != .waitingUser,
+              activeRelayByThread[threadID]?.status != .running, preparingTurns.insert(threadID).inserted else {
+            lastErrorMessage = L10n.pick("请先结束当前任务", "End the current task first")
+            return
+        }
+        defer { preparingTurns.remove(threadID) }
         do {
-            nextTurns[threadID] = nil
             try await core.clearMessages(threadID: threadID)
+            nextTurns[threadID] = nil
+            olderMessageCursors[threadID] = nil
+            errorByThread[threadID] = nil
+            activeRelayByThread[threadID] = nil
             drafts[threadID] = nil
             if selectedThreadID == threadID {
                 composerText = ""
@@ -1821,6 +1834,10 @@ final class AppStore {
         threadID: String,
         core: RitaRuntimeCore
     ) async {
+        let history: [ChatHistoryItem]
+        do { history = try await core.store.chatHistory(threadID: threadID) }
+        catch { lastErrorMessage = error.localizedDescription; return }
+        let needsGitContext = includeGitContext
         let targets = targetEngines.map { ($0, model(threadID: threadID, botID: "engine:\($0.rawValue)")) }
         await ensureRoomMembers(targetEngines, in: threadID)
         guard selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawPrompt else { return }
@@ -1848,10 +1865,6 @@ final class AppStore {
             attachmentPaths: userMsg.attachments.map(\.path)
         ))
 
-        let priorBeforeCurrent = (messagesByThread[threadID] ?? [])
-            .dropLast()
-            .map { (id: $0.id, author: $0.authorName, content: $0.content) }
-
         var placeholders: [ParallelMentionWorkItem] = []
         for (eng, choice) in targets {
             let runID = UUID().uuidString
@@ -1869,17 +1882,16 @@ final class AppStore {
         }
 
         startStream(threadID) {
-            let gitTruth = await Task.detached {
+            let gitTruth = needsGitContext ? await Task.detached {
                 workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
-            }.value
+            }.value : nil
             await withTaskGroup(of: Void.self) { group in
                 for item in placeholders {
                     group.addTask {
                         await self.runParallelMentionedResponse(
                             workItem: item,
-                            userMessageID: userMsg.id,
                             rawPrompt: prompt,
-                            priorMessages: priorBeforeCurrent,
+                            priorMessages: history,
                             gitTruth: gitTruth,
                             workingDirectory: workingDir,
                             threadID: threadID,
@@ -1894,9 +1906,8 @@ final class AppStore {
     @MainActor
     private func runParallelMentionedResponse(
         workItem: ParallelMentionWorkItem,
-        userMessageID: String,
         rawPrompt: String,
-        priorMessages: [(id: String, author: String, content: String)],
+        priorMessages: [ChatHistoryItem],
         gitTruth: String?,
         workingDirectory: String?,
         threadID: String,
@@ -1908,24 +1919,14 @@ final class AppStore {
             clearTyping(workItem.engine, in: threadID)
         }
         let participantKey = "engine:\(workItem.engine.rawValue)"
-        let binding = try? await core.getSessionBinding(threadID: threadID, participantKey: participantKey)?.matching(model: workItem.model)
-        let directedPrompt = "[\(workItem.engine.displayName)] 请直接独立回答，不要代其他成员发言。\n\n\(rawPrompt)"
-        let delta = RitaRuntimeCore.buildDeltaPrompt(
-            prompt: directedPrompt,
-            priorMessages: priorMessages,
-            lastSyncedMessageID: binding?.lastSyncedMessageID
-        )
-        let effectivePrompt = gitTruth.map { "\($0)\n\n\(delta)" } ?? delta
+        let effectivePrompt = gitTruth.map { "\($0)\n\n\(rawPrompt)" } ?? rawPrompt
         var accumulated = ""
-        var capturedSessionID = binding?.externalSessionID
+        var capturedSessionID: String?
         do {
             try Task.checkCancellation()
-            let stream = await core.streamEngineEvents(
-                engine: workItem.engine,
-                prompt: effectivePrompt,
-                workingDirectory: workingDirectory,
-                resumeSessionID: binding?.externalSessionID,
-                model: workItem.model,
+            let binding = try await core.getSessionBinding(threadID: threadID, participantKey: participantKey)
+            let stream = await core.chatEvents(threadID: threadID, engine: workItem.engine, prompt: effectivePrompt,
+                history: priorMessages, binding: binding, directory: workingDirectory, model: workItem.model,
                 waiting: workspaceStatus(threadID, runID: workItem.runID)
             )
             for try await event in stream {
@@ -1971,14 +1972,14 @@ final class AppStore {
                     if message.content.isEmpty { message.content = L10n.pick("已停止", "Stopped") }
                 }
             }
-            if let sessionID = capturedSessionID, !sessionID.isEmpty {
+            if let persistedID, let sessionID = capturedSessionID, !sessionID.isEmpty {
                 try? await core.saveSessionBinding(
                     threadID: threadID,
                     binding: ThreadSessionBinding(
                         participantKey: participantKey,
                         externalSessionID: sessionID,
                         model: workItem.model,
-                        lastSyncedMessageID: persistedID ?? userMessageID,
+                        lastSyncedMessageID: persistedID,
                         worktreePath: workingDirectory
                     )
                 )
@@ -2209,6 +2210,9 @@ final class AppStore {
             lastErrorMessage = L10n.pick("工作区或 Agent 已变更，请重新发送", "Workspace or agent changed. Send again.")
             return false
         }
+        let history: [ChatHistoryItem]
+        do { history = try await core.store.chatHistory(threadID: threadID) }
+        catch { lastErrorMessage = error.localizedDescription; return false }
         let trimmed = userMsg.content
         let targetName = selectedBot?.name ?? selectedEngine.displayName
         let participantKey = selectedBot.map { "api:\($0.id)" } ?? "engine:\(selectedEngine.rawValue)"
@@ -2259,17 +2263,6 @@ final class AppStore {
 
         let startedAt = Date()
 
-        // Capture prior messages (excluding current user message & assistant placeholder) for watermark delta sync
-        let priorBeforeCurrent: [(id: String, author: String, content: String)] = selectedBot != nil ? [] : (messagesByThread[threadID] ?? [])
-            .dropLast(2)
-            .map { (id: $0.id, author: $0.authorName, content: $0.content) }
-
-        // Capture prior turns (including current user message) for stateless API Bots
-        let priorTurns: [ChatTurn] = selectedBot == nil ? [] : (messagesByThread[threadID] ?? [])
-            .dropLast()
-            .filter { $0.role == .user || $0.role == .assistant }
-            .map { ChatTurn(role: $0.role.rawValue, content: $0.content) }
-
         startStream(threadID, single: true) {
             let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: assistantMsgID)
             defer { self.streamingBatcher.flush(streamKey) }
@@ -2277,9 +2270,9 @@ final class AppStore {
             var capturedSessionID: String?
             do {
                 try Task.checkCancellation()
-                let existingBinding = selectedBot == nil ? try? await core.getSessionBinding(
+                let existingBinding = selectedBot == nil ? try await core.getSessionBinding(
                     threadID: threadID, participantKey: participantKey
-                )?.matching(model: chosenModel) : nil
+                )?.matching(model: chosenModel, directory: workingDir) : nil
                 let lease = selectedBot == nil ? try await WorkspaceLease.acquire(
                     directory: workingDir, engine: selectedEngine, resumeSessionID: existingBinding?.externalSessionID,
                     waiting: self.workspaceStatus(threadID, runID: runID)
@@ -2313,10 +2306,8 @@ final class AppStore {
                 }
 
                 if let bot = selectedBot {
-                    var effectiveTurns = priorTurns
-                    if hookedPrompt != trimmed, let lastIdx = effectiveTurns.indices.last {
-                        effectiveTurns[lastIdx] = ChatTurn(role: effectiveTurns[lastIdx].role, content: hookedPrompt)
-                    }
+                    var effectiveTurns = history.filter { !$0.content.isEmpty }.map { ChatTurn(role: $0.role.rawValue, content: $0.content) }
+                    effectiveTurns.append(ChatTurn(role: "user", content: hookedPrompt))
                     let stream = try await core.streamAPIBot(bot: bot, turns: effectiveTurns, modelOverride: chosenModel)
                     for try await chunk in stream {
                         if Task.isCancelled { break }
@@ -2324,65 +2315,19 @@ final class AppStore {
                         self.streamingBatcher.submit(accumulated, for: streamKey)
                     }
                 } else {
-                    capturedSessionID = existingBinding?.externalSessionID
-                    let effectivePrompt = RitaRuntimeCore.buildDeltaPrompt(
-                        prompt: hookedPrompt,
-                        priorMessages: priorBeforeCurrent,
-                        lastSyncedMessageID: existingBinding?.lastSyncedMessageID
-                    )
-
-                    do {
-                        let stream = await core.streamEngineEvents(
-                            engine: selectedEngine,
-                            prompt: effectivePrompt,
-                            workingDirectory: workingDir,
-                            resumeSessionID: existingBinding?.externalSessionID,
-                            model: chosenModel, workspaceLease: lease
-                        )
-                        for try await event in stream {
-                            if Task.isCancelled { break }
-                            switch event {
-                            case .sessionID(let sid):
-                                capturedSessionID = sid
-                            case .text(let chunk):
-                                accumulated.append(chunk)
-                                self.streamingBatcher.submit(accumulated, for: streamKey)
-                            case .error(let errMsg):
-                                throw CLIRunnerError.processFailed(exitCode: 1, stderr: errMsg)
-                            }
-                        }
-                    } catch {
-                        // A network failure must not discard a valid session or reset its retry budget.
-                        if (error as? CLIRunnerError)?.isStaleSession == true,
-                           existingBinding?.externalSessionID != nil, accumulated.isEmpty, !Task.isCancelled {
-                            try? await core.clearSessionBinding(threadID: threadID, participantKey: participantKey)
-                            capturedSessionID = nil
-                            let freshPrompt = RitaRuntimeCore.buildDeltaPrompt(
-                                prompt: promptText,
-                                priorMessages: priorBeforeCurrent,
-                                lastSyncedMessageID: nil
-                            )
-                            let retryStream = await core.streamEngineEvents(
-                                engine: selectedEngine,
-                                prompt: freshPrompt,
-                                workingDirectory: workingDir,
-                                resumeSessionID: nil,
-                                model: chosenModel, workspaceLease: lease
-                            )
-                            for try await event in retryStream {
-                                if Task.isCancelled { break }
-                                switch event {
-                                case .sessionID(let sid):
-                                    capturedSessionID = sid
-                                case .text(let chunk):
-                                    accumulated.append(chunk)
-                                    self.streamingBatcher.submit(accumulated, for: streamKey)
-                                case .error(let errMsg):
-                                    throw CLIRunnerError.processFailed(exitCode: 1, stderr: errMsg)
-                                }
-                            }
-                        } else {
-                            throw error
+                    let stream = await core.chatEvents(threadID: threadID, engine: selectedEngine,
+                        prompt: hookedPrompt, history: history, binding: existingBinding, directory: workingDir,
+                        model: chosenModel, workspaceLease: lease)
+                    for try await event in stream {
+                        if Task.isCancelled { break }
+                        switch event {
+                        case .sessionID(let sid):
+                            capturedSessionID = sid
+                        case .text(let chunk):
+                            accumulated.append(chunk)
+                            self.streamingBatcher.submit(accumulated, for: streamKey)
+                        case .error(let errMsg):
+                            throw CLIRunnerError.processFailed(exitCode: 1, stderr: errMsg)
                         }
                     }
                 }
@@ -2407,14 +2352,14 @@ final class AppStore {
                    ))) != nil {
                     persistedID = assistantMsgID
                 }
-                if let sid = capturedSessionID, !sid.isEmpty {
+                if let persistedID, let sid = capturedSessionID, !sid.isEmpty {
                     try? await core.saveSessionBinding(
                         threadID: threadID,
                         binding: ThreadSessionBinding(
                             participantKey: participantKey,
                             externalSessionID: sid,
                             model: chosenModel,
-                            lastSyncedMessageID: persistedID ?? userMsg.id,
+                            lastSyncedMessageID: persistedID,
                             worktreePath: workingDir
                         )
                     )

@@ -615,7 +615,7 @@ public final class LocalServer: @unchecked Sendable {
                     }
                 }
                 let req = try RitaJSON.makeDecoder().decode(ResetReq.self, from: request.body)
-                try await core.retireActiveSession(threadID: req.threadID, participantKey: req.participantKey, reason: .manual)
+                try await core.clearSessionBinding(threadID: req.threadID, participantKey: req.participantKey)
                 sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["ok": "true"])
 
             case ("GET", "/v1/api-bots"):
@@ -1093,8 +1093,7 @@ public final class LocalServer: @unchecked Sendable {
         }
 
         do {
-            let allThreads = try await core.listThreads()
-            guard let thread = allThreads.first(where: { $0.id == req.threadID }) else {
+            guard let thread = try await core.store.listThreads(threadID: req.threadID).first else {
                 emitSSE(["type": "error", "message": "未找到会话"])
                 return
             }
@@ -1110,26 +1109,29 @@ public final class LocalServer: @unchecked Sendable {
             )
             let sessionPolicy: SessionPolicy = (thread.worktreePath == "__direct_bot__") ? .directBot : .project
 
-            let priorMessages = try await core.listMessages(threadID: thread.id)
-            let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
-            _ = try await core.insertMessage(userMsg)
-            emitSSE(["type": "user_saved", "message_id": userMsg.id])
-
             let rawTargets: [WebChatTarget]
             if let list = req.targets, !list.isEmpty {
                 rawTargets = list
             } else {
-                rawTargets = [WebChatTarget(engineID: req.engineID, apiBotID: req.apiBotID, model: req.model)]
+                rawTargets = [WebChatTarget(engineID: req.engineID, apiBotID: req.apiBotID ?? (req.engineID == nil ? thread.apiBotID : nil), model: req.model)]
             }
 
-            let gitGroundTruth: String? = (req.includeGitContext == true || rawTargets.count > 1)
+            for target in rawTargets {
+                if let id = target.engineID, EngineID(rawValue: id) == nil {
+                    emitSSE(["type": "error", "message": "未知 Agent"])
+                    return
+                }
+            }
+            let priorMessages = req.contextPolicy == .off ? [] : try await core.store.chatHistory(threadID: thread.id)
+            let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
+            _ = try await core.insertMessage(userMsg)
+            emitSSE(["type": "user_saved", "message_id": userMsg.id])
+
+            let gitGroundTruth: String? = req.includeGitContext == true
                 ? buildCompactGitGroundTruth(workdir: workdir)
                 : nil
 
             let apiBots = (try? await core.listAPIBots()) ?? []
-            let priorRuns = (try? await core.listRuns(threadID: thread.id)) ?? []
-            let runsByID = Dictionary(uniqueKeysWithValues: priorRuns.map { ($0.id, $0) })
-
             // Run 1 or N @mentioned agents in parallel while sharing one timeline + incremental watermark
             await withTaskGroup(of: Void.self) { group in
                 for target in rawTargets {
@@ -1159,11 +1161,21 @@ public final class LocalServer: @unchecked Sendable {
 
                         var accumulated = ""
                         do {
-                            if isAPIBot, let bot = apiBots.first(where: { $0.id == targetID }) {
-                                var turns = priorMessages.map { ChatTurn(role: $0.role == .user ? "user" : "assistant", content: $0.content) }
+                            let key = (isAPIBot ? "api:" : "engine:") + targetID
+                            let model: String?
+                            if let explicit = target.model?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                                model = explicit
+                            } else {
+                                model = try await self.core.store.preferredModel(thread: thread, participant: key)
+                            }
+                            if isAPIBot {
+                                guard let bot = apiBots.first(where: { $0.id == targetID }) else {
+                                    throw PipelineError.validation("API Agent 不可用")
+                                }
+                                var turns = priorMessages.filter { !$0.content.isEmpty }.map { ChatTurn(role: $0.role.rawValue, content: $0.content) }
                                 let effectiveUserPrompt = gitGroundTruth.map { "\($0)\n\n\(prompt)" } ?? prompt
                                 turns.append(ChatTurn(role: "user", content: effectiveUserPrompt))
-                                let stream = try await self.core.streamAPIBot(bot: bot, turns: turns, modelOverride: target.model)
+                                let stream = try await self.core.streamAPIBot(bot: bot, turns: turns, modelOverride: model)
                                 for try await chunk in stream {
                                     accumulated.append(chunk)
                                     emitSSE(["type": "delta", "run_id": runID, "target_id": targetID, "author_name": authorName, "text": chunk])
@@ -1196,115 +1208,66 @@ public final class LocalServer: @unchecked Sendable {
                                         ])
                                     }
 
-                                    let (activeSession, decision) = (try? await self.core.decideSession(
+                                    let (activeSession, decision) = contextPolicy == .off
+                                        ? (nil, SessionDecision(action: .startFresh, resumeSessionID: nil, nextEpoch: 1, retireReason: nil, needsDeterministicHandoff: false))
+                                        : try await self.core.decideSession(
                                         threadID: thread.id,
                                         participantKey: participantKey,
                                         policy: sessionPolicy,
                                         workspace: workspaceFP
-                                    )) ?? (nil, SessionDecision(action: .startFresh, resumeSessionID: nil, nextEpoch: 1, retireReason: nil, needsDeterministicHandoff: false))
+                                    )
 
-                                    let priorTuples = priorMessages.map { msg -> (id: String, author: String, content: String) in
-                                        if msg.role == .user { return (msg.id, "用户", msg.content) }
-                                        let r = msg.runID.flatMap { runsByID[$0] }
-                                        let name = r.flatMap { EngineID(rawValue: $0.targetID)?.displayName } ?? resolvedEngine.displayName
-                                        return (msg.id, name, msg.content)
-                                    }
-                                    let priorRoleTuples = priorMessages.map { msg -> (role: MessageRole, author: String, content: String) in
-                                        if msg.role == .user { return (.user, "用户", msg.content) }
-                                        let r = msg.runID.flatMap { runsByID[$0] }
-                                        let name = r.flatMap { EngineID(rawValue: $0.targetID)?.displayName } ?? resolvedEngine.displayName
-                                        return (.assistant, name, msg.content)
-                                    }
-
-                                    var basePrompt: String
-                                    if contextPolicy == .off {
-                                        basePrompt = prompt
-                                    } else if decision.needsDeterministicHandoff, let reason = decision.retireReason {
+                                    let binding = try await self.core.getSessionBinding(threadID: thread.id, participantKey: participantKey)
+                                    let matching = binding?.matching(model: model, directory: workdir)
+                                    let resume = contextPolicy != .off && matching?.externalSessionID == decision.resumeSessionID
+                                        ? decision.resumeSessionID : nil
+                                    let preamble = botPreamble.flatMap { $0.isEmpty ? nil : $0 + "\n\n" } ?? ""
+                                    let git = gitGroundTruth.map { $0 + "\n\n" } ?? ""
+                                    let fresh = preamble + git + RitaRuntimeCore.chatPrompt(prompt, history: priorMessages, binding: nil)
+                                    let basePrompt: String
+                                    if contextPolicy != .off, decision.needsDeterministicHandoff, let reason = decision.retireReason {
                                         let handoff = SessionHandoff.buildDeterministic(
                                             reason: reason,
                                             previousEpoch: activeSession?.epoch ?? max(1, decision.nextEpoch - 1),
-                                            recentMessages: priorRoleTuples,
-                                            gitGroundTruth: gitGroundTruth ?? RitaRuntimeCore.buildCompactGitGroundTruth(workdir: workdir)
+                                            recentMessages: priorMessages.map { ($0.role, $0.author, $0.content) },
+                                            gitGroundTruth: gitGroundTruth
                                         )
-                                        basePrompt = "\(handoff.promptBlock)\n\n当前指令：\n\(prompt)"
+                                        basePrompt = preamble + handoff.promptBlock + "\n\n当前请求：\n" + prompt
                                     } else {
-                                        let deltaPrompt = RitaRuntimeCore.buildDeltaPrompt(
-                                            prompt: prompt,
-                                            priorMessages: priorTuples,
-                                            lastSyncedMessageID: activeSession?.lastSyncedMessageID
-                                        )
-                                        basePrompt = gitGroundTruth.map { "\($0)\n\n\(deltaPrompt)" } ?? deltaPrompt
+                                        basePrompt = resume == nil ? fresh : preamble + git + RitaRuntimeCore.chatPrompt(
+                                            prompt, history: priorMessages, binding: matching)
                                     }
-                                    if let botPreamble, !botPreamble.isEmpty {
-                                        basePrompt = "\(botPreamble)\n\n\(basePrompt)"
-                                    } else if contextPolicy == .onDemand {
-                                        basePrompt += "\n\n（如需项目历史约定或踩坑记录，可按需调用 memory_context）"
-                                    }
-
-                                    var capturedSessionID = decision.resumeSessionID
-                                    var resumeToUse = decision.resumeSessionID
-                                    var didAutoHealRetry = false
-                                    var failedError: String? = nil
-
-                                    while true {
-                                        failedError = nil
-                                        let stream = await self.core.streamEngineEvents(
-                                            engine: resolvedEngine,
-                                            prompt: basePrompt,
-                                            workingDirectory: workdir,
-                                            resumeSessionID: resumeToUse,
-                                            model: target.model,
-                                            permissionMode: effectivePermissionMode,
-                                            waiting: { waiting in
-                                                emitSSE(["type": "workspace_wait", "run_id": runID, "waiting": waiting])
+                                    var capturedSessionID: String?
+                                    let stream = await self.core.streamEngineEvents(
+                                        engine: resolvedEngine, prompt: basePrompt, workingDirectory: workdir,
+                                        resumeSessionID: resume, model: model, permissionMode: effectivePermissionMode,
+                                        freshPrompt: resume == nil ? nil : fresh,
+                                        onStale: {
+                                            if let matching {
+                                                try await self.core.store.removeSessionBinding(threadID: thread.id, participantKey: participantKey, expected: matching)
                                             }
-                                        )
-                                        for try await event in stream {
-                                            switch event {
-                                            case .text(let chunk):
-                                                turnAccumulated.append(chunk)
-                                                emitSSE(["type": "delta", "run_id": runID, "target_id": targetID, "author_name": authorName, "text": chunk])
-                                            case .error(let msg):
-                                                failedError = msg
-                                            case .sessionID(let sid):
-                                                capturedSessionID = sid
-                                            }
+                                            try await self.core.retireActiveSession(threadID: thread.id, participantKey: participantKey, reason: .resumeFailed)
+                                        },
+                                        waiting: { waiting in
+                                            emitSSE(["type": "workspace_wait", "run_id": runID, "waiting": waiting])
                                         }
-                                        // Rule 5: Auto-heal corrupted --resume session (0 emitted text -> retire with resume_failed & retry once fresh)
-                                        if let failedError, CLIRetry.staleSession(failedError), resumeToUse != nil, turnAccumulated.isEmpty, !didAutoHealRetry {
-                                            didAutoHealRetry = true
-                                            try? await self.core.retireActiveSession(
-                                                threadID: thread.id,
-                                                participantKey: participantKey,
-                                                reason: .resumeFailed
-                                            )
-                                            let handoff = SessionHandoff.buildDeterministic(
-                                                reason: .resumeFailed,
-                                                previousEpoch: activeSession?.epoch ?? decision.nextEpoch,
-                                                recentMessages: priorRoleTuples,
-                                                gitGroundTruth: gitGroundTruth ?? RitaRuntimeCore.buildCompactGitGroundTruth(workdir: workdir)
-                                            )
-                                            basePrompt = "\(handoff.promptBlock)\n\n当前指令：\n\(prompt)"
-                                            if let botPreamble, !botPreamble.isEmpty {
-                                                basePrompt = "\(botPreamble)\n\n\(basePrompt)"
-                                            }
-                                            resumeToUse = nil
-                                            capturedSessionID = nil
-                                            continue
+                                    )
+                                    for try await event in stream {
+                                        switch event {
+                                        case .text(let chunk):
+                                            turnAccumulated.append(chunk)
+                                            emitSSE(["type": "delta", "run_id": runID, "target_id": targetID, "author_name": authorName, "text": chunk])
+                                        case .error(let msg):
+                                            throw CLIRunnerError.processFailed(exitCode: 1, stderr: msg)
+                                        case .sessionID(let sid):
+                                            capturedSessionID = sid
                                         }
-                                        break
                                     }
-
-                                    if let errMsg = failedError, turnAccumulated.isEmpty {
-                                        try? await self.core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: errMsg)
-                                        emitSSE(["type": "error", "run_id": runID, "target_id": targetID, "author_name": authorName, "message": errMsg])
-                                        return
-                                    }
-
+                                    try Task.checkCancellation()
                                     let assistantID = UUID().uuidString
                                     var persistedAssistantID: String? = nil
                                     if !turnAccumulated.isEmpty {
-                                        _ = try? await self.core.insertMessage(MessageRecord(
+                                        _ = try await self.core.insertMessage(MessageRecord(
                                             id: assistantID,
                                             threadID: thread.id,
                                             role: .assistant,
@@ -1315,8 +1278,9 @@ public final class LocalServer: @unchecked Sendable {
                                     }
                                     // Ghost Watermark Fix: NEVER record an uninserted assistantID as watermark!
                                     let realSyncedID = persistedAssistantID ?? userMsg.id
-                                    if let sid = capturedSessionID, !sid.isEmpty {
-                                        let effectiveEpoch = didAutoHealRetry ? (decision.nextEpoch + 1) : decision.nextEpoch
+                                    if contextPolicy != .off, let sid = capturedSessionID, !sid.isEmpty {
+                                        let replaced = decision.resumeSessionID != nil && (resume == nil || sid != resume)
+                                        let effectiveEpoch = replaced ? decision.nextEpoch + 1 : decision.nextEpoch
                                         try? await self.core.recordSessionTurn(
                                             threadID: thread.id,
                                             participantKey: participantKey,
@@ -1324,14 +1288,14 @@ public final class LocalServer: @unchecked Sendable {
                                             sessionID: sid,
                                             workspaceFingerprint: workspaceFP.rawValue,
                                             lastSyncedMessageID: realSyncedID,
-                                            retirePreviousReason: didAutoHealRetry ? .resumeFailed : decision.retireReason
+                                            retirePreviousReason: replaced ? .resumeFailed : decision.retireReason
                                         )
                                         try? await self.core.saveSessionBinding(
                                             threadID: thread.id,
                                             binding: ThreadSessionBinding(
                                                 participantKey: participantKey,
                                                 externalSessionID: sid,
-                                                model: target.model,
+                                                model: model,
                                                 lastSyncedMessageID: realSyncedID,
                                                 worktreePath: workdir
                                             )

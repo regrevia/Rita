@@ -220,6 +220,16 @@ final class AppStoreHistoryTests: XCTestCase {
             XCTAssertTrue(captured.contains("--model\n\(model)\n"))
             XCTAssertFalse(captured.contains("--resume"))
         }
+        let persisted = try XCTUnwrap(store.threads.first { $0.id == direct })
+        let choice = try await core.store.preferredModel(thread: persisted, participant: bot.id)
+        XCTAssertEqual(choice, "second-model")
+        _ = try await core.insertMessage(MessageRecord(threadID: direct, role: .system, content: "do-not-send"))
+        try await send("next")
+        let resumed = try args("claude")
+        XCTAssertTrue(resumed.hasPrefix("-p\nnext\n"))
+        XCTAssertTrue(resumed.contains("--resume\nfixture\n"))
+        XCTAssertFalse(resumed.contains("do-not-send"))
+
         await store.createNewThread(in: project.id)
         let room = try XCTUnwrap(store.selectedThreadID)
         XCTAssertNil(store.modelOverride(threadID: room, botID: bot.id))
@@ -232,6 +242,7 @@ final class AppStoreHistoryTests: XCTestCase {
         try await send("@Codex @Claude hello")
         for engine in ["codex", "claude"] {
             XCTAssertTrue(try args(engine).contains("context.txt"))
+            XCTAssertFalse(try args(engine).contains("请直接独立回答"))
         }
         XCTAssertTrue(try args("codex").contains("-m\nroom-codex\n"))
         XCTAssertTrue(try args("claude").contains("--model\nroom-claude\n"))

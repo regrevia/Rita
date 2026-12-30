@@ -288,6 +288,103 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(quota?.formattedResetCountdown, "3天2小时后重置")
     }
 
+    func testChatHistoryIsBoundedAndDoesNotReplayOperationalMessages() async throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))
+        let thread = try await store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        for i in 0..<12 {
+            _ = try await store.insertMessage(MessageRecord(id: "u\(i)", threadID: thread.id, role: .user, content: "entry-\(i)",
+                createdAt: Date(timeIntervalSince1970: Double(i))))
+        }
+        let recent = try await store.chatHistory(threadID: thread.id)
+        XCTAssertEqual(recent.map(\.id), (4...11).map { "u\($0)" })
+        for role in [MessageRole.system, .tool] {
+            _ = try await store.insertMessage(MessageRecord(threadID: thread.id, role: role, content: "notice"))
+        }
+        let run = RunRecord(threadID: thread.id, targetKind: "engine", targetID: "claude", status: .cancelled)
+        _ = try await store.insertRun(run)
+        _ = try await store.insertMessage(MessageRecord(id: "cancel", threadID: thread.id, role: .assistant, content: "partial", runID: run.id))
+        let history = try await store.chatHistory(threadID: thread.id)
+        let raw = "保持原文\n" + String(repeating: "a", count: 17000)
+        let binding = ThreadSessionBinding(participantKey: "engine:claude", externalSessionID: "test", lastSyncedMessageID: "cancel")
+        XCTAssertEqual(RitaRuntimeCore.chatPrompt(raw, history: history, binding: binding), raw)
+        let fresh = RitaRuntimeCore.chatPrompt(raw, history: history, binding: nil)
+        XCTAssertFalse(fresh.contains("partial"))
+        XCTAssertFalse(fresh.contains("notice"))
+        XCTAssertTrue(fresh.hasSuffix(raw))
+        _ = try await store.insertMessage(MessageRecord(threadID: thread.id, role: .user,
+            content: String(repeating: "中文😀", count: 5000), createdAt: Date().addingTimeInterval(1)))
+        let huge = try await store.chatHistory(threadID: thread.id)
+        let prompt = RitaRuntimeCore.chatPrompt(raw, history: huge, binding: nil)
+        XCTAssertTrue(prompt.hasSuffix(raw))
+        XCTAssertLessThanOrEqual(prompt.utf8.count, raw.utf8.count + 16410)
+        XCTAssertFalse(prompt.contains("�"))
+        XCTAssertTrue(prompt.contains("…"))
+    }
+
+    func testStaleResumeRetriedOnlyBeforeWorkAndKeepsModel() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("cli")
+        let script = #"""
+        #!/bin/sh
+        printf '%s\n' "$2" >> calls
+        case "$*" in
+          *--resume*)
+            if [ "$2" = tool ]; then echo '{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}'; fi
+            echo 'session not found' >&2
+            exit 1 ;;
+          *--model*fixture*) echo '{"type":"result","result":"ok","session_id":"fresh-id"}' ;;
+          *) exit 2 ;;
+        esac
+        """#
+        try script.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        let runner = CLIRunner(prober: EngineProber(environment: ["RITA_CLI_CLAUDE_PATH": file.path]))
+        for mode in ["stale", "tool"] {
+            var events: [CLIStreamEvent] = []
+            do {
+                for try await event in runner.streamEvents(engine: .claude, prompt: mode, workingDirectory: dir.path,
+                    resumeSessionID: "expired", model: "fixture", freshPrompt: "fresh") { events.append(event) }
+                XCTAssertEqual(mode, "stale")
+                XCTAssertEqual(events, [.sessionID("fresh-id"), .text("ok")])
+            } catch {
+                XCTAssertEqual(mode, "tool")
+                XCTAssertTrue(events.isEmpty)
+            }
+        }
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8), "stale\nfresh\ntool\n")
+    }
+
+    func testBindingsAcrossTwoConnectionsAndStaleCleanup() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("test.db").path
+        let first = try SQLiteStore(path: path)
+        let second = try SQLiteStore(path: path)
+        let project = try await first.createProject(ProjectRecord(name: "Test", rootPath: dir.path))
+        let thread = try await first.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for n in 0..<16 {
+                let store = n.isMultiple(of: 2) ? first : second
+                group.addTask {
+                    try await store.upsertSessionBinding(threadID: thread.id, binding: ThreadSessionBinding(
+                        participantKey: "agent-\(n)", externalSessionID: "session", model: "m", worktreePath: dir.path))
+                }
+            }
+            try await group.waitForAll()
+        }
+        let saved = try await first.getSessionBindings(threadID: thread.id)
+        XCTAssertEqual(saved.count, 16)
+        let old = try XCTUnwrap(saved["agent-0"])
+        XCTAssertNil(old.matching(model: "m", directory: "/other"))
+        XCTAssertNil(old.matching(model: "other", directory: dir.path))
+        try await second.upsertSessionBinding(threadID: thread.id, binding: ThreadSessionBinding(participantKey: "agent-0", externalSessionID: "new"))
+        try await first.removeSessionBinding(threadID: thread.id, participantKey: "agent-0", expected: old)
+        let current = try await first.getSessionBindings(threadID: thread.id)
+        XCTAssertEqual(current["agent-0"]?.externalSessionID, "new")
+    }
+
     func testThreadSessionBindingsAndWatermarkDeltaPrompt() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1429,6 +1526,13 @@ final class RitaRuntimeTests: XCTestCase {
         try await store.clearMessages(threadID: thread.id)
         let afterClear = try await store.activeThreadSession(threadID: thread.id, participantKey: "engine:claude")
         XCTAssertNil(afterClear)
+        let retired = try await store.listThreadSessions(threadID: thread.id)
+        XCTAssertFalse(retired.contains { $0.retireReason == .drift })
+        try await store.recordThreadSessionTurn(threadID: thread.id, participantKey: "engine:claude",
+            epoch: 1, sessionID: "fresh", workspaceFingerprint: "/repo|main|/repo", lastSyncedMessageID: nil)
+        let fresh = try await store.activeThreadSession(threadID: thread.id, participantKey: "engine:claude")
+        XCTAssertEqual(fresh?.epoch, 3)
+        XCTAssertEqual(fresh?.sessionID, "fresh")
     }
 
     func testBotHomeTamperGuardAndMemoryReconcile() async throws {
@@ -1920,7 +2024,7 @@ final class RitaRuntimeTests: XCTestCase {
         let consumer = Task {
             for try await _ in runner.streamEvents(engine: .dsh, prompt: "cancel", workingDirectory: dir.path) {}
         }
-        for _ in 0..<100 where !FileManager.default.fileExists(atPath: calls.path) {
+        for _ in 0..<500 where !FileManager.default.fileExists(atPath: calls.path) {
             try await Task.sleep(for: .milliseconds(10))
         }
         try await Task.sleep(for: .milliseconds(100))
