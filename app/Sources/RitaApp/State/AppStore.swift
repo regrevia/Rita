@@ -1983,26 +1983,40 @@ final class AppStore {
         guard preparingTurns.insert(threadID).inserted else { return }
         defer { preparingTurns.remove(threadID) }
 
-        // P0-1 / P0-3 / R5 / R15: Human chime-in while a relay is running OR waiting_user resumes deterministically
-        if let activeRelay = currentThreadRelay,
-           activeRelay.status == .running || activeRelay.status == .waitingUser {
-            await interruptAndResumeRelay(
-                humanPrompt: rawTrimmed,
-                wasRunning: activeRelay.status == .running,
-                threadID: threadID,
-                core: core
-            )
-            return
-        }
-
-        let enqueue = streams[threadID] != nil
-        guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
+        // Check if this message explicitly starts a fresh relay plan (e.g. "@所有人 聊会天..." in an old thread).
         let availableForRelay = orderedOnlineEngines(in: threadID)
         let effectiveAvailable = availableForRelay.isEmpty ? EngineID.allCases : availableForRelay
         let relayPlan = RelayLifecycle.parseIntent(
             from: rawTrimmed,
             availableEngines: effectiveAvailable
         )
+
+        // P0-1 / P0-3 / R5 / R15: Human chime-in while a relay is running OR waiting_user resumes deterministically.
+        // If a previous session had a paused `waiting_user` relay and the user starts a brand-new relay plan,
+        // close the old waiting relay first so the new relay runs cleanly.
+        if let activeRelay = currentThreadRelay,
+           activeRelay.status == .running || activeRelay.status == .waitingUser {
+            if activeRelay.status == .waitingUser, relayPlan != nil {
+                if let closed = try? await core.relayCoordinator.abortRelay(
+                    threadID: threadID,
+                    stopReason: .humanInterrupt,
+                    message: nil
+                ) {
+                    activeRelayByThread[threadID] = closed
+                }
+            } else {
+                await interruptAndResumeRelay(
+                    humanPrompt: rawTrimmed,
+                    wasRunning: activeRelay.status == .running,
+                    threadID: threadID,
+                    core: core
+                )
+                return
+            }
+        }
+
+        let enqueue = streams[threadID] != nil
+        guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
         let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(
             in: rawTrimmed,
             availableEngines: effectiveAvailable
@@ -2572,6 +2586,8 @@ final class AppStore {
     /// P0-1: One-click "继续 / Resume" button from the Relay Strip when `status == .waitingUser`.
     func resumeCurrentRelay() async {
         guard let threadID = selectedThreadID, let core = runtimeCore else { return }
+        errorByThread.removeValue(forKey: threadID)
+        lastErrorMessage = nil
         do {
             let resumed = try await core.resumeRelay(
                 threadID: threadID,
@@ -2581,7 +2597,20 @@ final class AppStore {
             activeRelayByThread[threadID] = resumed
             executeRelayLoop(initialRun: resumed, threadID: threadID, core: core)
         } catch {
+            errorByThread[threadID] = error.localizedDescription
             lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func dismissCurrentRelay() async {
+        guard let threadID = selectedThreadID, let core = runtimeCore else { return }
+        streams[threadID]?.task.cancel()
+        if let aborted = try? await core.relayCoordinator.abortRelay(
+            threadID: threadID,
+            stopReason: .humanInterrupt,
+            message: nil
+        ) {
+            activeRelayByThread[threadID] = aborted
         }
     }
 
@@ -2591,13 +2620,15 @@ final class AppStore {
         threadID: String,
         core: RitaRuntimeCore
     ) async {
-        guard let projectID = selectedProjectID else { return }
-        let repoPath = selectedProject?.rootPath
+        let thread = threads.first(where: { $0.id == threadID })
+        guard let projectID = thread?.projectID ?? selectedProjectID else { return }
+        let repoPath = projects.first(where: { $0.id == projectID })?.rootPath ?? selectedProject?.rootPath
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt)
         messagesByThread[threadID, default: []].append(userMsg)
         composerText = ""
         quotedMessage = nil
         pendingAttachments = []
+        errorByThread.removeValue(forKey: threadID)
         lastErrorMessage = nil
         relayMergeStatusMessage = nil
 
@@ -2635,6 +2666,9 @@ final class AppStore {
         composerText = ""
         quotedMessage = nil
         pendingAttachments = []
+        errorByThread.removeValue(forKey: threadID)
+        lastErrorMessage = nil
+        _ = try? await core.insertMessage(MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: humanPrompt))
 
         if wasRunning {
             streams[threadID]?.task.cancel()
@@ -2650,6 +2684,7 @@ final class AppStore {
             activeRelayByThread[threadID] = resumed
             executeRelayLoop(initialRun: resumed, threadID: threadID, core: core)
         } catch {
+            errorByThread[threadID] = error.localizedDescription
             lastErrorMessage = error.localizedDescription
         }
     }

@@ -19,6 +19,46 @@ struct ConversationView: View {
     @State private var savingMembers = false
     @State private var isLoadingOlderMessages = false
     @State private var isDropTargeted = false
+    @State private var visibleMessageLimit = 30
+    @State private var hasAnchoredBottom = false
+
+    private var visibleMessages: [PrototypeMessage] {
+        let all = store.currentMessages
+        guard all.count > visibleMessageLimit else { return all }
+        return Array(all.suffix(visibleMessageLimit))
+    }
+
+    private func hasMoreAbove(in threadID: String) -> Bool {
+        store.currentMessages.count > visibleMessageLimit || store.hasOlderMessages(threadID: threadID)
+    }
+
+    private func loadMoreAbove(threadID: String, proxy: ScrollViewProxy) {
+        guard !isLoadingOlderMessages else { return }
+        let anchorID = visibleMessages.first?.id
+        if store.currentMessages.count > visibleMessageLimit {
+            isLoadingOlderMessages = true
+            visibleMessageLimit += 30
+            DispatchQueue.main.async {
+                if let anchorID {
+                    proxy.scrollTo(anchorID, anchor: .top)
+                }
+                isLoadingOlderMessages = false
+            }
+            return
+        }
+        guard store.hasOlderMessages(threadID: threadID) else { return }
+        isLoadingOlderMessages = true
+        Task {
+            await store.loadOlderMessages(threadID: threadID)
+            visibleMessageLimit += 30
+            await MainActor.run {
+                if let anchorID {
+                    proxy.scrollTo(anchorID, anchor: .top)
+                }
+                isLoadingOlderMessages = false
+            }
+        }
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -28,14 +68,9 @@ struct ConversationView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 22) {
-                        if let threadID = store.selectedThreadID, store.hasOlderMessages(threadID: threadID) {
+                        if let threadID = store.selectedThreadID, hasMoreAbove(in: threadID) {
                             Button {
-                                guard !isLoadingOlderMessages else { return }
-                                isLoadingOlderMessages = true
-                                Task {
-                                    await store.loadOlderMessages(threadID: threadID)
-                                    isLoadingOlderMessages = false
-                                }
+                                loadMoreAbove(threadID: threadID, proxy: proxy)
                             } label: {
                                 if isLoadingOlderMessages {
                                     ProgressView().controlSize(.small)
@@ -48,22 +83,21 @@ struct ConversationView: View {
                             .buttonStyle(.plain)
                             .disabled(isLoadingOlderMessages)
                             .frame(maxWidth: .infinity)
+                            .onAppear {
+                                guard hasAnchoredBottom else { return }
+                                loadMoreAbove(threadID: threadID, proxy: proxy)
+                            }
                         }
 
-                        if let relay = store.currentThreadRelay,
-                           relay.status == .running || relay.status == .waitingUser || (relay.status == .done && relay.worktreePath != nil) {
-                            relayStatusStrip(relay)
-                        }
-
-                        if store.currentMessages.isEmpty {
+                        if visibleMessages.isEmpty {
                             if groupThreadID == nil, let bot = store.activeBot, !bot.isOnline {
                                 Text(L10n.pick("未就绪，请检查 CLI 安装和登录状态", "Check CLI installation and sign-in"))
                                     .font(.subheadline)
                                     .foregroundStyle(RitaPalette.statusError)
                             }
                         } else {
-                            let latestID = store.currentMessages.last?.id
-                            ForEach(store.currentMessages) { message in
+                            let latestID = visibleMessages.last?.id
+                            ForEach(visibleMessages) { message in
                                 let msgAvatar: String? = message.engineID == nil
                                     ? (message.authorKey.flatMap { store.agentAvatars[$0] } ?? "sparkles")
                                     : nil
@@ -128,10 +162,23 @@ struct ConversationView: View {
                     .padding(.top, 20)
                     .frame(maxWidth: .infinity)
                 }
+                .defaultScrollAnchor(.bottom)
                 .ritaSoftScrollEdge()
-                .onChange(of: store.currentMessages.count) { oldCount, newCount in
-                    guard newCount == oldCount + 1 else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                .task(id: store.selectedThreadID) {
+                    hasAnchoredBottom = false
+                    visibleMessageLimit = 30
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    try? await Task.sleep(for: .milliseconds(80))
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    hasAnchoredBottom = true
+                }
+                .onChange(of: store.currentMessages.last?.id) { _, newID in
+                    guard newID != nil, !isLoadingOlderMessages else { return }
+                    if hasAnchoredBottom {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    } else {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
@@ -146,6 +193,11 @@ struct ConversationView: View {
             }
 
             VStack(spacing: 10) {
+                if let relay = store.currentThreadRelay,
+                   relay.status == .running || relay.status == .waitingUser || (relay.status == .done && relay.worktreePath != nil) {
+                    relayStatusStrip(relay)
+                }
+
                 if let err = store.currentThreadError, !err.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -638,6 +690,9 @@ struct ConversationView: View {
                     if relay.status == .waitingUser {
                         RitaIconButton("play.fill", help: L10n.pick("继续接力", "Resume relay")) {
                             Task { await store.resumeCurrentRelay() }
+                        }
+                        RitaIconButton("xmark", help: L10n.pick("结束接力", "End relay")) {
+                            Task { await store.dismissCurrentRelay() }
                         }
                     }
                     if relay.worktreePath != nil, relay.branchName != nil {
