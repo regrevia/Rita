@@ -1,7 +1,7 @@
 # Rita — Performance Foundation Handoff
 
 Updated: 2026-12-11
-Project root on the user's Mac: `/Users/apple/Desktop/2027/Rita`
+Project root on macOS: `<path-to-rita>`
 Base commit: `b2a1d4e62742cc032764eb48b1457f5303381d94`
 Working tree: uncommitted performance implementation plus this handoff.
 
@@ -60,7 +60,7 @@ The message reload logic preserves the furthest already-loaded cursor when older
 Run in the user's actual macOS Terminal with Xcode command-line tools and Swift 6 available. The project requires macOS 15 or later and Apple Silicon for the intended release.
 
 ```bash
-cd /Users/apple/Desktop/2027/Rita
+cd <path-to-rita>
 git status --short
 git diff --check
 ./scripts/ui-guard-lint.sh
@@ -95,7 +95,7 @@ Record machine model, macOS version, Xcode/Swift version, repository scale, cold
 Only deploy after the above verification and ensure no important Rita task is running. `scripts/deploy-local.sh --launch` executes UI-Guard, builds Release `RitaApp` and `rita`, generates an icon, assembles and signs an app bundle, calls `pkill -x Rita`, replaces `~/Applications/Rita.app`, replaces `~/.local/bin/rita`, and opens the app. It does not intentionally delete Rita's application-support database and does not commit or push source changes.
 
 ```bash
-cd /Users/apple/Desktop/2027/Rita
+cd <path-to-rita>
 ./scripts/ui-guard-lint.sh
 swift test
 ./scripts/deploy-local.sh --launch

@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-black.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/regrevia/Rita/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0-black.svg" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/regrevia/Rita/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-black.svg" alt="Release v0.2.0" /></a>
   <img src="https://img.shields.io/badge/macOS-15%2B-black.svg" alt="macOS 15+" />
   <img src="https://img.shields.io/badge/Swift-6-black.svg" alt="Swift 6" />
 </p>
@@ -66,7 +66,7 @@ Rita states plainly what the runtime **enforces in code** vs. what is **delegate
 
 ### Quick Start (macOS 15+, Apple Silicon)
 
-Download the build from **[Releases](https://github.com/regrevia/Rita/releases/tag/v0.1.0)** (first launch: Right-click `Rita.app` → Open), or build from source:
+Download the build from **[Releases](https://github.com/regrevia/Rita/releases/tag/v0.2.0)** (first launch: Right-click `Rita.app` → Open), or build from source:
 
 ```bash
 git clone https://github.com/regrevia/Rita.git
@@ -121,13 +121,13 @@ rita web --port 4789 # Launch the zero-dependency local Web frontend
 
 ### 快速开始（macOS 15+，Apple Silicon）
 
-直接前往 **[GitHub Releases](https://github.com/regrevia/Rita/releases/tag/v0.1.0)** 下载安装包（首次打开请右键 `Rita.app` → 打开），或源码一键编译安装：
+直接前往 **[GitHub Releases](https://github.com/regrevia/Rita/releases/tag/v0.2.0)** 下载安装包（首次打开请右键 `Rita.app` → 打开），或源码一键编译安装：
 
 ```bash
 git clone https://github.com/regrevia/Rita.git
 cd Rita
 
-# 运行 UI-Guard 检查与全部 65 项测试（42 项 Runtime，23 项 App）
+# 运行 UI-Guard 检查与全部 71 项测试（48 项 Runtime，23 项 App）
 ./scripts/ui-guard-lint.sh
 swift test
 

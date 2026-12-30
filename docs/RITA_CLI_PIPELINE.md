@@ -21,6 +21,7 @@ rita run --config pipeline.json --json
       "engine": "antigravity",
       "model": "default",
       "role": "design",
+      "permission": "read",
       "prompt": "检查目标网站，输出实现方案和验收标准。"
     },
     {
@@ -28,6 +29,7 @@ rita run --config pipeline.json --json
       "engine": "codex",
       "model": "gpt-5.4",
       "role": "implement",
+      "permission": "edit",
       "prompt": "根据方案实现。方案如下：${previous}"
     }
   ],
@@ -36,6 +38,7 @@ rita run --config pipeline.json --json
     "engine": "claude",
     "model": "sonnet",
     "role": "review",
+    "permission": "read",
     "timeoutSeconds": 240,
     "prompt": "审阅实现并给出可执行的修复项。"
   }
@@ -60,7 +63,11 @@ rita run --config pipeline.json --website https://staging.example.com --json
 rita run --config pipeline.json --unlimited --json
 ```
 
-无限模式跳过额度和软预算判断，适合本地批量工作。它仍保留取消、工作区租约、单步超时、单步 1 MiB 输出上限和最多 32 步的硬安全边界。默认单步超时 180 秒，无限模式默认 1800 秒，可用 `timeoutSeconds` 单独覆盖。
+`--unlimited` 仅将默认单步超时从 180 秒放宽至 1800 秒（可用 `timeoutSeconds` 单独覆盖），仍保留取消、工作区租约、单步 1 MiB 输出上限和最多 32 步的硬安全边界。
+
+## 权限声明
+
+每一步通过 `permission` 显式声明权限：`read`（默认，对应只读/询问模式）、`edit`（允许修改文件）或 `full`（完整权限）。`role` 仅用于展示，不再用于推断写权限；若某步 `role` 为 `implement`/`开发` 等但未显式设置 `permission: "edit"`，校验阶段会在 stderr 输出警告。
 
 ## 给其他 Agent 的调用约定
 

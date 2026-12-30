@@ -42,6 +42,9 @@ struct RitaCLIMain {
                 printUsage()
                 Darwin.exit(1)
             }
+        } catch let error as PipelineError {
+            fputs("错误: \(error.localizedDescription)\n", stderr)
+            Darwin.exit(error.exitCode)
         } catch {
             fputs("错误: \(error.localizedDescription)\n", stderr)
             Darwin.exit(1)
@@ -225,168 +228,32 @@ struct RitaCLIMain {
 
     // MARK: - Agent pipeline CLI
 
-    private struct PipelineStep: Codable, Sendable {
-        let id: String?
-        let engine: EngineID
-        let model: String?
-        let role: String?
-        let prompt: String
-        let timeoutSeconds: Int?
-    }
-
-    private struct PipelineConfig: Codable, Sendable {
-        let name: String?
-        let workingDirectory: String?
-        let website: String?
-        let threadID: String?
-        let evaluator: PipelineStep?
-        let steps: [PipelineStep]
-    }
-
-    private struct PipelineStepResult: Sendable {
-        let output: String
-        let sessionID: String?
-    }
-
-    private struct PipelineEvent: Encodable {
-        let type: String
-        let step: String?
-        let engine: String?
-        let model: String?
-        let text: String?
-        let unlimited: Bool?
-        let error: String?
-    }
-
     private static func cmdPipeline(core: RitaRuntimeCore, args: [String]) async throws {
-        var configPath: String?
-        var unlimited = false
-        var json = false
-        var validateOnly = false
-        var websiteOverride: String?
-        var i = 0
-        while i < args.count {
-            switch args[i] {
-            case "--config", "-f":
-                guard i + 1 < args.count else { throw CLIError("缺少 --config 文件") }
-                configPath = args[i + 1]; i += 2
-            case "--unlimited": unlimited = true; i += 1
-            case "--json": json = true; i += 1
-            case "--website":
-                guard i + 1 < args.count else { throw CLIError("缺少 --website 地址") }
-                websiteOverride = args[i + 1]; i += 2
-            case "validate": validateOnly = true; i += 1
-            default: i += 1
-            }
-        }
-        guard let configPath else { throw CLIError("用法: rita run --config pipeline.json [--unlimited] [--json]") }
-        let url = URL(fileURLWithPath: (configPath as NSString).expandingTildeInPath)
+        let options = try PipelineCLIOptions.parse(arguments: args)
+        let url = URL(fileURLWithPath: (options.configPath as NSString).expandingTildeInPath)
         var config = try RitaJSON.makeDecoder().decode(PipelineConfig.self, from: Data(contentsOf: url))
-        if let websiteOverride {
-            config = PipelineConfig(name: config.name, workingDirectory: config.workingDirectory,
-                                    website: websiteOverride, threadID: config.threadID,
-                                    evaluator: config.evaluator, steps: config.steps)
+        if let websiteOverride = options.websiteOverride {
+            config = config.overridingWebsite(websiteOverride)
         }
-        try validatePipeline(config)
-        if validateOnly {
-            emitPipeline(PipelineEvent(type: "valid", step: nil, engine: nil, model: nil,
-                                       text: config.name ?? "Rita pipeline", unlimited: unlimited, error: nil), json: json)
+        let validation = try PipelineRunner.validate(config)
+        for warning in validation.warnings {
+            fputs("[warn] \(warning)\n", stderr)
+        }
+        if options.validateOnly {
+            emitPipeline(
+                PipelineEvent(type: "valid", text: config.name ?? "Rita pipeline", unlimited: options.unlimited),
+                json: options.json
+            )
             return
         }
-        emitPipeline(PipelineEvent(type: "ready", step: nil, engine: nil, model: nil,
-                                   text: config.name ?? "Rita pipeline", unlimited: unlimited, error: nil), json: json)
-        if let website = config.website {
-            emitPipeline(PipelineEvent(type: "context", step: nil, engine: nil, model: nil,
-                                       text: "网站: \(website)", unlimited: unlimited, error: nil), json: json)
+        let emitJSON = options.json
+        _ = try await PipelineRunner.execute(
+            core: core,
+            config: config,
+            unlimited: options.unlimited
+        ) { event in
+            emitPipeline(event, json: emitJSON)
         }
-
-        var previous = ""
-        for (index, step) in (config.steps + (config.evaluator.map { [$0] } ?? [])).enumerated() {
-            let label = step.id ?? "step-\(index + 1)"
-            let prompt = renderPipelinePrompt(step.prompt, website: config.website, previous: previous)
-            emitPipeline(PipelineEvent(type: "start", step: label, engine: step.engine.rawValue,
-                                       model: step.model, text: step.role, unlimited: unlimited, error: nil), json: json)
-            do {
-                let result = try await runPipelineStep(core: core, step: step, label: label, prompt: prompt,
-                                                       workingDirectory: config.workingDirectory, unlimited: unlimited, json: json)
-                previous = result.output
-            } catch {
-                emitPipeline(PipelineEvent(type: "error", step: label, engine: step.engine.rawValue,
-                                           model: step.model, text: nil, unlimited: unlimited,
-                                           error: error.localizedDescription), json: json)
-                throw error
-            }
-            emitPipeline(PipelineEvent(type: "complete", step: label, engine: step.engine.rawValue,
-                                       model: step.model, text: previous, unlimited: unlimited, error: nil), json: json)
-        }
-        emitPipeline(PipelineEvent(type: "done", step: nil, engine: nil, model: nil,
-                                   text: nil, unlimited: unlimited, error: nil), json: json)
-    }
-
-    private static func runPipelineStep(
-        core: RitaRuntimeCore,
-        step: PipelineStep,
-        label: String,
-        prompt: String,
-        workingDirectory: String?,
-        unlimited: Bool,
-        json: Bool
-    ) async throws -> PipelineStepResult {
-        let timeout = step.timeoutSeconds ?? (unlimited ? 1_800 : 180)
-        return try await withThrowingTaskGroup(of: PipelineStepResult.self) { group in
-            group.addTask {
-                let stream = await core.streamEngineEvents(
-                    engine: step.engine,
-                    prompt: prompt,
-                    workingDirectory: workingDirectory,
-                    resumeSessionID: nil,
-                    model: step.model,
-                    permissionMode: step.role?.lowercased().contains("review") == true ? .ask : .acceptEdits
-                )
-                var output = ""
-                var sessionID: String?
-                for try await event in stream {
-                    try Task.checkCancellation()
-                    switch event {
-                    case .text(let chunk):
-                        output.append(chunk)
-                        if output.utf8.count > 1_048_576 { throw CLIError("步骤输出超过 1 MiB") }
-                        emitPipeline(PipelineEvent(type: "delta", step: label, engine: step.engine.rawValue,
-                                                   model: step.model, text: chunk, unlimited: nil, error: nil), json: json)
-                    case .error(let message): throw CLIError(message)
-                    case .sessionID(let sid): sessionID = sid
-                    }
-                }
-                return PipelineStepResult(output: output, sessionID: sessionID)
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(timeout))
-                throw CLIError("步骤 (label) 超时（(timeout)s）")
-            }
-            guard let result = try await group.next() else { throw CLIError("步骤 (label) 未产生结果") }
-            group.cancelAll()
-            return result
-        }
-    }
-
-    private static func validatePipeline(_ config: PipelineConfig) throws {
-        guard !config.steps.isEmpty else { throw CLIError("steps 不能为空") }
-        guard config.steps.count + (config.evaluator == nil ? 0 : 1) <= 32 else {
-            throw CLIError("步骤最多 32 个")
-        }
-        if let site = config.website, let url = URL(string: site), ["http", "https"].contains(url.scheme?.lowercased()) == false {
-            throw CLIError("website 只支持 http 或 https")
-        }
-        for step in config.steps + (config.evaluator.map { [$0] } ?? []) {
-            guard !step.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CLIError("步骤 prompt 不能为空") }
-            if let timeout = step.timeoutSeconds, !(5...3600).contains(timeout) { throw CLIError("timeoutSeconds 必须在 5 到 3600 之间") }
-        }
-    }
-
-    private static func renderPipelinePrompt(_ prompt: String, website: String?, previous: String) -> String {
-        var value = prompt.replacingOccurrences(of: "${previous}", with: String(previous.suffix(16_000)))
-        if let website { value += "\n\n目标网站：\(website)" }
-        return value
     }
 
     private static func emitPipeline(_ event: PipelineEvent, json: Bool) {

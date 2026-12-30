@@ -91,7 +91,7 @@ git diff --check
 - `codesign --verify --deep --strict --verbose=2` 通过。Bundle ID 为 `app.rita.desktop`，架构为 arm64，签名为 ad-hoc，没有 TeamIdentifier；不是 Apple 公证发布。
 - 安装后的 CLI 与 `.build/release/rita` 的 SHA-256 完全一致。
 - 安装后的 `rita state schema` 使用独立数据目录实际执行成功。
-- 从 `/Users/apple/Applications/Rita.app/Contents/MacOS/Rita` 启动隔离 Release，PID 89700，窗口为 1240×800，日志为 0 字节，隔离数据库文件可识别为 SQLite。
+- 从 `~/Applications/Rita.app/Contents/MacOS/Rita` 启动隔离 Release，PID 89700，窗口为 1240×800，日志为 0 字节，隔离数据库文件可识别为 SQLite。
 - Release 未认证控制面请求返回 HTTP 401，符合拒绝未授权请求的安全契约。未复制控制面令牌，不以真实 HOME 或线上账号启动应用。
 - 本次只使用临时测试实例；常规正式版保持未启动状态。
 
