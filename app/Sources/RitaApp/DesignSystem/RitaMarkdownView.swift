@@ -1,15 +1,38 @@
 import SwiftUI
 import AppKit
 import ImageIO
+import UniformTypeIdentifiers
+
+struct CustomFileOpener: Identifiable, Codable, Equatable {
+    var id: String { appPath }
+    let name: String
+    let appPath: String
+}
 
 /// Native macOS file actions inspired by `regrevia/dsh-chat-link-actions`:
 /// - Quote into composer (`引用到对话`)
 /// - Reveal in Finder (`在访达中查看`)
 /// - Copy absolute path (`复制路径`)
 /// - Native macOS Share Sheet (`发送到…` — WeChat, AirDrop, Mail, etc.)
-/// - Open with default app (`打开文件`)
+/// - Open with default app or custom Mac apps (`用指定应用打开…`)
 @MainActor
 enum RitaFileActionHelper {
+    private static let customOpenersKey = "rita.custom.openers"
+
+    private static let knownAppPaths: [(String, String)] = [
+        ("Cursor", "/Applications/Cursor.app"),
+        ("VS Code", "/Applications/Visual Studio Code.app"),
+        ("Zed", "/Applications/Zed.app"),
+        ("Xcode", "/Applications/Xcode.app"),
+        ("Antigravity", "/Applications/Antigravity.app"),
+        ("Ghostty", "/Applications/Ghostty.app"),
+        ("iTerm", "/Applications/iTerm.app"),
+        ("Obsidian", "/Applications/Obsidian.app"),
+        ("Typora", "/Applications/Typora.app"),
+        ("Sublime Text", "/Applications/Sublime Text.app"),
+        ("Preview", "/System/Applications/Preview.app")
+    ]
+
     static func revealInFinder(path: String) {
         let url = URL(fileURLWithPath: path)
         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -22,6 +45,68 @@ enum RitaFileActionHelper {
 
     static func openWithDefaultApp(path: String) {
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    static func open(path: String, withAppAt appPath: String) {
+        let fileURL = URL(fileURLWithPath: path)
+        let appURL = URL(fileURLWithPath: appPath)
+        NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    static func customOpeners() -> [CustomFileOpener] {
+        guard let data = UserDefaults.standard.data(forKey: customOpenersKey),
+              let decoded = try? JSONDecoder().decode([CustomFileOpener].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    static func saveCustomOpeners(_ openers: [CustomFileOpener]) {
+        if let data = try? JSONEncoder().encode(openers) {
+            UserDefaults.standard.set(data, forKey: customOpenersKey)
+        }
+    }
+
+    static func availableOpeners() -> [CustomFileOpener] {
+        let fm = FileManager.default
+        var seen = Set<String>()
+        var result: [CustomFileOpener] = []
+        for item in customOpeners() where fm.fileExists(atPath: item.appPath) {
+            if seen.insert(item.appPath).inserted { result.append(item) }
+        }
+        for (name, appPath) in knownAppPaths where fm.fileExists(atPath: appPath) {
+            if seen.insert(appPath).inserted {
+                result.append(CustomFileOpener(name: name, appPath: appPath))
+            }
+        }
+        return result
+    }
+
+    @discardableResult
+    static func pickAndAddCustomOpener() -> CustomFileOpener? {
+        let panel = NSOpenPanel()
+        panel.title = L10n.pick("选择用于打开文件的应用", "Choose Application")
+        panel.prompt = L10n.pick("添加", "Add")
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.application]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        let name = url.deletingPathExtension().lastPathComponent
+        let opener = CustomFileOpener(name: name, appPath: url.path)
+        var current = customOpeners()
+        if !current.contains(where: { $0.appPath == opener.appPath }) {
+            current.append(opener)
+            saveCustomOpeners(current)
+        }
+        return opener
+    }
+
+    static func removeCustomOpener(appPath: String) {
+        var current = customOpeners()
+        current.removeAll { $0.appPath == appPath }
+        saveCustomOpeners(current)
     }
 
     static func shareFile(path: String) {
@@ -164,6 +249,19 @@ struct RitaFileLinkChip: View {
             Button(L10n.t("inspector.send_to")) { RitaFileActionHelper.shareFile(path: path) }
             Divider()
             Button(L10n.t("inspector.open_default_app")) { RitaFileActionHelper.openWithDefaultApp(path: path) }
+            Menu(L10n.pick("用指定应用打开", "Open With")) {
+                ForEach(RitaFileActionHelper.availableOpeners()) { opener in
+                    Button(opener.name) {
+                        RitaFileActionHelper.open(path: path, withAppAt: opener.appPath)
+                    }
+                }
+                Divider()
+                Button(L10n.pick("添加自定义应用…", "Add Custom App…")) {
+                    if let added = RitaFileActionHelper.pickAndAddCustomOpener() {
+                        RitaFileActionHelper.open(path: path, withAppAt: added.appPath)
+                    }
+                }
+            }
         }
         .help(path)
     }
@@ -238,6 +336,19 @@ struct RitaAttachmentThumbnail: View {
                 Button(L10n.t("inspector.send_to")) { RitaFileActionHelper.shareFile(path: attachment.path) }
                 Divider()
                 Button(L10n.pick("打开图片", "Open Image")) { RitaFileActionHelper.openWithDefaultApp(path: attachment.path) }
+                Menu(L10n.pick("用指定应用打开", "Open With")) {
+                    ForEach(RitaFileActionHelper.availableOpeners()) { opener in
+                        Button(opener.name) {
+                            RitaFileActionHelper.open(path: attachment.path, withAppAt: opener.appPath)
+                        }
+                    }
+                    Divider()
+                    Button(L10n.pick("添加自定义应用…", "Add Custom App…")) {
+                        if let added = RitaFileActionHelper.pickAndAddCustomOpener() {
+                            RitaFileActionHelper.open(path: attachment.path, withAppAt: added.appPath)
+                        }
+                    }
+                }
             }
             .help(attachment.displayName)
         } else {

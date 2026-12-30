@@ -20,6 +20,7 @@ struct SidebarView: View {
     @State private var isAgentsCollapsed: Bool = true
     @State private var isPinnedCollapsed: Bool = false
     @State private var showAllPluginTopItems: Bool = false
+    @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
 
     @Environment(\.ritaScale) private var scale
 
@@ -44,24 +45,31 @@ struct SidebarView: View {
                     )
                     .accessibilityLabel(L10n.t("sidebar.automation"))
 
-                    ZStack(alignment: .topTrailing) {
-                        RitaIconButton("puzzlepiece.extension", help: L10n.t("sidebar.plugins")) {
-                            store.sidebarSelection = .marketplace
-                        }
-                        .background(
-                            store.sidebarSelection == .marketplace ? Color.primary.opacity(0.09) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .accessibilityLabel(L10n.t("sidebar.plugins"))
-                        if !store.pluginConflicts.isEmpty {
-                            Circle()
-                                .fill(RitaPalette.statusWarning)
-                                .frame(width: 5, height: 5)
-                                .offset(x: -2, y: 2)
+                    if pluginMarketEnabled {
+                        ZStack(alignment: .topTrailing) {
+                            RitaIconButton("puzzlepiece.extension", help: L10n.t("sidebar.plugins")) {
+                                store.sidebarSelection = .marketplace
+                            }
+                            .background(
+                                store.sidebarSelection == .marketplace ? Color.primary.opacity(0.09) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .accessibilityLabel(L10n.t("sidebar.plugins"))
+                            if !store.pluginConflicts.isEmpty {
+                                Circle()
+                                    .fill(RitaPalette.statusWarning)
+                                    .frame(width: 5, height: 5)
+                                    .offset(x: -2, y: 2)
+                            }
                         }
                     }
 
                     Spacer()
+
+                    RitaIconButton("gearshape", help: L10n.pick("设置与内置插件", "Settings & Built-in Plugins")) {
+                        store.showAPIBotSheet = true
+                    }
+                    .accessibilityLabel(L10n.pick("设置", "Settings"))
                 }
                 .padding(.vertical, 2)
 

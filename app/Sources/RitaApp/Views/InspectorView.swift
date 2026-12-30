@@ -32,6 +32,7 @@ struct InspectorView: View {
     @State private var webReloadToken = UUID()
     @State private var pluginDescriptorByPanelID: [String: UIElementDescriptor] = [:]
     @State private var pluginErrorByPanelID: [String: String] = [:]
+    @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -192,26 +193,28 @@ struct InspectorView: View {
                     .buttonStyle(.plain)
                 }
 
-                Divider()
-                    .opacity(0.35)
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 12)
+                if pluginMarketEnabled {
+                    Divider()
+                        .opacity(0.35)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
 
-                Button {
-                    store.sidebarSelection = .marketplace
-                } label: {
-                    HStack(spacing: 10) {
-                        RitaSymbolIcon("puzzlepiece.extension", slotSize: RitaTokens.Icon.sm)
-                        Text(L10n.t("sidebar.plugins"))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Spacer()
+                    Button {
+                        store.sidebarSelection = .marketplace
+                    } label: {
+                        HStack(spacing: 10) {
+                            RitaSymbolIcon("puzzlepiece.extension", slotSize: RitaTokens.Icon.sm)
+                            Text(L10n.t("sidebar.plugins"))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 10)
             .padding(.top, 12)

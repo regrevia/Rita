@@ -18,6 +18,8 @@ struct APIBotSettingsView: View {
     @State private var discoveredModels: [String] = []
     @State private var isProbingModels = false
     @State private var validationError: String?
+    @State private var customOpeners: [CustomFileOpener] = RitaFileActionHelper.customOpeners()
+    @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
 
     private let presetSymbols = [
         "sparkles", "cpu", "bolt.fill", "flame.fill",
@@ -32,6 +34,55 @@ struct APIBotSettingsView: View {
                         Text(L10n.pick("自动（首个就绪 Agent）", "Auto (First Ready Agent)")).tag("")
                         ForEach(EngineID.allCases) { engine in
                             Text(engine.displayName).tag(engine.rawValue)
+                        }
+                    }
+                }
+
+                Section(L10n.pick("内置插件", "Built-in Plugins")) {
+                    Toggle(isOn: $pluginMarketEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.pick("插件市场", "Plugin Market"))
+                            Text(L10n.pick("开启后在侧栏显示插件入口，可浏览、安装与开关插件", "Show plugin market in sidebar to browse, install, and toggle plugins"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .onChange(of: pluginMarketEnabled) { _, enabled in
+                        if !enabled && store.sidebarSelection == .marketplace {
+                            store.sidebarSelection = store.selectedThreadID.map { .thread($0) }
+                        }
+                    }
+
+                    HStack {
+                        Text(L10n.pick("右键自定义打开应用", "Custom Right-Click Openers"))
+                        Spacer()
+                        Button(L10n.pick("添加应用…", "Add App…")) {
+                            if RitaFileActionHelper.pickAndAddCustomOpener() != nil {
+                                customOpeners = RitaFileActionHelper.customOpeners()
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+
+                    ForEach(customOpeners) { opener in
+                        HStack(spacing: 8) {
+                            Text(opener.name)
+                                .font(.callout)
+                            Text(opener.appPath)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button {
+                                RitaFileActionHelper.removeCustomOpener(appPath: opener.appPath)
+                                customOpeners = RitaFileActionHelper.customOpeners()
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
                         }
                     }
                 }

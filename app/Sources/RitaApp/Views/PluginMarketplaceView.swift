@@ -9,6 +9,7 @@ import RitaRuntime
 struct PluginMarketplaceView: View {
     @Bindable var store: AppStore
     @State private var selectedTab: Int = 0 // 0 = 插件市场, 1 = 已安装
+    @State private var selectedCategory: String = ""
     @State private var searchQuery: String = ""
     @State private var installingID: String?
     @State private var statusBanner: String?
@@ -96,6 +97,7 @@ struct PluginMarketplaceView: View {
                 }
 
                 if selectedTab == 0 {
+                    categoryFilterBar
                     marketplaceList
                 } else {
                     installedList
@@ -113,23 +115,64 @@ struct PluginMarketplaceView: View {
         }
     }
 
+    // MARK: - Category Filter Bar (DSH-inspired, zero clutter)
+
+    private var availableCategories: [String] {
+        var seen = Set<String>()
+        var list: [String] = []
+        for entry in store.marketplaceEntries where !entry.category.isEmpty {
+            if seen.insert(entry.category).inserted { list.append(entry.category) }
+        }
+        return list
+    }
+
+    private var categoryFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                categoryPill(title: L10n.pick("全部", "All"), value: "")
+                ForEach(availableCategories, id: \.self) { cat in
+                    categoryPill(title: cat, value: cat)
+                }
+            }
+        }
+    }
+
+    private func categoryPill(title: String, value: String) -> some View {
+        let active = selectedCategory == value
+        return Button {
+            selectedCategory = value
+        } label: {
+            Text(title)
+                .font(.caption.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? .primary : .secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    active ? Color.primary.opacity(0.09) : Color.primary.opacity(0.03),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Marketplace List
 
     private var filteredMarketplace: [PluginRegistryEntry] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.marketplaceEntries }
-        return store.marketplaceEntries.filter {
-            $0.name.lowercased().contains(q)
-                || $0.summary.lowercased().contains(q)
-                || $0.id.lowercased().contains(q)
-                || $0.category.lowercased().contains(q)
+        return store.marketplaceEntries.filter { entry in
+            let catOK = selectedCategory.isEmpty || entry.category == selectedCategory
+            let queryOK = q.isEmpty
+                || entry.name.lowercased().contains(q)
+                || entry.summary.lowercased().contains(q)
+                || entry.id.lowercased().contains(q)
+                || entry.category.lowercased().contains(q)
+            return catOK && queryOK
         }
     }
 
     private var marketplaceList: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(filteredMarketplace) { entry in
-                let isInstalled = store.discoveredPlugins.contains(where: { $0.id == entry.id })
                 HStack(alignment: .top, spacing: 14) {
                     RitaSymbolIcon(entry.systemImage, slotSize: 28, weight: .medium, color: RitaPalette.slateIndigo)
                         .padding(6)
@@ -173,12 +216,16 @@ struct PluginMarketplaceView: View {
 
                     Spacer()
 
-                    if isInstalled {
-                        Text(L10n.t("plugins.installed_badge"))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                    if let installed = store.discoveredPlugins.first(where: { $0.id == entry.id }) {
+                        Toggle("", isOn: Binding(
+                            get: { installed.enabled },
+                            set: { newVal in
+                                Task { await store.togglePlugin(id: installed.id, enabled: newVal) }
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .help(installed.enabled ? L10n.pick("已启用", "Enabled") : L10n.pick("已停用", "Disabled"))
                     } else if installingID == entry.id {
                         ProgressView()
                             .controlSize(.small)
