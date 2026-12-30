@@ -62,11 +62,6 @@ struct SidebarView: View {
                     }
 
                     Spacer()
-
-                    RitaIconButton("folder.badge.plus", help: L10n.t("sidebar.add_workspace")) {
-                        chooseAndAddWorkspace()
-                    }
-                    .accessibilityLabel(L10n.t("sidebar.add_workspace"))
                 }
                 .padding(.vertical, 2)
 
@@ -214,14 +209,15 @@ struct SidebarView: View {
                             Button {
                                 Task { await store.createNewThread(in: project.id) }
                             } label: {
-                                Text(L10n.t("sidebar.no_threads"))
-                                    .font(.caption)
+                                Image(systemName: "plus")
+                                    .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .padding(.leading, 22)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .help(L10n.t("sidebar.new_chat"))
                         } else {
                             ForEach(visibleThreads) { thread in
                                 threadRow(thread, indented: true)
@@ -231,14 +227,15 @@ struct SidebarView: View {
                                 Button {
                                     store.toggleProjectThreadsExpanded(id: project.id)
                                 } label: {
-                                    Text(isExpanded ? L10n.t("sidebar.collapse") : L10n.t("sidebar.expand"))
-                                        .font(.caption)
+                                    Image(systemName: isExpanded ? "chevron.up" : "ellipsis")
+                                        .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .padding(.leading, 22)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .help(isExpanded ? L10n.t("sidebar.collapse") : L10n.t("sidebar.expand"))
                             }
                         }
                     }

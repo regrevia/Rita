@@ -117,6 +117,26 @@ struct ConversationView: View {
             }
 
             VStack(spacing: 10) {
+                if let err = store.lastErrorMessage, !err.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(RitaPalette.statusError)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(RitaPalette.statusError)
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        RitaIconButton("xmark", help: L10n.t("sidebar.cancel")) {
+                            store.lastErrorMessage = nil
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .ritaGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous), interactive: false, elevated: true)
+                }
+
                 if let quota = store.activeEngineQuota, quota.isExhausted {
                     exhaustedQuotaBanner(quota)
                 }

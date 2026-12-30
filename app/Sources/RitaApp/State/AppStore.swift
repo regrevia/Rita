@@ -888,9 +888,29 @@ final class AppStore {
             let retainedOlderCount = max(0, (messagesByThread[threadID]?.count ?? 0) - Self.initialMessageLimit)
             if retainedOlderCount == 0 { olderMessageCursors[threadID] = page.olderCursor }
             let retainedOlder = (messagesByThread[threadID] ?? []).prefix(retainedOlderCount)
-            messagesByThread[threadID] = Array(retainedOlder) + page.messages.map { rec in
+            var combined = Array(retainedOlder) + page.messages.map { rec in
                 prototypeMessage(rec, in: threadID)
             }
+            if combined.last?.role == .user,
+               let lastRun = (try? await core.listRuns(threadID: threadID))?.last,
+               lastRun.status == .failed,
+               let err = lastRun.errorMessage, !err.isEmpty {
+                let engine = lastRun.targetKind == "engine" ? EngineID(rawValue: lastRun.targetID) : nil
+                let key = lastRun.targetKind == "engine" ? "engine:\(lastRun.targetID)" : "api:\(lastRun.targetID)"
+                let api = apiBots.first { "api:\($0.id)" == key }
+                let name = botAliases[key] ?? api?.name ?? engine?.displayName ?? lastRun.targetID
+                combined.append(PrototypeMessage(
+                    id: "run-err-\(lastRun.id)",
+                    role: .assistant,
+                    authorName: name,
+                    authorKey: key,
+                    engineID: engine,
+                    content: "",
+                    timestamp: lastRun.finishedAt ?? lastRun.startedAt,
+                    errorText: err
+                ))
+            }
+            messagesByThread[threadID] = combined
         }
     }
 

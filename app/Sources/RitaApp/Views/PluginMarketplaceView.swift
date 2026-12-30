@@ -16,31 +16,15 @@ struct PluginMarketplaceView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                // Header
-                HStack(alignment: .center, spacing: 12) {
-                    Text(L10n.t("plugins.title"))
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.primary)
-
-                    Spacer()
-
-                    Button {
-                        importLocalPlugin()
-                    } label: {
-                        Label(L10n.t("plugins.import_local"), systemImage: "folder.badge.plus")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                // Segmented switcher + Search
-                HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 16) {
+                // Segmented switcher + Search + Import icon
+                HStack(spacing: 10) {
                     Picker("", selection: $selectedTab) {
                         Text(L10n.t("plugins.tab_marketplace")).tag(0)
                         Text(L10n.fmt("plugins.tab_installed", store.discoveredPlugins.count)).tag(1)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 240)
+                    .frame(width: 220)
 
                     Spacer()
 
@@ -54,8 +38,13 @@ struct PluginMarketplaceView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .frame(width: 220)
+                    .frame(width: 190)
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    RitaIconButton("folder.badge.plus", help: L10n.t("plugins.import_local")) {
+                        importLocalPlugin()
+                    }
+                    .accessibilityLabel(L10n.t("plugins.import_local"))
                 }
 
                 if let banner = statusBanner {

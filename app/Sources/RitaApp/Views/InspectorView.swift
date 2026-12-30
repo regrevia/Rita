@@ -158,82 +158,64 @@ struct InspectorView: View {
         .padding(.horizontal, 10)
     }
 
-    // MARK: - DSH-Style Start Launcher
+    // MARK: - Minimal Flat Start Launcher (Zero Structural Cards)
 
     private var startLauncherView: some View {
         ScrollView {
-            VStack(spacing: 18) {
-                Image(systemName: "safari")
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundStyle(.secondary.opacity(0.6))
-                    .padding(.top, 28)
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(store.registeredInspectorPanels) { panel in
+                    Button {
+                        store.activatePanelInCurrentOrNewTab(panel)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: panel.systemImage)
+                                .font(.callout)
+                                .foregroundStyle(panelColor(panel.tint))
+                                .frame(width: 18)
 
-                VStack(spacing: 10) {
-                    ForEach(store.registeredInspectorPanels) { panel in
-                        Button {
-                            store.activatePanelInCurrentOrNewTab(panel)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: panel.systemImage)
-                                    .font(.body)
-                                    .foregroundStyle(panelColor(panel.tint))
-                                    .frame(width: 20)
+                            Text(panel.title)
+                                .font(.callout)
+                                .foregroundStyle(.primary)
 
-                                Text(panel.title)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
+                            Spacer()
 
-                                Spacer()
-
-                                if let shortcut = panel.shortcutHint {
-                                    Text(shortcut)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
+                            if let shortcut = panel.shortcutHint {
+                                Text(shortcut)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity)
-                            .background(
-                                Color(nsColor: .controlBackgroundColor).opacity(0.7),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 24)
+
+                Divider()
+                    .opacity(0.35)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
 
                 Button {
                     store.sidebarSelection = .marketplace
                 } label: {
-                    HStack(spacing: 12) {
-                        RitaSymbolIcon("square.grid.2x2.fill", slotSize: RitaTokens.Icon.md)
-                        Text(L10n.pick("工具与插件", "Tools and Plugins"))
-                            .font(.body)
+                    HStack(spacing: 10) {
+                        RitaSymbolIcon("puzzlepiece.extension", slotSize: RitaTokens.Icon.sm)
+                        Text(L10n.t("sidebar.plugins"))
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity)
-                    .background(
-                        Color.primary.opacity(0.03),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
-                    )
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.horizontal, 24)
             }
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 10)
+            .padding(.top, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Color(nsColor: .textBackgroundColor))
     }

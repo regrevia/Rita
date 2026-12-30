@@ -46,7 +46,7 @@ struct CommandPaletteView: View {
                         .font(.body)
                         .foregroundStyle(.secondary)
 
-                    TextField(L10n.pick("搜索 Agent、对话、文件或命令…", "Search agents, chats, files or commands…"), text: $query)
+                    TextField(L10n.pick("搜索…", "Search…"), text: $query)
                         .textFieldStyle(.plain)
                         .font(.title3)
                         .focused($searchFocused)
@@ -64,13 +64,6 @@ struct CommandPaletteView: View {
                         .buttonStyle(.borderless)
                         .accessibilityLabel(L10n.pick("清除搜索", "Clear Search"))
                     }
-
-                    Text("ESC")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
