@@ -477,4 +477,19 @@ final class PipelineCLITests: XCTestCase {
         let done = RelayLifecycle.decide(run: run, capturedGeneration: run.generation, signal: .done, currentProgressHash: nil)
         XCTAssertEqual(done, .complete(stopReason: .done))
     }
+
+    func testModelAliasLightweightWorkflowParsesCodexDevAndOpusCopywriting() {
+        let plan = RelayLifecycle.parseIntent(
+            from: "codex 开发 opus 写文案",
+            availableEngines: [.codex, .claude]
+        )
+        XCTAssertNotNil(plan)
+        XCTAssertEqual(plan?.participants.count, 2)
+        XCTAssertEqual(plan?.participants[0].engineID, .codex)
+        XCTAssertEqual(plan?.participants[0].role, "开发实现")
+        XCTAssertNil(plan?.participants[0].modelHint)
+        XCTAssertEqual(plan?.participants[1].engineID, .claude)
+        XCTAssertEqual(plan?.participants[1].role, "文案与文档")
+        XCTAssertEqual(plan?.participants[1].modelHint, "opus")
+    }
 }

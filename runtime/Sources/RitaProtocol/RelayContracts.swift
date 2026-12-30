@@ -42,25 +42,30 @@ public struct RelayParticipant: Codable, Sendable, Equatable, Identifiable {
     public let role: String
     /// True when the role is a code-review/audit role (enforces `--sandbox read-only` on Codex; static review).
     public let isReadOnlyReviewer: Bool
+    /// Optional model alias requested in natural language (e.g. `"opus"`, `"sonnet"`, `"gpt-5.4"`).
+    public let modelHint: String?
 
     public init(
         engineID: EngineID,
         role: String,
-        isReadOnlyReviewer: Bool = false
+        isReadOnlyReviewer: Bool = false,
+        modelHint: String? = nil
     ) {
         self.participantKey = "engine:\(engineID.rawValue)"
         self.engineID = engineID
         self.apiBotID = nil
-        self.displayName = engineID.displayName
+        self.displayName = modelHint.map { "\(engineID.displayName) (\($0))" } ?? engineID.displayName
         self.role = role
         self.isReadOnlyReviewer = isReadOnlyReviewer
+        self.modelHint = modelHint
     }
 
     public init(
         apiBotID: String,
         displayName: String,
         role: String,
-        isReadOnlyReviewer: Bool = false
+        isReadOnlyReviewer: Bool = false,
+        modelHint: String? = nil
     ) {
         self.participantKey = "api:\(apiBotID)"
         self.engineID = nil
@@ -68,6 +73,7 @@ public struct RelayParticipant: Codable, Sendable, Equatable, Identifiable {
         self.displayName = displayName
         self.role = role
         self.isReadOnlyReviewer = isReadOnlyReviewer
+        self.modelHint = modelHint
     }
 }
 

@@ -182,6 +182,15 @@ struct InspectorTabInstance: Identifiable, Equatable {
     }
 }
 
+struct ThreadTokenSlice: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let engineID: EngineID?
+    let tokens: Int
+    let messages: Int
+    let share: Double
+}
+
 enum BrowserMode: String, CaseIterable, Identifiable {
     case embedded = "内置预览"
     case sharedChrome = "本机 Chrome"
@@ -507,6 +516,66 @@ final class AppStore {
 
     var selectedThread: ThreadRecord? {
         threads.first { $0.id == selectedThreadID }
+    }
+
+    /// Fast, deterministic token estimate for CJK + Latin text (display-only analytics).
+    static func estimateTokens(for text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        var cjk = 0
+        var other = 0
+        for scalar in text.unicodeScalars {
+            if (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+                || (0x3000...0x303F).contains(scalar.value) {
+                cjk += 1
+            } else {
+                other += 1
+            }
+        }
+        return max(1, Int(ceil(Double(cjk) * 0.72 + Double(other) / 4.0)))
+    }
+
+    func tokenBreakdown(for threadID: String) -> (total: Int, slices: [ThreadTokenSlice]) {
+        let msgs = messagesByThread[threadID] ?? []
+        struct Bucket {
+            var label: String
+            var engineID: EngineID?
+            var tokens: Int = 0
+            var messages: Int = 0
+        }
+        var map: [String: Bucket] = [:]
+        var order: [String] = []
+        for m in msgs where m.role != .system && !m.content.isEmpty {
+            let key: String
+            let label: String
+            if m.role == .user {
+                key = "human"
+                label = L10n.t("composer.you")
+            } else {
+                key = m.authorKey ?? m.engineID.map { "engine:\($0.rawValue)" } ?? "other:\(m.authorName)"
+                label = m.authorName
+            }
+            if map[key] == nil {
+                order.append(key)
+                map[key] = Bucket(label: label, engineID: m.engineID)
+            }
+            map[key]?.tokens += Self.estimateTokens(for: m.content)
+            map[key]?.messages += 1
+        }
+        let total = map.values.reduce(0) { $0 + $1.tokens }
+        guard total > 0 else { return (0, []) }
+        let slices = order.compactMap { key -> ThreadTokenSlice? in
+            guard let b = map[key], b.tokens > 0 else { return nil }
+            return ThreadTokenSlice(
+                id: key,
+                label: b.label,
+                engineID: b.engineID,
+                tokens: b.tokens,
+                messages: b.messages,
+                share: Double(b.tokens) / Double(total)
+            )
+        }.sorted { $0.tokens > $1.tokens }
+        return (total, slices)
     }
 
     var currentMessages: [PrototypeMessage] {
@@ -2522,13 +2591,13 @@ final class AppStore {
         }
 
         do {
-            let isPureDiscussion = !plan.participants.isEmpty && plan.participants.allSatisfy { $0.role == "圆桌讨论" }
+            let needsWorktree = plan.participants.contains { $0.role == "开发实现" || $0.role == "协同处理" }
             let relay = try await core.relayCoordinator.beginRelay(
                 threadID: threadID,
                 projectID: projectID,
                 repoPath: repoPath,
                 plan: plan,
-                createIsolatedWorktree: !isPureDiscussion
+                createIsolatedWorktree: needsWorktree
             )
             activeRelayByThread[threadID] = relay
             executeRelayLoop(initialRun: relay, threadID: threadID, core: core)
@@ -2640,11 +2709,11 @@ final class AppStore {
                     gitDiffStat: gitDiff
                 )
 
-                // Codex read-only reviewer enforces `--sandbox read-only` via `.ask` permission mode
-                let permMode: BotPermissionMode = participant.isReadOnlyReviewer || participant.role == "方案设计" ? .ask : .acceptEdits
+                // Only implementation/general coding roles write files; design/copywriting/review/discussion stay read-only.
+                let permMode: BotPermissionMode = (participant.role == "开发实现" || participant.role == "协同处理") ? .acceptEdits : .ask
                 let workspaceStatus = self.workspaceStatus(threadID, runID: runRecordID)
                 let activeRunID = currentRun.id
-                let roundModel = self.model(threadID: threadID, botID: "engine:\(engineID.rawValue)")
+                let roundModel = participant.modelHint ?? self.model(threadID: threadID, botID: "engine:\(engineID.rawValue)")
 
                 do {
                     let result = try await core.relayCoordinator.executeSerializedRound(

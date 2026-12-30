@@ -14,6 +14,7 @@ struct ConversationView: View {
     @Environment(\.ritaScale) private var scale
     @FocusState private var composerFocused: Bool
     @State private var showInvitePopover = false
+    @State private var showTokenPie = false
     @State private var showModels = false
     @State private var savingMembers = false
     @State private var isLoadingOlderMessages = false
@@ -180,6 +181,11 @@ struct ConversationView: View {
             .padding(.bottom, 18)
         }
         .toolbar {
+            if let threadID = store.selectedThreadID {
+                ToolbarItem(placement: .primaryAction) {
+                    tokenPieButton(threadID: threadID)
+                }
+            }
             if let threadID = groupThreadID {
                 ToolbarItem(placement: .primaryAction) {
                     roomMembersButton(threadID: threadID)
@@ -188,6 +194,7 @@ struct ConversationView: View {
         }
         .onChange(of: store.selectedThreadID) {
             showInvitePopover = false
+            showTokenPie = false
             showModels = false
         }
     }
@@ -229,16 +236,37 @@ struct ConversationView: View {
                 }
                 ForEach(EngineID.allCases) { engine in
                     let inRoom = members.contains(engine)
+                    let isReady = store.engines.contains { $0.id == engine && $0.status == .ready }
                     RitaMenuRow(title: engine.displayName, isSelected: inRoom) {
                         editMembers { await store.toggleRoomMember(engine, in: threadID) }
                     } leading: {
-                        EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
+                        ZStack(alignment: .bottomTrailing) {
+                            EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
+                            Circle()
+                                .fill(isReady ? RitaPalette.statusReady : Color.secondary.opacity(0.35))
+                                .frame(width: 5, height: 5)
+                        }
                     }
                     .accessibilityAddTraits(inRoom ? .isSelected : [])
                     .disabled(inRoom && members.count == 1)
                 }
             }
             .disabled(savingMembers)
+        }
+    }
+
+    private func tokenPieButton(threadID: String) -> some View {
+        let title = L10n.pick("会话 Token 统计", "Session Token Breakdown")
+        return Button {
+            showTokenPie.toggle()
+        } label: {
+            Image(systemName: "chart.pie")
+                .font(.body)
+        }
+        .accessibilityLabel(title)
+        .help(title)
+        .popover(isPresented: $showTokenPie, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+            ThreadTokenPiePopover(store: store, threadID: threadID)
         }
     }
 
@@ -569,15 +597,6 @@ struct ConversationView: View {
                     }
                 }
 
-                HStack(spacing: 3) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.caption2)
-                    Text("\(relay.currentRound)")
-                        .font(.caption.monospacedDigit())
-                }
-                .foregroundStyle(.secondary)
-                .help(L10n.pick("第 \(relay.currentRound) 轮，共 \(relay.maxRounds) 轮", "Round \(relay.currentRound) of \(relay.maxRounds)"))
-
                 Spacer(minLength: 8)
 
                 if relay.status == .running {
@@ -621,6 +640,108 @@ struct ConversationView: View {
                 store.attachFile(path: url.path)
             }
         }
+    }
+}
+
+private struct ThreadTokenPiePopover: View {
+    let store: AppStore
+    let threadID: String
+
+    private static let palette: [Color] = [
+        RitaPalette.slateIndigo,
+        Color.teal,
+        Color.orange,
+        Color.indigo,
+        Color.pink,
+        Color.mint
+    ]
+
+    var body: some View {
+        let stats = store.tokenBreakdown(for: threadID)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(L10n.pick("会话 Token", "Session Tokens"))
+                    .font(.headline)
+                Spacer()
+                Text(formatCompact(stats.total))
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
+
+            if stats.slices.isEmpty {
+                Text(L10n.pick("暂无消息统计", "No messages yet"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 16)
+            } else {
+                HStack(alignment: .center, spacing: 16) {
+                    ZStack {
+                        ForEach(Array(segments(for: stats.slices).enumerated()), id: \.element.slice.id) { idx, seg in
+                            Circle()
+                                .trim(from: seg.start, to: max(seg.start + 0.008, seg.end))
+                                .stroke(
+                                    Self.palette[idx % Self.palette.count],
+                                    style: StrokeStyle(lineWidth: 14, lineCap: .butt)
+                                )
+                                .rotationEffect(.degrees(-90))
+                        }
+
+                        VStack(spacing: 1) {
+                            Text(formatCompact(stats.total))
+                                .font(.callout.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.primary)
+                            Text("tok")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 84, height: 84)
+                    .padding(7)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(stats.slices.enumerated()), id: \.element.id) { idx, slice in
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Self.palette[idx % Self.palette.count])
+                                    .frame(width: 7, height: 7)
+                                Text(slice.label)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 6)
+                                Text(formatCompact(slice.tokens))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Text("\(Int((slice.share * 100).rounded()))%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 30, alignment: .trailing)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(RitaMetrics.popoverPadding)
+        .frame(width: 300)
+    }
+
+    private func segments(for slices: [ThreadTokenSlice]) -> [(slice: ThreadTokenSlice, start: Double, end: Double)] {
+        var cursor = 0.0
+        return slices.map { slice in
+            let start = cursor
+            let end = min(1.0, cursor + slice.share)
+            cursor = end
+            return (slice, start, end)
+        }
+    }
+
+    private func formatCompact(_ n: Int) -> String {
+        if n >= 10_000 {
+            return String(format: "%.1fk", Double(n) / 1000.0)
+        }
+        return n.formatted()
     }
 }
 

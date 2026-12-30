@@ -17,8 +17,11 @@ public enum RelayLifecycle {
     private static let relayRoleKeywords: [String] = [
         "实现", "开发", "编写", "写代码", "写测试", "修复", "重构",
         "审阅", "审查", "评审", "复审", "审计", "测试", "验证", "验收", "方案", "设计",
+        "写文案", "文案", "文档", "写文档", "总结", "汇总", "翻译", "润色", "分析", "调研", "策划",
         "然后", "接着", "再让", "交给", "接力", "分工",
-        "implement", "build", "review", "audit", "fix", "test", "plan", "design", "then", "handoff"
+        "implement", "build", "review", "audit", "fix", "test", "plan", "design",
+        "copy", "copywriting", "docs", "write", "summarize", "translate", "analyze", "research",
+        "then", "handoff"
     ]
 
     /// Words that indicate a live multi-turn round-table discussion between agents.
@@ -59,49 +62,58 @@ public enum RelayLifecycle {
         let hasRelayIntent = relayRoleKeywords.contains(where: { lowered.contains($0) })
         guard hasRelayIntent || isDiscussion else { return nil }
 
-        // Find all distinct mentioned engines in order of appearance
-        let engineAliases: [(EngineID, [String])] = [
-            (.claude, ["@claude code", "claude code", "claudecode", "@claude", "claude"]),
-            (.codex, ["@codex", "codex"]),
-            (.dsh, ["deepseek harness", "deepseek", "@dsh", "dsh"]),
-            (.antigravity, ["@antigravity", "@agy", "antigravity", "agy"]),
-            (.workbuddy, ["@workbuddy", "workbuddy"])
+        // Find all distinct mentioned engines (including model aliases like opus/sonnet/gpt-5) in order of appearance
+        let engineAliases: [(EngineID, [(alias: String, modelHint: String?)])] = [
+            (.claude, [
+                ("@claude code", nil), ("claude code", nil), ("claudecode", nil), ("@claude", nil), ("claude", nil),
+                ("@opus", "opus"), ("opus", "opus"),
+                ("@sonnet", "sonnet"), ("sonnet", "sonnet"),
+                ("@haiku", "haiku"), ("haiku", "haiku")
+            ]),
+            (.codex, [
+                ("@codex", nil), ("codex", nil),
+                ("@gpt-5.4", "gpt-5.4"), ("gpt-5.4", "gpt-5.4"),
+                ("@gpt-5", "gpt-5"), ("gpt-5", "gpt-5")
+            ]),
+            (.dsh, [("deepseek harness", nil), ("deepseek", nil), ("@dsh", nil), ("dsh", nil)]),
+            (.antigravity, [("@antigravity", nil), ("@agy", nil), ("antigravity", nil), ("agy", nil)]),
+            (.workbuddy, [("@workbuddy", nil), ("workbuddy", nil)])
         ]
 
-        var matched: [(engine: EngineID, range: Range<String.Index>)] = []
+        var matched: [(engine: EngineID, range: Range<String.Index>, modelHint: String?)] = []
         for (engine, aliases) in engineAliases {
             guard availableEngines.contains(engine) else { continue }
-            var earliest: Range<String.Index>?
-            for alias in aliases {
-                if let range = lowered.range(of: alias) {
-                    if earliest == nil || range.lowerBound < earliest!.lowerBound {
-                        earliest = range
+            var earliest: (range: Range<String.Index>, modelHint: String?)?
+            for entry in aliases {
+                if let range = lowered.range(of: entry.alias) {
+                    if earliest == nil || range.lowerBound < earliest!.range.lowerBound {
+                        earliest = (range, entry.modelHint)
                     }
                 }
             }
-            if let range = earliest {
-                matched.append((engine, range))
+            if let hit = earliest {
+                matched.append((engine, hit.range, hit.modelHint))
             }
         }
 
         // Round-table discussion: if user didn't name 2+ engines explicitly (e.g. "你们俩讨论一下"),
         // automatically invite the first 2 ready engines in the room.
         if isDiscussion && !hasRelayIntent {
-            let chosenEngines: [EngineID]
+            let chosen: [(EngineID, String?)]
             if matched.count >= 2 {
-                chosenEngines = matched.sorted { $0.range.lowerBound < $1.range.lowerBound }.map(\.engine)
+                chosen = matched.sorted { $0.range.lowerBound < $1.range.lowerBound }.map { ($0.engine, $0.modelHint) }
             } else if availableEngines.count >= 2 {
-                var picks = matched.map(\.engine)
-                for eng in availableEngines where !picks.contains(eng) {
-                    picks.append(eng)
+                var picks: [(EngineID, String?)] = matched.map { ($0.engine, $0.modelHint) }
+                for eng in availableEngines where !picks.contains(where: { $0.0 == eng }) {
+                    picks.append((eng, nil))
                     if picks.count >= 2 { break }
                 }
-                chosenEngines = picks
+                chosen = picks
             } else {
                 return nil
             }
-            let participants = chosenEngines.map {
-                RelayParticipant(engineID: $0, role: "圆桌讨论", isReadOnlyReviewer: true)
+            let participants = chosen.map {
+                RelayParticipant(engineID: $0.0, role: "圆桌讨论", isReadOnlyReviewer: true, modelHint: $0.1)
             }
             return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds, 4))
         }
@@ -115,11 +127,17 @@ public enum RelayLifecycle {
             let snippet = lowered[item.range.upperBound..<end].prefix(24).prefix { !"，,。.;；\n".contains($0) }
             let isReview = reviewRoleKeywords.contains(where: { snippet.contains($0) })
             let isImpl = implementRoleKeywords.contains(where: { snippet.contains($0) })
+            let isCopywriting = ["写文案", "文案", "文档", "写文档", "翻译", "润色", "copy", "docs", "write", "translate"].contains(where: { snippet.contains($0) })
+            let isAnalysis = ["总结", "汇总", "分析", "调研", "策划", "summarize", "analyze", "research"].contains(where: { snippet.contains($0) })
             let roleLabel: String
             if isReview && !isImpl {
                 roleLabel = "代码审阅与静态检查"
             } else if isImpl {
                 roleLabel = "开发实现"
+            } else if isCopywriting {
+                roleLabel = "文案与文档"
+            } else if isAnalysis {
+                roleLabel = "分析与总结"
             } else if ["方案", "设计", "design", "plan"].contains(where: { snippet.contains($0) }) {
                 roleLabel = "方案设计"
             } else {
@@ -128,7 +146,8 @@ public enum RelayLifecycle {
             return RelayParticipant(
                 engineID: item.engine,
                 role: roleLabel,
-                isReadOnlyReviewer: isReview && !isImpl
+                isReadOnlyReviewer: isReview && !isImpl,
+                modelHint: item.modelHint
             )
         }
 
