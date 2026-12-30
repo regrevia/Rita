@@ -331,11 +331,42 @@ struct ConversationView: View {
 
     @ViewBuilder
     private func mentionSuggestionBar(query: String) -> some View {
+        let showAllOption = query.isEmpty
+            || "all".contains(query)
+            || "所有人".contains(query)
+            || "全体".contains(query)
+            || "全部".contains(query)
         let matches = store.bots.filter { bot in
             query.isEmpty || bot.name.lowercased().contains(query) || (bot.engineID?.rawValue.contains(query) ?? false)
         }
-        if !matches.isEmpty {
-            let menu = RitaMenuList(width: 222) {
+        if showAllOption || !matches.isEmpty {
+            let onlineCount = store.engines.filter { $0.status == .ready }.count
+            let menu = RitaMenuList(width: 232) {
+                if showAllOption {
+                    RitaMenuRow(
+                        title: L10n.pick("所有人", "All Agents"),
+                        action: {
+                            store.insertMentionAll()
+                            composerFocused = true
+                        },
+                        leading: {
+                            Image(systemName: "person.3.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: RitaTokens.Icon.sm, height: RitaTokens.Icon.sm)
+                        },
+                        trailing: {
+                            if onlineCount > 0 {
+                                Text("\(onlineCount)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    )
+                    if !matches.isEmpty {
+                        Divider().padding(.vertical, 2)
+                    }
+                }
                 ForEach(matches) { bot in
                     RitaMenuRow(title: bot.name) {
                         store.insertMention(bot)
@@ -349,8 +380,8 @@ struct ConversationView: View {
                 menu.fixedSize(horizontal: false, vertical: true)
                 ScrollView { menu }
             }
-            .frame(width: 222)
-            .frame(maxHeight: 220, alignment: .bottom)
+            .frame(width: 232)
+            .frame(maxHeight: 240, alignment: .bottom)
             .fixedSize(horizontal: false, vertical: true)
             .ritaGlass(in: RoundedRectangle(cornerRadius: 14), interactive: false, elevated: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -414,14 +445,14 @@ struct ConversationView: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 10) {
-                    TextField(L10n.t("composer.placeholder"), text: $store.composerText, axis: .vertical)
-                        .textFieldStyle(.plain)
-                        .font(.body)
-                        .lineLimit(1...6)
-                        .focused($composerFocused)
-                        .onSubmit {
+                    MentionComposerTextView(
+                        text: $store.composerText,
+                        placeholder: L10n.t("composer.placeholder"),
+                        onSubmit: {
                             Task { await store.sendMessage() }
                         }
+                    )
+                    .focused($composerFocused)
 
                     if store.isStreaming {
                         Button {
@@ -996,7 +1027,7 @@ private struct MessageRowView: View, Equatable {
                 }
 
                 if !message.content.isEmpty {
-                    Text(message.content)
+                    Text(MentionHighlighter.attributedString(for: message.content))
                         .font(.body)
                         .foregroundStyle(.primary)
                         .lineSpacing(4)
@@ -1144,5 +1175,195 @@ private struct MessageRowView: View, Equatable {
         if hours < 24 { return L10n.pick("\(hours) 小时前", "\(hours)h ago") }
         let days = hours / 24
         return L10n.pick("\(days) 天前", "\(days)d ago")
+    }
+}
+
+/// Highlights recognized `@mention` tokens in both the live composer and user message bubbles.
+private enum MentionHighlighter {
+    static let regex = try? NSRegularExpression(
+        pattern: #"(?<![\w.+-])(?:@所有人|@全体|@全部|@(?:All|Claude\s+Code|DeepSeek\s+Harness|Claude|Codex|DSH|Antigravity|Agy|WorkBuddy|DeepSeek|Opus|Sonnet|Haiku|GPT-5(?:\.4)?)\b)"#,
+        options: [.caseInsensitive]
+    )
+
+    static func matches(in text: String) -> [NSRange] {
+        guard text.contains("@"), let regex else { return [] }
+        let ns = text as NSString
+        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map(\.range)
+    }
+
+    static func attributedString(for text: String) -> AttributedString {
+        var result = AttributedString(text)
+        let ranges = matches(in: text)
+        guard !ranges.isEmpty else { return result }
+        for nsRange in ranges {
+            guard let swiftRange = Range(nsRange, in: text),
+                  let lower = AttributedString.Index(swiftRange.lowerBound, within: result),
+                  let upper = AttributedString.Index(swiftRange.upperBound, within: result) else { continue }
+            result[lower..<upper].foregroundColor = Color.accentColor
+            result[lower..<upper].font = .body.weight(.semibold)
+        }
+        return result
+    }
+}
+
+/// Lightweight, IME-safe native `NSTextView` composer that highlights `@mentions` in real time,
+/// sends on `Enter`, inserts newline on `Shift+Enter`, and auto-sizes cleanly from 1 to 6 lines.
+private struct MentionComposerTextView: View {
+    @Binding var text: String
+    let placeholder: String
+    let onSubmit: () -> Void
+    @State private var measuredHeight: CGFloat = 24
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if text.isEmpty {
+                Text(placeholder)
+                    .font(.body)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
+                    .padding(.leading, 2)
+                    .allowsHitTesting(false)
+            }
+            MentionComposerRepresentable(
+                text: $text,
+                measuredHeight: $measuredHeight,
+                onSubmit: onSubmit
+            )
+            .frame(height: min(max(measuredHeight, 24), 124))
+        }
+    }
+}
+
+private struct MentionComposerRepresentable: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var measuredHeight: CGFloat
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.autohidesScrollers = true
+
+        let textView = NSTextView()
+        textView.delegate = context.coordinator
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .labelColor
+        textView.textContainerInset = NSSize(width: 0, height: 2)
+        textView.textContainer?.lineFragmentPadding = 2
+        textView.textContainer?.widthTracksTextView = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+
+        scrollView.documentView = textView
+        context.coordinator.textView = textView
+        context.coordinator.applyHighlighting(to: textView)
+        context.coordinator.updateHeight(for: textView)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = context.coordinator.textView else { return }
+        if !textView.hasMarkedText(), textView.string != text {
+            let selected = textView.selectedRange()
+            textView.string = text
+            context.coordinator.applyHighlighting(to: textView)
+            let clamped = min(selected.location, (text as NSString).length)
+            textView.setSelectedRange(NSRange(location: clamped, length: 0))
+            context.coordinator.updateHeight(for: textView)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: MentionComposerRepresentable
+        weak var textView: NSTextView?
+
+        init(parent: MentionComposerRepresentable) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            guard !textView.hasMarkedText() else { return }
+            if parent.text != textView.string {
+                parent.text = textView.string
+            }
+            applyHighlighting(to: textView)
+            updateHeight(for: textView)
+        }
+
+        func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                let flags = NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask) ?? []
+                if flags.contains(.shift) || flags.contains(.option) {
+                    textView.insertNewlineIgnoringFieldEditor(nil)
+                    return true
+                }
+                if textView.hasMarkedText() {
+                    return false
+                }
+                parent.onSubmit()
+                return true
+            }
+            return false
+        }
+
+        func applyHighlighting(to textView: NSTextView) {
+            guard !textView.hasMarkedText(), let storage = textView.textStorage else { return }
+            let raw = textView.string
+            let fullRange = NSRange(location: 0, length: (raw as NSString).length)
+            let baseFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+            let mentionFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+            let mentionBg = NSColor.controlAccentColor.withAlphaComponent(0.11)
+
+            storage.beginEditing()
+            storage.setAttributes([
+                .font: baseFont,
+                .foregroundColor: NSColor.labelColor
+            ], range: fullRange)
+            for range in MentionHighlighter.matches(in: raw) {
+                storage.addAttributes([
+                    .font: mentionFont,
+                    .foregroundColor: NSColor.controlAccentColor,
+                    .backgroundColor: mentionBg
+                ], range: range)
+            }
+            storage.endEditing()
+            textView.typingAttributes = [
+                .font: baseFont,
+                .foregroundColor: NSColor.labelColor
+            ]
+        }
+
+        func updateHeight(for textView: NSTextView) {
+            guard let layoutManager = textView.layoutManager,
+                  let container = textView.textContainer else { return }
+            layoutManager.ensureLayout(for: container)
+            let used = layoutManager.usedRect(for: container).height + 6
+            let target = min(max(ceil(used), 24), 124)
+            if abs(parent.measuredHeight - target) > 0.5 {
+                DispatchQueue.main.async {
+                    self.parent.measuredHeight = target
+                }
+            }
+            textView.enclosingScrollView?.hasVerticalScroller = used > 124
+        }
     }
 }

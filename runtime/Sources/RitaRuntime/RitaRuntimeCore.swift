@@ -629,8 +629,26 @@ public actor RitaRuntimeCore {
 
     /// Parses `@Engine` mentions (e.g. `@Claude`, `@DSH`, `@Codex`, `@Antigravity`, `@WorkBuddy`)
     /// in order of appearance, deduplicated, shared across macOS Desktop and Web.
-    public static func parseMentionedEngines(in prompt: String) -> [EngineID] {
-        guard prompt.contains("@"), let regex = mentionPattern else { return [] }
+    private static let allMentionPattern = try? NSRegularExpression(
+        pattern: #"(?<![\w.+-])(?:@所有人|@全体|@全部|@all\b)"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func containsAllMention(in prompt: String) -> Bool {
+        guard prompt.contains("@"), let regex = allMentionPattern else { return false }
+        let ns = prompt as NSString
+        return regex.firstMatch(in: prompt, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    public static func parseMentionedEngines(
+        in prompt: String,
+        availableEngines: [EngineID] = EngineID.allCases
+    ) -> [EngineID] {
+        guard prompt.contains("@") else { return [] }
+        if containsAllMention(in: prompt) {
+            return availableEngines.isEmpty ? EngineID.allCases : availableEngines
+        }
+        guard let regex = mentionPattern else { return [] }
         let ns = prompt as NSString
         let matches = regex.matches(in: prompt, range: NSRange(location: 0, length: ns.length))
         var result: [EngineID] = []

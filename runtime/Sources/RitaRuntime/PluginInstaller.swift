@@ -28,7 +28,7 @@ public struct PluginInstallResult: Codable, Sendable, Equatable {
 /// Official Rita Plugin Installer & Marketplace Registry loader.
 /// - Supports installing from local folders, GitHub `owner/repo`, or Git URLs into `~/.config/rita/plugins/<id>`.
 /// - Runs static preflight conflict & safety checks BEFORE enabling (zero plugin code executed during check).
-/// - Ships an offline-first curated registry with optional live refresh from `regrevia/rita-plugins`.
+/// - Ships an offline-first curated registry with live refresh from `regrevia/rita-market`.
 public actor PluginInstaller {
     private let pluginHost: PluginHost
     private let homeDirectory: String
@@ -109,11 +109,11 @@ public actor PluginInstaller {
     ]
 
     public func fetchMarketplaceRegistry() async -> [PluginRegistryEntry] {
-        guard let url = URL(string: "https://raw.githubusercontent.com/regrevia/rita-plugins/main/registry.json") else {
+        guard let url = URL(string: "https://raw.githubusercontent.com/regrevia/rita-market/main/registry.json") else {
             return Self.defaultRegistryEntries
         }
         var req = URLRequest(url: url, timeoutInterval: 4.0)
-        req.setValue("Rita/0.2.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("Rita/0.2.1", forHTTPHeaderField: "User-Agent")
         if let (data, resp) = try? await URLSession.shared.data(for: req),
            let http = resp as? HTTPURLResponse,
            http.statusCode == 200,

@@ -148,7 +148,7 @@ public struct CLIRunner: Sendable {
                          _ env: [String: String], _ workingDirectory: String?,
                          workspaceLease: WorkspaceLease?,
                          output: AsyncThrowingStream<CLIStreamEvent, Error>.Continuation) -> AsyncThrowingStream<Void, Error> {
-        let usesLineParser = (engine == .codex || engine == .claude || engine == .antigravity)
+        let usesLineParser = (engine == .codex || engine == .claude || engine == .antigravity || engine == .workbuddy)
 
         return AsyncThrowingStream { continuation in
             let process = Process()
@@ -394,9 +394,24 @@ public struct CLIRunner: Sendable {
 
         case .workbuddy:
             var args = ["-p", prompt]
+            switch permissionMode {
+            case .ask:
+                args.append(contentsOf: ["--permission-mode", "default"])
+            case .acceptEdits:
+                args.append(contentsOf: ["--permission-mode", "acceptEdits"])
+            case .full:
+                args.append("--dangerously-skip-permissions")
+            }
+            if let sid = resumeSessionID, !sid.isEmpty {
+                args.append(contentsOf: ["--resume", sid])
+            }
             if let m = effectiveModel {
                 args.append(contentsOf: ["--model", m])
             }
+            args.append(contentsOf: [
+                "--output-format", "stream-json",
+                "--include-partial-messages"
+            ])
             return args
         }
     }
@@ -459,7 +474,7 @@ public struct CLIRunner: Sendable {
                 }
             }
 
-        case .claude, .antigravity:
+        case .claude, .antigravity, .workbuddy:
             if let type = obj["type"] as? String {
                 if type == "stream_event",
                    let event = obj["event"] as? [String: Any],

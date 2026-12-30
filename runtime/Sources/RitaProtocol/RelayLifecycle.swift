@@ -26,8 +26,8 @@ public enum RelayLifecycle {
 
     /// Words that indicate a live multi-turn round-table discussion between agents.
     private static let discussionKeywords: [String] = [
-        "讨论", "辩论", "聊聊", "商量", "探讨", "互相点评", "互相回应", "直接讨论", "圆桌",
-        "你们俩", "你们几个", "一起聊", "头脑风暴",
+        "讨论", "辩论", "聊聊", "聊会天", "聊聊天", "聊天", "商量", "探讨", "互相点评", "互相回应", "直接讨论", "圆桌",
+        "你们俩", "你们几个", "一起聊", "一起讨论", "各抒己见", "头脑风暴",
         "discuss", "debate", "brainstorm", "roundtable", "talk to each other"
     ]
 
@@ -80,25 +80,49 @@ public enum RelayLifecycle {
             (.workbuddy, [("@workbuddy", nil), ("workbuddy", nil)])
         ]
 
+        let mentionsAll = ["@所有人", "@全体", "@全部"].contains(where: { lowered.contains($0) })
+            || lowered.range(of: #"(?<![\w.+-])@all\b"#, options: .regularExpression) != nil
+
         var matched: [(engine: EngineID, range: Range<String.Index>, modelHint: String?)] = []
-        for (engine, aliases) in engineAliases {
-            guard availableEngines.contains(engine) else { continue }
-            var earliest: (range: Range<String.Index>, modelHint: String?)?
-            for entry in aliases {
-                if let range = lowered.range(of: entry.alias) {
-                    if earliest == nil || range.lowerBound < earliest!.range.lowerBound {
-                        earliest = (range, entry.modelHint)
+        if mentionsAll {
+            for engine in availableEngines {
+                matched.append((engine, lowered.startIndex..<lowered.startIndex, nil))
+            }
+        } else {
+            for (engine, aliases) in engineAliases {
+                guard availableEngines.contains(engine) else { continue }
+                var earliest: (range: Range<String.Index>, modelHint: String?)?
+                for entry in aliases {
+                    if let range = lowered.range(of: entry.alias) {
+                        if earliest == nil || range.lowerBound < earliest!.range.lowerBound {
+                            earliest = (range, entry.modelHint)
+                        }
                     }
                 }
-            }
-            if let hit = earliest {
-                matched.append((engine, hit.range, hit.modelHint))
+                if let hit = earliest {
+                    matched.append((engine, hit.range, hit.modelHint))
+                }
             }
         }
 
-        // Round-table discussion: if user didn't name 2+ engines explicitly (e.g. "你们俩讨论一下"),
-        // automatically invite the first 2 ready engines in the room.
-        if isDiscussion && !hasRelayIntent {
+        // Check if the user explicitly assigned distinct roles to individual agents (e.g. "Codex 开发，Claude 审阅").
+        let hasPerAgentRoleAssignment: Bool = {
+            guard !mentionsAll, matched.count >= 2 else { return false }
+            let ordered = matched.sorted { $0.range.lowerBound < $1.range.lowerBound }
+            var assignedCount = 0
+            for (index, item) in ordered.enumerated() {
+                let end = index + 1 < ordered.count ? ordered[index + 1].range.lowerBound : lowered.endIndex
+                let snippet = lowered[item.range.upperBound..<end].prefix(24).prefix { !"，,。.;；\n".contains($0) }
+                if relayRoleKeywords.contains(where: { snippet.contains($0) }) {
+                    assignedCount += 1
+                }
+            }
+            return assignedCount >= 2
+        }()
+
+        // Round-table discussion: trigger read-only round-table when discussion intent is present
+        // without explicit per-agent role assignments (e.g. "@所有人 聊会天 给一个开发 spec").
+        if isDiscussion && !hasPerAgentRoleAssignment {
             let chosen: [(EngineID, String?)]
             if matched.count >= 2 {
                 chosen = matched.sorted { $0.range.lowerBound < $1.range.lowerBound }.map { ($0.engine, $0.modelHint) }
@@ -115,7 +139,7 @@ public enum RelayLifecycle {
             let participants = chosen.map {
                 RelayParticipant(engineID: $0.0, role: "圆桌讨论", isReadOnlyReviewer: true, modelHint: $0.1)
             }
-            return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds, 4))
+            return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds, max(4, participants.count)))
         }
 
         guard matched.count >= 2 else { return nil }

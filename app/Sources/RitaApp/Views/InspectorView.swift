@@ -30,6 +30,7 @@ struct InspectorView: View {
     @State private var chromeStatusNote: String?
     @State private var urlDraft: String = ""
     @State private var webReloadToken = UUID()
+    @State private var browserController = InspectorBrowserController()
     @State private var pluginDescriptorByPanelID: [String: UIElementDescriptor] = [:]
     @State private var pluginErrorByPanelID: [String: String] = [:]
     @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
@@ -430,53 +431,64 @@ struct InspectorView: View {
         }
     }
 
-    // MARK: - Dual-Mode Browser Tab
+    // MARK: - AI-Native Browser Tab (Built-in Preview + Snapshot/DOM Extract + Optional Chrome Mirror)
 
     private var browserTab: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Picker("", selection: $store.browserMode) {
-                    ForEach(BrowserMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+            HStack(spacing: 5) {
+                if store.browserMode == .embedded {
+                    RitaIconButton("chevron.left", help: L10n.pick("后退", "Back")) {
+                        browserController.goBack()
                     }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+                    RitaIconButton("chevron.right", help: L10n.pick("前进", "Forward")) {
+                        browserController.goForward()
+                    }
+                    RitaIconButton("arrow.clockwise", help: L10n.t("toolbar.refresh")) {
+                        browserController.reload()
+                    }
 
-            Divider()
-
-            if store.browserMode == .embedded {
-                HStack(spacing: 6) {
                     TextField("http://localhost:3000", text: $urlDraft)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption)
                         .onSubmit { applyBrowserURL() }
 
-                    Button {
-                        applyBrowserURL()
-                    } label: {
-                        Image(systemName: "arrow.right.circle")
+                    RitaIconButton("camera.viewfinder", help: L10n.pick("截屏附件发给 Agent", "Snapshot Page to Chat")) {
+                        Task { await browserController.captureSnapshot(into: store) }
                     }
-                    .buttonStyle(.borderless)
-                    .help(L10n.pick("前往", "Go"))
-
-                    Button {
-                        store.appendToComposer(L10n.pick("请查看页面 \(store.browserURLString) ：", "Please inspect \(store.browserURLString): "))
-                    } label: {
-                        Image(systemName: "quote.opening")
-                            .font(.caption)
+                    RitaIconButton("doc.text", help: L10n.pick("提取网页正文给 Agent", "Extract Page Text to Chat")) {
+                        Task { await browserController.extractText(into: store) }
                     }
-                    .buttonStyle(.borderless)
-                    .help(L10n.pick("引用 URL 到对话", "Quote URL to Chat"))
+                } else {
+                    Text(L10n.pick("本机 Chrome", "Local Chrome"))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
 
-                NativeWebView(urlString: store.browserURLString, reloadToken: webReloadToken)
+                RitaIconButton(
+                    store.browserMode == .embedded ? "macwindow.on.rectangle" : "globe",
+                    help: store.browserMode == .embedded
+                        ? L10n.pick("切换到本机 Chrome 镜像", "Switch to Local Chrome Mirror")
+                        : L10n.pick("返回 AI 内置浏览器", "Back to AI Browser")
+                ) {
+                    store.browserMode = (store.browserMode == .embedded) ? .sharedChrome : .embedded
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+
+            Divider()
+
+            if store.browserMode == .embedded {
+                NativeWebView(urlString: store.browserURLString, reloadToken: webReloadToken, controller: browserController)
                     .contextMenu {
+                        Button(L10n.pick("截屏附件发给 Agent", "Snapshot Page to Chat")) {
+                            Task { await browserController.captureSnapshot(into: store) }
+                        }
+                        Button(L10n.pick("提取网页正文给 Agent", "Extract Page Text to Chat")) {
+                            Task { await browserController.extractText(into: store) }
+                        }
+                        Divider()
                         Button(L10n.pick("复制当前网址", "Copy URL")) { copyToPasteboard(store.browserURLString) }
                         Button(L10n.pick("引用网址到对话", "Quote URL to Chat")) {
                             store.appendToComposer(L10n.pick("请检查网页 \(store.browserURLString) ：", "Please check \(store.browserURLString): "))
@@ -840,18 +852,72 @@ private struct ChromeCDPTab: Codable, Identifiable {
     let type: String
 }
 
+@MainActor
+private final class InspectorBrowserController {
+    weak var webView: WKWebView?
+
+    func goBack() { webView?.goBack() }
+    func goForward() { webView?.goForward() }
+    func reload() { webView?.reload() }
+
+    func captureSnapshot(into store: AppStore) async {
+        guard let webView else { return }
+        do {
+            let image = try await webView.takeSnapshot(configuration: nil)
+            guard let tiff = image.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else { return }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rita-page-\(UUID().uuidString.prefix(8)).png")
+            try png.write(to: url, options: .atomic)
+            store.attachFile(path: url.path)
+        } catch {
+            store.lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func extractText(into store: AppStore) async {
+        guard let webView else { return }
+        let js = """
+        JSON.stringify({
+          title: document.title || '',
+          url: location.href || '',
+          text: (document.body ? document.body.innerText : '').trim().slice(0, 5000)
+        })
+        """
+        do {
+            let raw = try await webView.evaluateJavaScript(js) as? String ?? ""
+            guard let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return }
+            let title = obj["title"] ?? ""
+            let url = obj["url"] ?? ""
+            let text = obj["text"] ?? ""
+            let block = L10n.pick(
+                "网页「\(title)」(\(url)) 内容摘要：\n\(text)\n\n",
+                "Page \"\(title)\" (\(url)):\n\(text)\n\n"
+            )
+            store.appendToComposer(block)
+        } catch {
+            store.lastErrorMessage = error.localizedDescription
+        }
+    }
+}
+
 private struct NativeWebView: NSViewRepresentable {
     let urlString: String
     let reloadToken: UUID
+    let controller: InspectorBrowserController
 
     func makeNSView(context: Context) -> WKWebView {
         let webView = WKWebView()
         webView.allowsBackForwardNavigationGestures = true
+        controller.webView = webView
         load(in: webView)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        controller.webView = webView
         load(in: webView)
     }
 

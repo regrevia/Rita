@@ -901,6 +901,12 @@ final class AppStore {
         composerText += bot.name + " "
     }
 
+    func insertMentionAll() {
+        guard let query = mentionQuery else { return }
+        composerText.removeLast(query.count)
+        composerText += L10n.pick("所有人", "All") + " "
+    }
+
     /// Keep inline mentions in the prompt and strip only a leading recipient.
     func resolveMentionTarget(from text: String) -> (bot: RitaBotProfile?, cleanedPrompt: String) {
         guard text.contains("@") else { return (nil, text.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -956,7 +962,7 @@ final class AppStore {
             }.value
             self.runtimeCore = core
 
-            _ = try? await core.recoverStaleRelays()
+            _ = try? await core.recoverStaleRelays(staleThresholdSeconds: 0)
             await subscribeToRuntimeEvents(core: core)
             try await loadWorkspaceData(core: core)
             if let selectedThreadID, messagesByThread[selectedThreadID] == nil {
@@ -1937,6 +1943,10 @@ final class AppStore {
                     exitCode: 1,
                     errorMessage: error.localizedDescription
                 )
+                ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, engine: workItem.engine)
+                updateAssistantMessage(threadID: threadID, messageID: workItem.messageID) { message in
+                    message.errorText = error.localizedDescription
+                }
             }
         }
     }
@@ -1988,11 +1998,15 @@ final class AppStore {
         let enqueue = streams[threadID] != nil
         guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
         let availableForRelay = orderedOnlineEngines(in: threadID)
+        let effectiveAvailable = availableForRelay.isEmpty ? EngineID.allCases : availableForRelay
         let relayPlan = RelayLifecycle.parseIntent(
             from: rawTrimmed,
-            availableEngines: availableForRelay.isEmpty ? EngineID.allCases : availableForRelay
+            availableEngines: effectiveAvailable
         )
-        let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(in: rawTrimmed)
+        let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(
+            in: rawTrimmed,
+            availableEngines: effectiveAvailable
+        )
         if enqueue && (relayPlan != nil || multiMentionedEngines.count > 1) {
             lastErrorMessage = L10n.pick("本轮结束后再发起多人任务", "Start group tasks after this turn")
             return
@@ -2075,7 +2089,10 @@ final class AppStore {
         }
     }
 
-    private static let mentionStripRegex = try? NSRegularExpression(pattern: #"(?<![\w.+-])@(?:claude|codex|dsh|antigravity|agy|workbuddy|deepseek)\b\s*"#, options: [.caseInsensitive])
+    private static let mentionStripRegex = try? NSRegularExpression(
+        pattern: #"(?<![\w.+-])(?:@所有人|@全体|@全部|@(?:all|claude\s+code|deepseek\s+harness|claude|codex|dsh|antigravity|agy|workbuddy|deepseek|opus|sonnet|haiku|gpt-5(?:\.4)?)\b)\s*"#,
+        options: [.caseInsensitive]
+    )
 
     private static func stripMentionTokens(from text: String) -> String {
         guard let regex = mentionStripRegex else { return text }
@@ -2602,6 +2619,7 @@ final class AppStore {
             activeRelayByThread[threadID] = relay
             executeRelayLoop(initialRun: relay, threadID: threadID, core: core)
         } catch {
+            errorByThread[threadID] = error.localizedDescription
             lastErrorMessage = error.localizedDescription
         }
     }

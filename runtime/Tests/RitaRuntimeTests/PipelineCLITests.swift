@@ -492,4 +492,43 @@ final class PipelineCLITests: XCTestCase {
         XCTAssertEqual(plan?.participants[1].role, "文案与文档")
         XCTAssertEqual(plan?.participants[1].modelHint, "opus")
     }
+
+    func testWorkBuddyStreamingArgumentsAndDeltaParsing() {
+        let args = CLIRunner.buildArguments(
+            engine: .workbuddy,
+            prompt: "hello",
+            workingDirectory: nil,
+            resumeSessionID: "sess-wb-1",
+            model: "hy4.1-flash",
+            permissionMode: .acceptEdits
+        )
+        XCTAssertTrue(args.contains("--output-format"))
+        XCTAssertTrue(args.contains("stream-json"))
+        XCTAssertTrue(args.contains("--include-partial-messages"))
+        XCTAssertTrue(args.contains("--resume"))
+        XCTAssertTrue(args.contains("sess-wb-1"))
+        XCTAssertTrue(args.contains("--permission-mode"))
+        XCTAssertTrue(args.contains("acceptEdits"))
+
+        let line = #"{"type":"stream_event","session_id":"sess-wb-1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}}"#
+        let events = CLIRunner.extractStreamEvents(engine: .workbuddy, line: line, alreadyEmittedText: false)
+        XCTAssertEqual(events, [.sessionID("sess-wb-1"), .text("你好")])
+    }
+
+    func testMentionAllAndCasualDiscussionIntentWithDevTopic() {
+        let engines: [EngineID] = [.codex, .claude, .workbuddy]
+        XCTAssertEqual(
+            RitaRuntimeCore.parseMentionedEngines(in: "@所有人 评价一下架构", availableEngines: engines),
+            engines
+        )
+
+        let plan = RelayLifecycle.parseIntent(
+            from: "@所有人 你们能聊会天 给一个 rita 的开发 spec 吗",
+            availableEngines: engines
+        )
+        XCTAssertNotNil(plan)
+        XCTAssertEqual(plan?.participants.compactMap(\.engineID), engines)
+        XCTAssertEqual(plan?.participants.map(\.role), ["圆桌讨论", "圆桌讨论", "圆桌讨论"])
+        XCTAssertTrue(plan?.participants.allSatisfy(\.isReadOnlyReviewer) == true)
+    }
 }
