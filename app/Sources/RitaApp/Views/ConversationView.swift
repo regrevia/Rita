@@ -147,7 +147,7 @@ struct ConversationView: View {
 
                 floatingComposer
             }
-            .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth)
+            .frame(maxWidth: RitaTokens.Layout.composerMaxWidth)
             .padding(.horizontal, 28)
             .padding(.bottom, 18)
         }
@@ -467,11 +467,7 @@ struct ConversationView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .background(
-                            Capsule()
-                                .fill(Color.primary.opacity(0.045))
-                                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75))
-                        )
+                        .ritaGlassCapsule(interactive: true)
                         .help(label)
                         .accessibilityLabel(label)
                         .popover(isPresented: $showModels, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
@@ -484,7 +480,7 @@ struct ConversationView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .ritaGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false, elevated: true)
+            .ritaGlass(in: RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous), interactive: false, elevated: true)
         }
     }
 

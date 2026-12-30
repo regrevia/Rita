@@ -34,7 +34,7 @@ struct RitaGlassModifier<S: InsettableShape>: ViewModifier {
                         content.glassEffect(.regular, in: shape)
                     }
                 }
-                .shadow(color: elevated ? Color.black.opacity(0.10) : .clear, radius: elevated ? 20 : 0, y: elevated ? 8 : 0)
+                .shadow(color: elevated ? Color.black.opacity(0.05) : .clear, radius: elevated ? 14 : 0, y: elevated ? 6 : 0)
             } else {
                 fallbackGlassSurface(content)
             }
@@ -51,10 +51,17 @@ struct RitaGlassModifier<S: InsettableShape>: ViewModifier {
                 shape
                     .fill(.ultraThinMaterial)
                     .overlay(
-                        shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.28), Color.primary.opacity(0.08)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
                     )
             )
-            .shadow(color: elevated ? Color.black.opacity(0.08) : .clear, radius: elevated ? 16 : 0, y: elevated ? 6 : 0)
+            .shadow(color: elevated ? Color.black.opacity(0.07) : .clear, radius: elevated ? 16 : 0, y: elevated ? 6 : 0)
     }
 }
 

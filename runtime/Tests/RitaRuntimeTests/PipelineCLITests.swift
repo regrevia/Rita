@@ -401,4 +401,43 @@ final class PipelineCLITests: XCTestCase {
         let afterMerge = try await core.store.getPipelineRun(id: outcome.record.id)
         XCTAssertNil(afterMerge?.worktreePath)
     }
+
+    func testPluginHostQuarantinesAfterThreeConsecutiveFailuresAndResetsOnToggle() async throws {
+        let dir = try makeTempDir()
+        let store = try SQLiteStore(path: dir.appendingPathComponent("plugins.db").path)
+        let pluginDir = dir.appendingPathComponent(".config/rita/plugins/flaky", isDirectory: true)
+        try FileManager.default.createDirectory(at: pluginDir, withIntermediateDirectories: true)
+        let manifest = #"{"id":"flaky","name":"Flaky","version":"0.1.0","entrypoint":"run.sh","hooks":["before_run"],"inspector_panels":[],"tool_rules":[]}"#
+        try Data(manifest.utf8).write(to: pluginDir.appendingPathComponent("plugin.json"))
+        try writeExecutable(at: pluginDir.appendingPathComponent("run.sh"), script: "#!/bin/sh\nexit 1\n")
+
+        let host = PluginHost(store: store, homeDirectory: dir.path)
+        _ = await host.discover()
+
+        for _ in 0..<3 {
+            do {
+                _ = try await host.invokeRPC(pluginID: "flaky", method: "hook/before_run")
+                XCTFail("Expected rpcFailed")
+            } catch PluginHostError.rpcFailed {
+                // expected
+            }
+        }
+
+        // 4th call must fail fast with .quarantined without spawning.
+        do {
+            _ = try await host.invokeRPC(pluginID: "flaky", method: "hook/before_run")
+            XCTFail("Expected quarantined")
+        } catch PluginHostError.quarantined(let id) {
+            XCTAssertEqual(id, "flaky")
+        }
+
+        // Re-enabling resets quarantine state.
+        _ = try await host.setPluginEnabled(id: "flaky", enabled: true)
+        do {
+            _ = try await host.invokeRPC(pluginID: "flaky", method: "hook/before_run")
+            XCTFail("Expected rpcFailed after reset")
+        } catch PluginHostError.rpcFailed {
+            // expected
+        }
+    }
 }

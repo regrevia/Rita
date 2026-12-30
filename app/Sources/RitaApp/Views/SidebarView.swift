@@ -316,7 +316,11 @@ struct SidebarView: View {
         } message: {
             Text(L10n.t("sidebar.confirm_delete_thread_msg"))
         }
-        .navigationSplitViewColumnWidth(min: 236, ideal: 262, max: 320)
+        .navigationSplitViewColumnWidth(
+            min: RitaTokens.Layout.sidebarMin,
+            ideal: RitaTokens.Layout.sidebarIdeal,
+            max: RitaTokens.Layout.sidebarMax
+        )
     }
 
     // MARK: - Workspace Folder Header Row

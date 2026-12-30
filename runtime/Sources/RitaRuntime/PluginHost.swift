@@ -10,6 +10,7 @@ public enum PluginHostError: Error, LocalizedError, Sendable, Equatable {
     case toolApprovalRequired(String)
     case rpcFailed(String)
     case timedOut(String)
+    case quarantined(String)
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +22,7 @@ public enum PluginHostError: Error, LocalizedError, Sendable, Equatable {
         case .toolApprovalRequired(let tool): return "Monotonic Tool Guard 需要用户审批工具调用：\(tool)"
         case .rpcFailed(let msg): return "插件 JSON-RPC 调用失败：\(msg)"
         case .timedOut(let id): return "插件调用超时：\(id)"
+        case .quarantined(let id): return "插件连续异常已暂时隔离：\(id)"
         }
     }
 }
@@ -35,6 +37,10 @@ public actor PluginHost {
     private let store: SQLiteStore
     private let homeDirectory: String
     private var pluginsByID: [String: DiscoveredPlugin] = [:]
+    private var consecutiveFailures: [String: Int] = [:]
+    private var quarantineUntil: [String: Date] = [:]
+    private static let maxConsecutiveFailures = 3
+    private static let quarantineSeconds: TimeInterval = 30
 
     public init(store: SQLiteStore, homeDirectory: String = NSHomeDirectory()) {
         self.store = store
@@ -84,6 +90,8 @@ public actor PluginHost {
         }
 
         self.pluginsByID = discovered
+        self.consecutiveFailures.removeAll()
+        self.quarantineUntil.removeAll()
         return listPlugins()
     }
 
@@ -109,6 +117,8 @@ public actor PluginHost {
             enabled: enabled
         )
         pluginsByID[id] = updated
+        consecutiveFailures.removeValue(forKey: id)
+        quarantineUntil.removeValue(forKey: id)
         return updated
     }
 
@@ -159,6 +169,9 @@ public actor PluginHost {
         guard plugin.enabled else {
             throw PluginHostError.pluginDisabled(pluginID)
         }
+        if let until = quarantineUntil[pluginID], until > Date() {
+            throw PluginHostError.quarantined(pluginID)
+        }
 
         // Enforce Monotonic Tool Guard on all `tool/*` invocations
         if method.hasPrefix("tool/") {
@@ -186,23 +199,47 @@ public actor PluginHost {
         var payloadWithNewline = requestData
         payloadWithNewline.append(0x0A)
 
-        return try await runIsolatedPluginProcess(
-            pluginID: pluginID,
-            entrypointPath: entryPath,
-            workingDirectory: plugin.directoryPath,
-            stdinData: payloadWithNewline,
-            timeoutSeconds: timeoutSeconds
-        )
+        do {
+            let value = try await runIsolatedPluginProcess(
+                pluginID: pluginID,
+                entrypointPath: entryPath,
+                workingDirectory: plugin.directoryPath,
+                stdinData: payloadWithNewline,
+                timeoutSeconds: timeoutSeconds
+            )
+            consecutiveFailures[pluginID] = 0
+            quarantineUntil.removeValue(forKey: pluginID)
+            return value
+        } catch {
+            let next = (consecutiveFailures[pluginID] ?? 0) + 1
+            consecutiveFailures[pluginID] = next
+            if next >= Self.maxConsecutiveFailures {
+                quarantineUntil[pluginID] = Date().addingTimeInterval(Self.quarantineSeconds)
+            }
+            throw error
+        }
     }
 
     public func dispatchHook(
         _ hook: PluginHookName,
         params: JSONValue = .object([:])
     ) async -> [String: JSONValue] {
+        let targets = listPlugins().filter { $0.enabled && $0.manifest.hooks.contains(hook) }
+        guard !targets.isEmpty else { return [:] }
         var results: [String: JSONValue] = [:]
-        for plugin in listPlugins() where plugin.enabled && plugin.manifest.hooks.contains(hook) {
-            if let value = try? await invokeRPC(pluginID: plugin.id, method: "hook/\(hook.rawValue)", params: params) {
-                results[plugin.id] = value
+        await withTaskGroup(of: (String, JSONValue?).self) { group in
+            for plugin in targets {
+                group.addTask { [self] in
+                    let val = try? await self.invokeRPC(
+                        pluginID: plugin.id,
+                        method: "hook/\(hook.rawValue)",
+                        params: params
+                    )
+                    return (plugin.id, val)
+                }
+            }
+            for await (id, value) in group {
+                if let value { results[id] = value }
             }
         }
         return results
@@ -237,6 +274,17 @@ public actor PluginHost {
                 if entrypointPath.hasSuffix(".py") {
                     process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
                     process.arguments = [entrypointPath]
+                } else if entrypointPath.hasSuffix(".js") || entrypointPath.hasSuffix(".mjs") {
+                    let nodePath = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first {
+                        FileManager.default.isExecutableFile(atPath: $0)
+                    }
+                    if let nodePath {
+                        process.executableURL = URL(fileURLWithPath: nodePath)
+                        process.arguments = [entrypointPath]
+                    } else {
+                        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                        process.arguments = ["node", entrypointPath]
+                    }
                 } else {
                     process.executableURL = URL(fileURLWithPath: entrypointPath)
                     process.arguments = []
@@ -326,7 +374,7 @@ public actor PluginHost {
 
     // MARK: - Multi-Plugin Conflict & Compatibility Engine
 
-    public static let hostVersion = "0.2.0"
+    public static let hostVersion = "0.2.1"
 
     /// Statically analyzes a candidate plugin manifest & directory against all currently installed plugins
     /// without executing any plugin code (inspired by `regrevia/dsh-install-check`).

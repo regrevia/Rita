@@ -234,7 +234,11 @@ struct MainWorkspaceView: View {
         .inspector(isPresented: $store.showInspector) {
             InspectorView(store: store)
                 .id("inspector-\(store.uiGeneration)-\(selectedLanguage)")
-                .inspectorColumnWidth(min: 300, ideal: 380, max: 560)
+                .inspectorColumnWidth(
+                    min: RitaTokens.Layout.inspectorMin,
+                    ideal: RitaTokens.Layout.inspectorIdeal,
+                    max: RitaTokens.Layout.inspectorMax
+                )
         }
         .overlay {
             if store.showCommandPalette {

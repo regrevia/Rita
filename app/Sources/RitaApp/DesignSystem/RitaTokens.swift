@@ -38,7 +38,7 @@ enum RitaTokens {
         static let md: CGFloat = 12   // launcher rows, code blocks, hover cards
         static let lg: CGFloat = 16   // user bubbles, quota pills, banners
         static let xl: CGFloat = 20   // command palette
-        static let dock: CGFloat = 22 // floating Liquid Glass composer
+        static let dock: CGFloat = 24 // floating Liquid Glass composer
     }
 
     enum Space {
@@ -51,17 +51,18 @@ enum RitaTokens {
     }
 
     enum Layout {
-        static let readingColumnMaxWidth: CGFloat = 860
-        static let sidebarMin: CGFloat = 236
-        static let sidebarIdeal: CGFloat = 264
-        static let sidebarMax: CGFloat = 320
-        static let inspectorMin: CGFloat = 320
-        static let inspectorIdeal: CGFloat = 400
-        static let inspectorMax: CGFloat = 600
+        static let readingColumnMaxWidth: CGFloat = 820
+        static let composerMaxWidth: CGFloat = 760
+        static let sidebarMin: CGFloat = 220
+        static let sidebarIdeal: CGFloat = 244
+        static let sidebarMax: CGFloat = 300
+        static let inspectorMin: CGFloat = 300
+        static let inspectorIdeal: CGFloat = 360
+        static let inspectorMax: CGFloat = 520
         static let rowMinHeight: CGFloat = 32
-        static let popoverWidth: CGFloat = 336
-        static let menuPopoverWidth: CGFloat = 224
-        static let paletteWidth: CGFloat = 600
+        static let popoverWidth: CGFloat = 320
+        static let menuPopoverWidth: CGFloat = 220
+        static let paletteWidth: CGFloat = 580
     }
 
     enum Menu {
