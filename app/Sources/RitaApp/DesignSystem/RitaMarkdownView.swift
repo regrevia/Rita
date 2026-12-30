@@ -105,34 +105,50 @@ struct RitaFileLinkChip: View {
         self.onRemove = onRemove
     }
 
-    var body: some View {
-        HStack(spacing: 5) {
-            FileArtworkView(path: path, thumbnail: false)
-                .frame(width: 14, height: 14)
+    private var parentFolderHint: String? {
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent
+        return parent.isEmpty || parent == "/" ? nil : parent
+    }
 
-            Text(displayName)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+    var body: some View {
+        HStack(spacing: 6) {
+            FileArtworkView(path: path, thumbnail: false)
+                .frame(width: 16, height: 16)
+
+            VStack(alignment: .leading, spacing: 0.5) {
+                Text(displayName)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if let parent = parentFolderHint {
+                    Text(parent)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
 
             if let onRemove {
                 Button(action: onRemove) {
                     Image(systemName: "xmark")
                         .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                        .background(Color.primary.opacity(0.06), in: Circle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
         .background(
-            Color.primary.opacity(isHovered ? 0.085 : 0.045),
-            in: RoundedRectangle(cornerRadius: RitaTokens.Radius.sm, style: .continuous)
+            Color.primary.opacity(isHovered ? 0.08 : 0.04),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: RitaTokens.Radius.sm, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(isHovered ? 0.16 : 0.08), lineWidth: 0.75)
         )
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -175,18 +191,35 @@ struct RitaAttachmentThumbnail: View {
     var body: some View {
         if attachment.isImage {
             ZStack(alignment: .topTrailing) {
-                FileArtworkView(path: attachment.path, thumbnail: true)
-                    .scaledToFill()
-                    .frame(width: 60, height: 60)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                    )
-                    .shadow(color: Color.black.opacity(0.06), radius: 4, y: 2)
-                    .onTapGesture {
-                        RitaFileActionHelper.openWithDefaultApp(path: attachment.path)
+                ZStack(alignment: .bottomLeading) {
+                    FileArtworkView(path: attachment.path, thumbnail: true)
+                        .scaledToFill()
+                        .frame(width: 76, height: 64)
+                        .clipped()
+
+                    if isHovered {
+                        Text(attachment.displayName)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.black.opacity(0.55))
                     }
+                }
+                .frame(width: 76, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(isHovered ? 0.22 : 0.10), lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(0.06), radius: 5, y: 2)
+                .onHover { isHovered = $0 }
+                .onTapGesture {
+                    RitaFileActionHelper.openWithDefaultApp(path: attachment.path)
+                }
 
                 if let onRemove {
                     Button(action: onRemove) {
@@ -300,27 +333,37 @@ struct RitaMarkdownView: View {
     private func renderBlock(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(_, let level, let text):
-            InlineMarkdown(raw: text).equatable()
-                .font(level == 1 ? .title3.weight(.semibold) : (level == 2 ? .headline.weight(.semibold) : .subheadline.weight(.semibold)))
-                .foregroundStyle(.primary)
-                .padding(.top, level <= 2 ? 10 : 6)
-                .padding(.bottom, 1)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 4) {
+                InlineMarkdown(raw: text).equatable()
+                    .font(
+                        level == 1 ? .title2.weight(.bold) :
+                        level == 2 ? .title3.weight(.semibold) :
+                        level == 3 ? .headline.weight(.semibold) :
+                        .subheadline.weight(.semibold)
+                    )
+                    .foregroundStyle(level <= 3 ? .primary : .secondary)
+                    .textSelection(.enabled)
+                if level == 1 {
+                    Divider().opacity(0.3)
+                }
+            }
+            .padding(.top, level == 1 ? 14 : (level == 2 ? 12 : 7))
+            .padding(.bottom, 2)
 
         case .code(_, let lang, let code):
             CodeBlockCard(language: lang, code: code)
-                .padding(.vertical, 4)
+                .padding(.vertical, 5)
 
         case .bullet(_, let text):
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Circle()
-                    .fill(Color.secondary.opacity(0.65))
+                    .fill(RitaPalette.slateIndigo.opacity(0.65))
                     .frame(width: 4.5, height: 4.5)
                     .offset(y: -2)
                 InlineMarkdown(raw: text).equatable()
                     .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineSpacing(4)
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .lineSpacing(4.5)
                     .textSelection(.enabled)
             }
             .padding(.leading, 6)
@@ -328,13 +371,13 @@ struct RitaMarkdownView: View {
         case .numbered(_, let idx, let text):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(idx).")
-                    .font(.callout.monospacedDigit())
+                    .font(.callout.weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .frame(minWidth: 16, alignment: .trailing)
+                    .frame(minWidth: 18, alignment: .trailing)
                 InlineMarkdown(raw: text).equatable()
                     .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineSpacing(4)
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .lineSpacing(4.5)
                     .textSelection(.enabled)
             }
             .padding(.leading, 2)
@@ -342,14 +385,21 @@ struct RitaMarkdownView: View {
         case .blockquote(_, let text):
             HStack(alignment: .top, spacing: 10) {
                 Capsule()
-                    .fill(Color.primary.opacity(0.20))
-                    .frame(width: 2.5)
+                    .fill(RitaPalette.slateIndigo.opacity(0.55))
+                    .frame(width: 3)
                 InlineMarkdown(raw: text).equatable()
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .lineSpacing(4)
+                    .lineSpacing(4.5)
                     .textSelection(.enabled)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RitaPalette.slateIndigo.opacity(0.045),
+                in: RoundedRectangle(cornerRadius: RitaTokens.Radius.sm, style: .continuous)
+            )
             .padding(.vertical, 3)
 
         case .divider:
@@ -359,13 +409,13 @@ struct RitaMarkdownView: View {
 
         case .table(_, let headers, let rows):
             MarkdownTableView(headers: headers, rows: rows)
-                .padding(.vertical, 4)
+                .padding(.vertical, 5)
 
         case .paragraph(_, let text):
             InlineMarkdown(raw: text).equatable()
                 .font(.body)
-                .foregroundStyle(.primary)
-                .lineSpacing(4.5)
+                .foregroundStyle(.primary.opacity(0.88))
+                .lineSpacing(5)
                 .padding(.vertical, 2)
                 .textSelection(.enabled)
         }
@@ -419,13 +469,32 @@ private struct InlineMarkdown: View, Equatable {
     let raw: String
 
     var body: some View {
-        // Replace markdown file links `[Name](file:///...)` with clean bold-styled filename
-        // while interactive chips below provide full `dsh-chat-link-actions`.
         let cleaned = stripFileSchemeLinks(raw)
-        if let attr = try? AttributedString(
+        if var attr = try? AttributedString(
             markdown: cleaned,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
+            for run in attr.runs {
+                let range = run.range
+                if let intent = run.inlinePresentationIntent {
+                    if intent.contains(.code) {
+                        attr[range].font = .system(.callout, design: .monospaced)
+                        attr[range].foregroundColor = Color(nsColor: .systemIndigo)
+                        attr[range].backgroundColor = Color.primary.opacity(0.065)
+                    }
+                    if intent.contains(.stronglyEmphasized) {
+                        attr[range].font = .body.weight(.semibold)
+                        attr[range].foregroundColor = .primary
+                    }
+                    if intent.contains(.emphasized) {
+                        attr[range].foregroundColor = .secondary
+                    }
+                }
+                if run.link != nil {
+                    attr[range].foregroundColor = Color(nsColor: .linkColor)
+                    attr[range].underlineStyle = .single
+                }
+            }
             return Text(attr)
         }
         return Text(cleaned)
@@ -541,7 +610,13 @@ final class MarkdownParser {
             }
 
             // Headings
-            if trimmed.hasPrefix("### ") {
+            if trimmed.hasPrefix("#### ") {
+                flushParagraph()
+                blocks.append(.heading(id: blockID, level: 4, text: String(trimmed.dropFirst(5))))
+                blockID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("### ") {
                 flushParagraph()
                 blocks.append(.heading(id: blockID, level: 3, text: String(trimmed.dropFirst(4))))
                 blockID += 1
@@ -695,19 +770,67 @@ private struct CodeBlockCard: View {
             Divider().opacity(0.35)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
+                Text(Self.highlight(code: code, language: language))
                     .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.primary)
+                    .lineSpacing(3)
                     .textSelection(.enabled)
                     .padding(12)
             }
         }
-        .background(Color.primary.opacity(0.02))
+        .background(Color.primary.opacity(0.025))
         .overlay(
             RoundedRectangle(cornerRadius: RitaTokens.Radius.md, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.065), lineWidth: 0.75)
+                .strokeBorder(Color.primary.opacity(0.075), lineWidth: 0.75)
         )
         .clipShape(RoundedRectangle(cornerRadius: RitaTokens.Radius.md, style: .continuous))
         .onHover { isHovered = $0 }
+    }
+
+    private static let kwRegex = try! NSRegularExpression(
+        pattern: #"\b(func|let|var|struct|class|enum|actor|protocol|import|return|guard|if|else|for|while|switch|case|async|await|try|throw|throws|public|private|internal|static|final|const|function|export|default|from|def|class|elif|None|True|False|true|false|nil|null)\b"#
+    )
+    private static let strRegex = try! NSRegularExpression(pattern: #""(?:\\.|[^"\\])*""#)
+    private static let numRegex = try! NSRegularExpression(pattern: #"\b\d+(?:\.\d+)?\b"#)
+    private static let commentRegex = try! NSRegularExpression(pattern: #"(?m)(//.*$|#.*$)"#)
+
+    private static func highlight(code: String, language: String?) -> AttributedString {
+        var result = AttributedString(code)
+        result.foregroundColor = .primary
+
+        // Fast diff tinting when language is `diff`
+        if language?.lowercased() == "diff" {
+            var cursor = code.startIndex
+            for line in code.split(separator: "\n", omittingEmptySubsequences: false) {
+                let end = code.index(cursor, offsetBy: line.count, limitedBy: code.endIndex) ?? code.endIndex
+                if let attrRange = Range(cursor..<end, in: result) {
+                    if line.hasPrefix("+") && !line.hasPrefix("+++") {
+                        result[attrRange].foregroundColor = Color(nsColor: .systemGreen)
+                    } else if line.hasPrefix("-") && !line.hasPrefix("---") {
+                        result[attrRange].foregroundColor = Color(nsColor: .systemRed)
+                    } else if line.hasPrefix("@@") {
+                        result[attrRange].foregroundColor = Color(nsColor: .systemIndigo)
+                    }
+                }
+                cursor = end < code.endIndex ? code.index(after: end) : code.endIndex
+            }
+            return result
+        }
+
+        guard code.utf8.count <= 24_000 else { return result }
+        let nsRange = NSRange(code.startIndex..<code.endIndex, in: code)
+
+        func apply(_ regex: NSRegularExpression, color: Color) {
+            for match in regex.matches(in: code, range: nsRange) {
+                if let r = Range(match.range, in: code), let attrRange = Range(r, in: result) {
+                    result[attrRange].foregroundColor = color
+                }
+            }
+        }
+
+        apply(kwRegex, color: Color(nsColor: .systemPurple))
+        apply(numRegex, color: Color(nsColor: .systemOrange))
+        apply(strRegex, color: Color(nsColor: .systemTeal))
+        apply(commentRegex, color: .secondary)
+        return result
     }
 }
