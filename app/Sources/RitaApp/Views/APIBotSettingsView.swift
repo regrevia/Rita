@@ -27,11 +27,11 @@ struct APIBotSettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section("自定义 Agent（API）") {
-                    TextField("名称", text: $name, prompt: Text("DeepSeek Reasoner"))
+                Section(L10n.pick("自定义 Agent（API）", "Custom Agent (API)")) {
+                    TextField(L10n.pick("名称", "Name"), text: $name, prompt: Text("DeepSeek Reasoner"))
 
                     HStack(spacing: 10) {
-                        Text("头像")
+                        Text(L10n.pick("头像", "Avatar"))
                         Spacer()
                         HStack(spacing: 6) {
                             ForEach(presetSymbols, id: \.self) { symbol in
@@ -51,7 +51,7 @@ struct APIBotSettingsView: View {
                                 .buttonStyle(.plain)
                             }
 
-                            Button("图片…") {
+                            Button(L10n.pick("图片…", "Image…")) {
                                 pickLocalAvatarImage()
                             }
                             .controlSize(.small)
@@ -59,28 +59,28 @@ struct APIBotSettingsView: View {
                     }
 
                     TextField("Base URL", text: $baseURL, prompt: Text("https://api.example.com/v1"))
-                    Picker("协议", selection: $apiProtocol) {
+                    Picker(L10n.pick("协议", "Protocol"), selection: $apiProtocol) {
                         Text("Chat Completions").tag(APIBotProtocol.chatCompletions)
                         Text("Responses").tag(APIBotProtocol.responses)
                     }
-                    SecureField("API Key", text: $apiKey, prompt: Text("存入 macOS Keychain"))
+                    SecureField("API Key", text: $apiKey, prompt: Text(L10n.pick("存入 macOS Keychain", "Stored in macOS Keychain")))
 
                     HStack {
-                        TextField("默认模型", text: $defaultModel, prompt: Text("输入或探测模型"))
+                        TextField(L10n.pick("默认模型", "Default Model"), text: $defaultModel, prompt: Text(L10n.pick("输入或探测模型", "Enter or probe model")))
                         Button {
                             Task { await probeModels() }
                         } label: {
                             if isProbingModels {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Text("探测模型")
+                                Text(L10n.pick("探测模型", "Probe"))
                             }
                         }
                         .disabled(isProbingModels)
                     }
 
                     if !discoveredModels.isEmpty {
-                        Picker("已发现模型", selection: $defaultModel) {
+                        Picker(L10n.pick("已发现模型", "Discovered Models"), selection: $defaultModel) {
                             ForEach(discoveredModels, id: \.self) { modelID in
                                 Text(modelID).tag(modelID)
                             }
@@ -89,7 +89,7 @@ struct APIBotSettingsView: View {
                 }
 
                 if !store.apiBots.isEmpty {
-                    Section("已添加的自定义 Agent") {
+                    Section(L10n.pick("已添加的自定义 Agent", "Saved Custom Agents")) {
                         ForEach(store.apiBots) { bot in
                             HStack(spacing: 8) {
                                 EngineIconView(
@@ -127,12 +127,12 @@ struct APIBotSettingsView: View {
 
             HStack {
                 Spacer()
-                Button("取消") {
+                Button(L10n.t("sidebar.cancel")) {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("保存到 Keychain") {
+                Button(L10n.pick("保存到 Keychain", "Save to Keychain")) {
                     Task { await saveBot() }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -166,7 +166,7 @@ struct APIBotSettingsView: View {
     private func probeModels() async {
         let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard URL(string: trimmedURL)?.scheme != nil else {
-            validationError = "请输入有效的 Base URL"
+            validationError = L10n.pick("请输入有效的 Base URL", "Enter a valid Base URL")
             return
         }
         validationError = nil
@@ -182,7 +182,7 @@ struct APIBotSettingsView: View {
                 defaultModel = first
             }
             if models.isEmpty {
-                validationError = "未返回可用模型列表"
+                validationError = L10n.pick("未返回可用模型列表", "No models returned")
             }
         } catch {
             validationError = error.localizedDescription
@@ -193,11 +193,11 @@ struct APIBotSettingsView: View {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
-            validationError = "请输入 Agent 名称"
+            validationError = L10n.pick("请输入 Agent 名称", "Enter an agent name")
             return
         }
         guard URL(string: trimmedURL)?.scheme != nil else {
-            validationError = "请输入有效的 Base URL"
+            validationError = L10n.pick("请输入有效的 Base URL", "Enter a valid Base URL")
             return
         }
         validationError = nil
@@ -212,7 +212,7 @@ struct APIBotSettingsView: View {
         if ok {
             dismiss()
         } else {
-            validationError = store.lastErrorMessage ?? "保存失败"
+            validationError = store.lastErrorMessage ?? L10n.pick("保存失败", "Failed to save")
         }
     }
 }

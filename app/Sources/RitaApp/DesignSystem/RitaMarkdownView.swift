@@ -139,43 +139,7 @@ struct RitaFileLinkChip: View {
             isHovered = hovering
         }
         .onTapGesture {
-            showActionPopover.toggle()
-        }
-        .popover(isPresented: $showActionPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
-            RitaMenuList(width: 210) {
-                RitaMenuSectionHeader(displayName)
-                RitaMenuRow(title: L10n.t("inspector.quote_to_chat")) {
-                    showActionPopover = false
-                    onQuoteToComposer(path)
-                } leading: {
-                    RitaSymbolIcon("text.quote", slotSize: RitaTokens.Icon.sm)
-                }
-                RitaMenuRow(title: L10n.t("sidebar.reveal_finder")) {
-                    showActionPopover = false
-                    RitaFileActionHelper.revealInFinder(path: path)
-                } leading: {
-                    RitaSymbolIcon("folder", slotSize: RitaTokens.Icon.sm)
-                }
-                RitaMenuRow(title: L10n.t("sidebar.copy_path")) {
-                    showActionPopover = false
-                    RitaFileActionHelper.copyPath(path)
-                } leading: {
-                    RitaSymbolIcon("doc.on.doc", slotSize: RitaTokens.Icon.sm)
-                }
-                RitaMenuRow(title: L10n.t("inspector.send_to")) {
-                    showActionPopover = false
-                    RitaFileActionHelper.shareFile(path: path)
-                } leading: {
-                    RitaSymbolIcon("square.and.arrow.up", slotSize: RitaTokens.Icon.sm)
-                }
-                RitaMenuDivider()
-                RitaMenuRow(title: L10n.t("inspector.open_default_app")) {
-                    showActionPopover = false
-                    RitaFileActionHelper.openWithDefaultApp(path: path)
-                } leading: {
-                    RitaSymbolIcon("arrow.up.forward.app", slotSize: RitaTokens.Icon.sm)
-                }
-            }
+            RitaFileActionHelper.openWithDefaultApp(path: path)
         }
         .contextMenu {
             Button(L10n.t("inspector.quote_to_chat")) { onQuoteToComposer(path) }
@@ -262,6 +226,8 @@ enum MarkdownBlock: Identifiable, Equatable {
     case bullet(id: Int, text: String)
     case numbered(id: Int, index: String, text: String)
     case blockquote(id: Int, text: String)
+    case divider(id: Int)
+    case table(id: Int, headers: [String], rows: [[String]])
     case paragraph(id: Int, text: String)
 
     var id: Int {
@@ -271,6 +237,8 @@ enum MarkdownBlock: Identifiable, Equatable {
              .bullet(let id, _),
              .numbered(let id, _, _),
              .blockquote(let id, _),
+             .divider(let id),
+             .table(let id, _, _),
              .paragraph(let id, _):
             return id
         }
@@ -298,7 +266,7 @@ struct RitaMarkdownView: View {
     var body: some View {
         let blocks = parser.blocks(for: markdown)
 
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 5) {
             ForEach(blocks) { block in
                 renderBlock(block)
             }
@@ -333,45 +301,48 @@ struct RitaMarkdownView: View {
         switch block {
         case .heading(_, let level, let text):
             InlineMarkdown(raw: text).equatable()
-                .font(level <= 2 ? .title3.weight(.semibold) : .headline)
+                .font(level == 1 ? .title3.weight(.semibold) : (level == 2 ? .headline.weight(.semibold) : .subheadline.weight(.semibold)))
                 .foregroundStyle(.primary)
-                .padding(.top, level <= 2 ? 6 : 3)
+                .padding(.top, level <= 2 ? 10 : 6)
+                .padding(.bottom, 1)
                 .textSelection(.enabled)
 
         case .code(_, let lang, let code):
             CodeBlockCard(language: lang, code: code)
+                .padding(.vertical, 4)
 
         case .bullet(_, let text):
-            HStack(alignment: .top, spacing: 8) {
-                Text("•")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 0.5)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Circle()
+                    .fill(Color.secondary.opacity(0.65))
+                    .frame(width: 4.5, height: 4.5)
+                    .offset(y: -2)
                 InlineMarkdown(raw: text).equatable()
                     .font(.body)
                     .foregroundStyle(.primary)
-                    .lineSpacing(5)
+                    .lineSpacing(4)
                     .textSelection(.enabled)
             }
-            .padding(.leading, 4)
+            .padding(.leading, 6)
 
         case .numbered(_, let idx, let text):
-            HStack(alignment: .top, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(idx).")
-                    .font(.body.monospacedDigit())
+                    .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 16, alignment: .trailing)
                 InlineMarkdown(raw: text).equatable()
                     .font(.body)
                     .foregroundStyle(.primary)
-                    .lineSpacing(5)
+                    .lineSpacing(4)
                     .textSelection(.enabled)
             }
-            .padding(.leading, 4)
+            .padding(.leading, 2)
 
         case .blockquote(_, let text):
             HStack(alignment: .top, spacing: 10) {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.18))
+                Capsule()
+                    .fill(Color.primary.opacity(0.20))
                     .frame(width: 2.5)
                 InlineMarkdown(raw: text).equatable()
                     .font(.callout)
@@ -379,13 +350,23 @@ struct RitaMarkdownView: View {
                     .lineSpacing(4)
                     .textSelection(.enabled)
             }
-            .padding(.vertical, 2)
+            .padding(.vertical, 3)
+
+        case .divider:
+            Divider()
+                .opacity(0.45)
+                .padding(.vertical, 6)
+
+        case .table(_, let headers, let rows):
+            MarkdownTableView(headers: headers, rows: rows)
+                .padding(.vertical, 4)
 
         case .paragraph(_, let text):
             InlineMarkdown(raw: text).equatable()
                 .font(.body)
                 .foregroundStyle(.primary)
-                .lineSpacing(5)
+                .lineSpacing(4.5)
+                .padding(.vertical, 2)
                 .textSelection(.enabled)
         }
     }
@@ -527,6 +508,38 @@ final class MarkdownParser {
                 continue
             }
 
+            // Horizontal rule (`---`, `***`, `___`)
+            if trimmed.count >= 3 && (trimmed.allSatisfy({ $0 == "-" || $0 == " " }) && trimmed.filter({ $0 == "-" }).count >= 3
+                || trimmed.allSatisfy({ $0 == "*" || $0 == " " }) && trimmed.filter({ $0 == "*" }).count >= 3
+                || trimmed.allSatisfy({ $0 == "_" || $0 == " " }) && trimmed.filter({ $0 == "_" }).count >= 3) {
+                flushParagraph()
+                blocks.append(.divider(id: blockID))
+                blockID += 1
+                idx += 1
+                continue
+            }
+
+            // Markdown table (`| a | b |` followed by `| --- | --- |`)
+            if trimmed.contains("|"), idx + 1 < lines.count {
+                let nextTrimmed = lines[idx + 1].trimmingCharacters(in: .whitespaces)
+                if nextTrimmed.contains("|") && nextTrimmed.contains("-") &&
+                   nextTrimmed.allSatisfy({ "|-: ".contains($0) }) {
+                    flushParagraph()
+                    let headers = Self.splitTableRow(trimmed)
+                    idx += 2
+                    var tableRows: [[String]] = []
+                    while idx < lines.count {
+                        let rowTrimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                        guard rowTrimmed.contains("|"), !rowTrimmed.isEmpty else { break }
+                        tableRows.append(Self.splitTableRow(rowTrimmed))
+                        idx += 1
+                    }
+                    blocks.append(.table(id: blockID, headers: headers, rows: tableRows))
+                    blockID += 1
+                    continue
+                }
+            }
+
             // Headings
             if trimmed.hasPrefix("### ") {
                 flushParagraph()
@@ -587,12 +600,69 @@ final class MarkdownParser {
         rendered = blocks
         return blocks
     }
+
+    private static func splitTableRow(_ line: String) -> [String] {
+        var trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("|") { trimmed.removeFirst() }
+        if trimmed.hasSuffix("|") { trimmed.removeLast() }
+        return trimmed.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+}
+
+private struct MarkdownTableView: View {
+    let headers: [String]
+    let rows: [[String]]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 0) {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { _, header in
+                        InlineMarkdown(raw: header).equatable()
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 110, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                    }
+                }
+                .background(Color.primary.opacity(0.03))
+
+                Divider().opacity(0.5)
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                    HStack(spacing: 0) {
+                        ForEach(0..<headers.count, id: \.self) { colIdx in
+                            let cell = colIdx < row.count ? row[colIdx] : ""
+                            InlineMarkdown(raw: cell).equatable()
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.primary)
+                                .frame(minWidth: 110, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    if rowIdx + 1 < rows.count {
+                        Divider().opacity(0.3)
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: RitaTokens.Radius.sm, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: RitaTokens.Radius.sm, style: .continuous))
+        }
+    }
 }
 
 private struct CodeBlockCard: View {
     let language: String?
     let code: String
     @State private var copied = false
+    @State private var isHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -610,21 +680,19 @@ private struct CodeBlockCard: View {
                         copied = false
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.caption2)
-                        Text(copied ? L10n.t("composer.copied") : L10n.t("composer.copy"))
-                            .font(.caption2)
-                    }
-                    .foregroundStyle(.secondary)
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                        .foregroundStyle(copied ? RitaPalette.statusReady : .secondary)
                 }
                 .buttonStyle(.borderless)
+                .help(copied ? L10n.t("composer.copied") : L10n.t("composer.copy"))
+                .opacity(isHovered || copied ? 1 : 0.45)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.03))
+            .background(Color.primary.opacity(0.025))
 
-            Divider().opacity(0.4)
+            Divider().opacity(0.35)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
@@ -634,11 +702,12 @@ private struct CodeBlockCard: View {
                     .padding(12)
             }
         }
-        .background(Color.primary.opacity(0.025))
+        .background(Color.primary.opacity(0.02))
         .overlay(
             RoundedRectangle(cornerRadius: RitaTokens.Radius.md, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                .strokeBorder(Color.primary.opacity(0.065), lineWidth: 0.75)
         )
         .clipShape(RoundedRectangle(cornerRadius: RitaTokens.Radius.md, style: .continuous))
+        .onHover { isHovered = $0 }
     }
 }

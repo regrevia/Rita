@@ -217,6 +217,14 @@ struct MainWorkspaceView: View {
                 }
 
                 Button {
+                    selectedLanguage = (selectedLanguage == "en") ? "zh-CN" : "en"
+                    store.uiGeneration += 1
+                } label: {
+                    Label(L10n.t("app.switch_language"), systemImage: "globe")
+                }
+                .help(L10n.t("app.switch_language"))
+
+                Button {
                     store.showCommandPalette.toggle()
                 } label: {
                     Label(L10n.t("toolbar.search"), systemImage: "magnifyingglass")

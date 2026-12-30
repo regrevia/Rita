@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import RitaProtocol
 
 /// Codex Desktop-inspired native macOS 26/27 conversation canvas:
@@ -16,6 +17,7 @@ struct ConversationView: View {
     @State private var showModels = false
     @State private var savingMembers = false
     @State private var isLoadingOlderMessages = false
+    @State private var isDropTargeted = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -59,6 +61,7 @@ struct ConversationView: View {
                                     .foregroundStyle(RitaPalette.statusError)
                             }
                         } else {
+                            let latestID = store.currentMessages.last?.id
                             ForEach(store.currentMessages) { message in
                                 let msgAvatar: String? = message.engineID == nil
                                     ? (message.authorKey.flatMap { store.agentAvatars[$0] } ?? "sparkles")
@@ -66,7 +69,7 @@ struct ConversationView: View {
                                 MessageRowView(
                                     message: message,
                                     customAvatar: msgAvatar,
-                                    isLatest: message.id == store.currentMessages.last?.id,
+                                    isLatest: message.id == latestID,
                                     onQuote: { store.quotedMessage = message },
                                     onQuoteFile: { path in store.attachFile(path: path) },
                                     onHandoff: { target in store.handoffMessage(message, to: target) },
@@ -74,18 +77,38 @@ struct ConversationView: View {
                                     onRollback: { store.rollbackTurn(message: message) },
                                     onOpenInspector: { tab in store.openInspector(tab: tab) }
                                 )
+                                .equatable()
                                 .id(message.id)
                             }
                         }
 
-                        if store.isStreaming {
+                        if store.isStreaming || !store.currentTypingEngines.isEmpty {
                             let waiting = store.selectedThreadID.map(store.isWaitingForWorkspace) == true
+                            let typing = store.currentTypingEngines
                             HStack(spacing: 6) {
+                                if !typing.isEmpty {
+                                    HStack(spacing: -4 * scale) {
+                                        ForEach(typing) { eng in
+                                            EngineIconView(engine: eng, size: RitaTokens.Icon.xs)
+                                                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        }
+                                    }
+                                }
                                 ProgressView()
-                                    .controlSize(.small)
+                                    .controlSize(.mini)
                                 if waiting {
                                     Image(systemName: "lock.fill")
                                         .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if typing.count == 1, let only = typing.first {
+                                    Text(L10n.pick("\(only.displayName) 正在输入…", "\(only.displayName) is typing…"))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else if typing.count > 1 {
+                                    let names = typing.map(\.displayName).joined(separator: L10n.pick("、", ", "))
+                                    Text(L10n.pick("\(names) 共 \(typing.count) 个 Agent 正在输入…", "\(typing.count) agents typing…"))
+                                        .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -93,9 +116,6 @@ struct ConversationView: View {
                             .help(waiting
                                   ? L10n.pick("等待工作区空闲", "Waiting for workspace")
                                   : L10n.pick("正在回复", "Responding"))
-                            .accessibilityLabel(waiting
-                                                ? L10n.pick("等待工作区空闲", "Waiting for workspace")
-                                                : L10n.pick("正在回复", "Responding"))
                         }
 
                         Color.clear.frame(height: 152)
@@ -117,7 +137,7 @@ struct ConversationView: View {
             }
 
             VStack(spacing: 10) {
-                if let err = store.lastErrorMessage, !err.isEmpty {
+                if let err = store.currentThreadError, !err.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption)
@@ -129,7 +149,7 @@ struct ConversationView: View {
                             .textSelection(.enabled)
                         Spacer(minLength: 4)
                         RitaIconButton("xmark", help: L10n.t("sidebar.cancel")) {
-                            store.lastErrorMessage = nil
+                            store.clearCurrentError()
                         }
                     }
                     .padding(.horizontal, 12)
@@ -481,7 +501,37 @@ struct ConversationView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .ritaGlass(in: RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous), interactive: false, elevated: true)
+            .overlay(
+                RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous)
+                    .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.65) : .clear, lineWidth: 1.5)
+            )
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                handleFileDrop(providers)
+            }
         }
+    }
+
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            accepted = true
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL?
+                if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let u = item as? URL {
+                    url = u
+                } else {
+                    url = nil
+                }
+                if let path = url?.path {
+                    Task { @MainActor in
+                        store.attachFile(path: path)
+                    }
+                }
+            }
+        }
+        return accepted
     }
 
     private func relayStatusStrip(_ relay: RelayRunRecord) -> some View {
@@ -709,7 +759,7 @@ private struct ThreadModelPicker: View {
     }
 }
 
-private struct MessageRowView: View {
+private struct MessageRowView: View, Equatable {
     let message: PrototypeMessage
     let customAvatar: String?
     let isLatest: Bool
@@ -719,6 +769,12 @@ private struct MessageRowView: View {
     let onReviewDiff: (EngineID) -> Void
     let onRollback: () -> Void
     let onOpenInspector: (InspectorTab) -> Void
+
+    nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
+        lhs.message == rhs.message
+            && lhs.customAvatar == rhs.customAvatar
+            && lhs.isLatest == rhs.isLatest
+    }
 
     @State private var isHovered = false
     @State private var copied = false

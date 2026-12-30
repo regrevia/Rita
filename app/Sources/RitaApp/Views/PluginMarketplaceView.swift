@@ -75,7 +75,7 @@ struct PluginMarketplaceView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(RitaPalette.statusWarning)
-                            Text("多插件兼容性提示（\(store.pluginConflicts.count)）")
+                            Text(L10n.pick("多插件兼容性提示（\(store.pluginConflicts.count)）", "Plugin Compatibility Advisories (\(store.pluginConflicts.count))"))
                                 .font(.subheadline.weight(.semibold))
                         }
                         ForEach(store.pluginConflicts) { conflict in
@@ -192,11 +192,11 @@ struct PluginMarketplaceView: View {
                                     statusIsError = false
                                     let warnCount = res.report.conflicts.count
                                     statusBanner = warnCount == 0
-                                        ? "已安装并启用 \(res.plugin.manifest.name)"
-                                        : "已安装 \(res.plugin.manifest.name)（检测到 \(warnCount) 项兼容性提示，已自动隔离处理）"
+                                        ? L10n.pick("已安装并启用 \(res.plugin.manifest.name)", "Installed and enabled \(res.plugin.manifest.name)")
+                                        : L10n.pick("已安装 \(res.plugin.manifest.name)（检测到 \(warnCount) 项兼容性提示，已自动隔离处理）", "Installed \(res.plugin.manifest.name) (\(warnCount) advisories, isolated)")
                                 } else {
                                     statusIsError = true
-                                    statusBanner = store.lastErrorMessage ?? "安装失败"
+                                    statusBanner = store.lastErrorMessage ?? L10n.pick("安装失败", "Installation failed")
                                 }
                             }
                         }
@@ -261,7 +261,7 @@ struct PluginMarketplaceView: View {
                             Task {
                                 await store.uninstallPlugin(id: plugin.id)
                                 statusIsError = false
-                                statusBanner = "已卸载 \(plugin.manifest.name)"
+                                statusBanner = L10n.pick("已卸载 \(plugin.manifest.name)", "Uninstalled \(plugin.manifest.name)")
                             }
                         }
                     }
@@ -275,8 +275,8 @@ struct PluginMarketplaceView: View {
 
     private func importLocalPlugin() {
         let panel = NSOpenPanel()
-        panel.title = "选择包含 plugin.json 的插件目录"
-        panel.prompt = "静态预检并导入"
+        panel.title = L10n.pick("选择包含 plugin.json 的插件目录", "Select Plugin Directory Containing plugin.json")
+        panel.prompt = L10n.pick("静态预检并导入", "Preflight & Import")
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
@@ -285,10 +285,10 @@ struct PluginMarketplaceView: View {
                 if let res = await store.installPlugin(source: url.path) {
                     statusIsError = false
                     selectedTab = 1
-                    statusBanner = "已导入并启用 \(res.plugin.manifest.name)"
+                    statusBanner = L10n.pick("已导入并启用 \(res.plugin.manifest.name)", "Imported and enabled \(res.plugin.manifest.name)")
                 } else {
                     statusIsError = true
-                    statusBanner = store.lastErrorMessage ?? "导入失败"
+                    statusBanner = store.lastErrorMessage ?? L10n.pick("导入失败", "Import failed")
                 }
             }
         }

@@ -320,6 +320,42 @@ final class AppStore {
         return !stream.task.isCancelled
     }
     var runningThreadIDs: Set<String> { Set(streams.keys) }
+    var typingAgentsByThread: [String: [EngineID]] = [:]
+
+    var currentTypingEngines: [EngineID] {
+        selectedThreadID.flatMap { typingAgentsByThread[$0] } ?? []
+    }
+
+    private func markTyping(_ engine: EngineID, in threadID: String) {
+        var list = typingAgentsByThread[threadID] ?? []
+        if !list.contains(engine) { list.append(engine) }
+        typingAgentsByThread[threadID] = list
+    }
+
+    private func clearTyping(_ engine: EngineID, in threadID: String) {
+        guard var list = typingAgentsByThread[threadID] else { return }
+        list.removeAll { $0 == engine }
+        if list.isEmpty {
+            typingAgentsByThread.removeValue(forKey: threadID)
+        } else {
+            typingAgentsByThread[threadID] = list
+        }
+    }
+
+    private func ensureAssistantMessage(threadID: String, messageID: String, engine: EngineID) {
+        let existing = messagesByThread[threadID]?.contains(where: { $0.id == messageID }) == true
+        guard !existing else { return }
+        let key = "engine:\(engine.rawValue)"
+        let name = botAliases[key] ?? engine.displayName
+        messagesByThread[threadID, default: []].append(PrototypeMessage(
+            id: messageID,
+            role: .assistant,
+            authorName: name,
+            authorKey: key,
+            engineID: engine,
+            content: ""
+        ))
+    }
     func isRunning(_ threadID: String) -> Bool { streams[threadID] != nil }
     private struct NextTurn {
         let preview: String
@@ -369,6 +405,21 @@ final class AppStore {
         didSet { UserDefaults.standard.set(unlagRefreshQuotas, forKey: "rita.unlag.quotas") }
     }
     var lastErrorMessage: String?
+    var errorByThread: [String: String] = [:]
+
+    var currentThreadError: String? {
+        if let tid = selectedThreadID, let threadErr = errorByThread[tid] {
+            return threadErr
+        }
+        return lastErrorMessage
+    }
+
+    func clearCurrentError() {
+        if let tid = selectedThreadID {
+            errorByThread.removeValue(forKey: tid)
+        }
+        lastErrorMessage = nil
+    }
 
     private var streams: [String: (id: UUID, task: Task<Void, Never>, single: Bool)] = [:]
     private var preparingTurns: Set<String> = []
@@ -1077,7 +1128,7 @@ final class AppStore {
                 self.localRevision = retryRev
                 return true
             } catch {
-                self.lastErrorMessage = "该项刚被 Agent 修改，请确认后再试。"
+                self.lastErrorMessage = L10n.pick("该项刚被 Agent 修改，请确认后再试。", "Modified by an agent; please review and retry.")
                 return false
             }
         } catch {
@@ -1614,11 +1665,16 @@ final class AppStore {
         let replyToID = quotedMessage?.id
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt,
                                        replyPreview: quotedMessage?.content, attachments: pendingAttachments)
-        let prompt = promptWithContext(userMsg)
+        let cleanedBody = Self.stripMentionTokens(from: rawPrompt)
+        let cleanMsg = PrototypeMessage(id: userMsg.id, role: .user, authorName: userMsg.authorName,
+                                        content: cleanedBody, replyPreview: userMsg.replyPreview,
+                                        attachments: userMsg.attachments)
+        let prompt = promptWithContext(cleanMsg)
         messagesByThread[threadID, default: []].append(userMsg)
         composerText = ""
         quotedMessage = nil
         pendingAttachments = []
+        errorByThread.removeValue(forKey: threadID)
         lastErrorMessage = nil
 
         _ = try? await core.insertMessage(MessageRecord(
@@ -1644,13 +1700,8 @@ final class AppStore {
                 targetID: eng.rawValue,
                 status: .running
             ))
-            messagesByThread[threadID, default: []].append(PrototypeMessage(
-                id: msgID,
-                role: .assistant,
-                authorName: eng.displayName,
-                engineID: eng,
-                content: ""
-            ))
+            // Do not pre-insert empty bubbles: whichever agent streams first appears first.
+            markTyping(eng, in: threadID)
             placeholders.append(ParallelMentionWorkItem(engine: eng, model: choice, runID: runID, messageID: msgID))
         }
 
@@ -1689,11 +1740,15 @@ final class AppStore {
         core: RitaRuntimeCore
     ) async {
         let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: workItem.messageID)
-        defer { streamingBatcher.flush(streamKey) }
+        defer {
+            streamingBatcher.flush(streamKey)
+            clearTyping(workItem.engine, in: threadID)
+        }
         let participantKey = "engine:\(workItem.engine.rawValue)"
         let binding = try? await core.getSessionBinding(threadID: threadID, participantKey: participantKey)?.matching(model: workItem.model)
+        let directedPrompt = "[\(workItem.engine.displayName)] 请直接独立回答，不要代其他成员发言。\n\n\(rawPrompt)"
         let delta = RitaRuntimeCore.buildDeltaPrompt(
-            prompt: rawPrompt,
+            prompt: directedPrompt,
             priorMessages: priorMessages,
             lastSyncedMessageID: binding?.lastSyncedMessageID
         )
@@ -1714,6 +1769,9 @@ final class AppStore {
                 if Task.isCancelled { break }
                 switch event {
                 case .text(let chunk):
+                    if accumulated.isEmpty {
+                        ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, engine: workItem.engine)
+                    }
                     accumulated.append(chunk)
                     streamingBatcher.submit(accumulated, for: streamKey)
                 case .error(let errorMessage):
@@ -1723,6 +1781,7 @@ final class AppStore {
                         exitCode: 1,
                         errorMessage: errorMessage
                     )
+                    ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, engine: workItem.engine)
                     updateAssistantMessage(threadID: threadID, messageID: workItem.messageID) { message in
                         message.errorText = errorMessage
                     }
@@ -1845,7 +1904,7 @@ final class AppStore {
             if let missing = relayPlan.participants.compactMap(\.engineID).first(where: { id in
                 engines.contains { $0.id == id && $0.status != .ready }
             }) {
-                lastErrorMessage = "\(missing.displayName) 未就绪，请调整分工或刷新状态。"
+                lastErrorMessage = L10n.pick("\(missing.displayName) 未就绪，请调整分工或刷新状态。", "\(missing.displayName) is not ready. Adjust roles or refresh.")
                 return
             }
             await runNaturalLanguageRelay(plan: relayPlan, rawPrompt: rawTrimmed, threadID: threadID, core: core)
@@ -1893,7 +1952,7 @@ final class AppStore {
         let needsGitContext = includeGitContext
         let userMsg = PrototypeMessage(
             role: .user,
-            authorName: "你",
+            authorName: L10n.t("composer.you"),
             content: trimmed,
             replyPreview: replyPreview,
             attachments: currentAttachments
@@ -1915,6 +1974,16 @@ final class AppStore {
         } else {
             if !(await send()) { nextTurns[threadID] = NextTurn(preview: rawTrimmed, send: send) }
         }
+    }
+
+    private static let mentionStripRegex = try? NSRegularExpression(pattern: #"(?<![\w.+-])@(?:claude|codex|dsh|antigravity|agy|workbuddy|deepseek)\b\s*"#, options: [.caseInsensitive])
+
+    private static func stripMentionTokens(from text: String) -> String {
+        guard let regex = mentionStripRegex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? text : stripped
     }
 
     private func sendSingle(
@@ -2111,7 +2180,7 @@ final class AppStore {
                 self.updateAssistantMessage(threadID: threadID, messageID: assistantMsgID) { msg in
                     msg.latencyText = elapsed
                     if msg.content.isEmpty && finalStatus == .cancelled {
-                        msg.content = "已停止"
+                        msg.content = L10n.pick("已停止", "Stopped")
                     }
                 }
 
@@ -2208,6 +2277,7 @@ final class AppStore {
                         msg.latencyText = elapsed
                         msg.errorText = errDesc
                     }
+                    self.errorByThread[threadID] = errDesc
                     if self.selectedThreadID == threadID { self.lastErrorMessage = errDesc }
                     try? await core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: errDesc)
                     if NSApp?.isActive == false {
@@ -2232,7 +2302,7 @@ final class AppStore {
             }
             lastErrorMessage = nil
         } catch {
-            lastErrorMessage = "撤回失败：\(error.localizedDescription)"
+            lastErrorMessage = L10n.pick("撤回失败：\(error.localizedDescription)", "Rollback failed: \(error.localizedDescription)")
         }
     }
 

@@ -107,7 +107,7 @@ struct InspectorView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
-                                .help("关闭标签页")
+                                .help(L10n.pick("关闭标签页", "Close Tab"))
                             }
                         }
                         .padding(.horizontal, 10)
@@ -121,10 +121,10 @@ struct InspectorView: View {
                             store.activeInspectorTabID = tab.id
                         }
                         .contextMenu {
-                            Button("刷新") { refreshCurrentPanel() }
-                            Button("新建标签页") { store.openNewInspectorStartTab() }
+                            Button(L10n.t("toolbar.refresh")) { refreshCurrentPanel() }
+                            Button(L10n.pick("新建标签页", "New Tab")) { store.openNewInspectorStartTab() }
                             Divider()
-                            Button("关闭标签页") { store.closeInspectorTab(id: tab.id) }
+                            Button(L10n.pick("关闭标签页", "Close Tab")) { store.closeInspectorTab(id: tab.id) }
                         }
                     }
 
@@ -138,7 +138,7 @@ struct InspectorView: View {
                             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help("新建标签页")
+                    .help(L10n.pick("新建标签页", "New Tab"))
                 }
                 .padding(.vertical, 8)
             }
@@ -152,7 +152,7 @@ struct InspectorView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("刷新")
+                .help(L10n.t("toolbar.refresh"))
             }
         }
         .padding(.horizontal, 10)
@@ -458,27 +458,27 @@ struct InspectorView: View {
                         Image(systemName: "arrow.right.circle")
                     }
                     .buttonStyle(.borderless)
-                    .help("前往")
+                    .help(L10n.pick("前往", "Go"))
 
                     Button {
-                        store.appendToComposer("请查看页面 \(store.browserURLString) ：")
+                        store.appendToComposer(L10n.pick("请查看页面 \(store.browserURLString) ：", "Please inspect \(store.browserURLString): "))
                     } label: {
                         Image(systemName: "quote.opening")
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
-                    .help("引用 URL 到对话")
+                    .help(L10n.pick("引用 URL 到对话", "Quote URL to Chat"))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
 
                 NativeWebView(urlString: store.browserURLString, reloadToken: webReloadToken)
                     .contextMenu {
-                        Button("复制当前网址") { copyToPasteboard(store.browserURLString) }
-                        Button("引用网址到对话") {
-                            store.appendToComposer("请检查网页 \(store.browserURLString) ：")
+                        Button(L10n.pick("复制当前网址", "Copy URL")) { copyToPasteboard(store.browserURLString) }
+                        Button(L10n.pick("引用网址到对话", "Quote URL to Chat")) {
+                            store.appendToComposer(L10n.pick("请检查网页 \(store.browserURLString) ：", "Please check \(store.browserURLString): "))
                         }
-                        Button("在默认浏览器打开") {
+                        Button(L10n.pick("在默认浏览器打开", "Open in Default Browser")) {
                             if let url = URL(string: store.browserURLString) {
                                 NSWorkspace.shared.open(url)
                             }
@@ -493,13 +493,13 @@ struct InspectorView: View {
     private var sharedChromePane: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Button("刷新标签页") {
+                Button(L10n.pick("刷新标签页", "Refresh Tabs")) {
                     Task { await fetchChromeTabs() }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button("启动独立 Chrome") {
+                Button(L10n.pick("启动独立 Chrome", "Launch Isolated Chrome")) {
                     launchIsolatedChrome()
                 }
                 .buttonStyle(.bordered)
@@ -519,7 +519,7 @@ struct InspectorView: View {
 
             List(chromeTabs) { tab in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(tab.title.isEmpty ? "无标题标签页" : tab.title)
+                    Text(tab.title.isEmpty ? L10n.pick("无标题标签页", "Untitled Tab") : tab.title)
                         .font(.callout)
                         .lineLimit(1)
                     Text(tab.url)
@@ -535,15 +535,15 @@ struct InspectorView: View {
                     store.browserMode = .embedded
                 }
                 .contextMenu {
-                    Button("引用页面到对话") {
-                        store.appendToComposer("请查看 Chrome 标签页「\(tab.title)」(\(tab.url))：")
+                    Button(L10n.pick("引用页面到对话", "Quote Page to Chat")) {
+                        store.appendToComposer(L10n.pick("请查看 Chrome 标签页「\(tab.title)」(\(tab.url))：", "Please inspect Chrome tab \"\(tab.title)\" (\(tab.url)): "))
                     }
-                    Button("在内置预览中打开") {
+                    Button(L10n.pick("在内置预览中打开", "Open in Embedded Preview")) {
                         store.browserURLString = tab.url
                         urlDraft = tab.url
                         store.browserMode = .embedded
                     }
-                    Button("复制链接") {
+                    Button(L10n.pick("复制链接", "Copy Link")) {
                         copyToPasteboard(tab.url)
                     }
                 }
