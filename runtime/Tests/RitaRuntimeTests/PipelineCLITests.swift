@@ -91,6 +91,7 @@ final class PipelineCLITests: XCTestCase {
         )
         XCTAssertThrowsError(try PipelineRunner.validate(badSite))
 
+        XCTAssertThrowsError(try PipelineRunner.validate(PipelineConfig(website: "https://", steps: badSite.steps)))
         let emptyPrompt = PipelineConfig(steps: [PipelineStep(id: "s1", engine: .claude, prompt: "   ")])
         XCTAssertThrowsError(try PipelineRunner.validate(emptyPrompt))
 
@@ -170,6 +171,45 @@ final class PipelineCLITests: XCTestCase {
         XCTAssertTrue(eventTypes.contains("start"))
         XCTAssertTrue(eventTypes.contains("delta"))
         XCTAssertTrue(eventTypes.contains("complete"))
+    }
+
+    func testLivePipelineSurvivesRecoveryAndHonorsExternalCancel() async throws {
+        let dir = try makeTempDir()
+        let script = dir.appendingPathComponent("slow-dsh")
+        try writeExecutable(at: script, script: "#!/bin/sh\nexec sleep 6\n")
+        let core = try makeCore(dir: dir, environment: ["RITA_CLI_DSH_PATH": script.path, "PATH": "/bin"])
+        let other = try makeCore(dir: dir, environment: [:])
+        let config = PipelineConfig(workingDirectory: dir.path, steps: [
+            PipelineStep(engine: .dsh, prompt: "wait")
+        ])
+        let events = LockedEvents()
+        let task = Task {
+            try await PipelineRunner.execute(core: core, config: config) { events.append($0) }
+        }
+        defer { task.cancel() }
+        for _ in 0..<100 {
+            if events.all.contains(where: { $0.type == "start" }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let id = try XCTUnwrap(events.all.first { $0.type == "start" }?.runID)
+        let recovered = try await other.store.recoverStalePipelines()
+        XCTAssertEqual(recovered, 0)
+        do {
+            _ = try await PipelineRunner.resume(core: other, runID: id) { _ in }
+            XCTFail("Already owned")
+        } catch PipelineError.validation { }
+        try await PipelineRunner.cancel(core: other, runID: id)
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch PipelineError.cancelled { }
+        let saved = try await other.store.getPipelineRun(id: id)
+        XCTAssertEqual(saved?.status, .cancelled)
+        var orphan = try XCTUnwrap(saved)
+        orphan.status = .running
+        try await other.store.updatePipelineRun(orphan)
+        let reclaimed = try await core.store.recoverStalePipelines()
+        XCTAssertEqual(reclaimed, 1)
     }
 
     func testPipelineTimeoutErrorInterpolatesStepLabelAndSeconds() async throws {
@@ -325,6 +365,13 @@ final class PipelineCLITests: XCTestCase {
         let resumed = try await PipelineRunner.resume(core: core, runID: failed.id) { _ in }
         XCTAssertEqual(resumed.record.status, .completed)
         XCTAssertTrue(resumed.finalOutput.contains("step1-done"))
+
+        do {
+            _ = try await PipelineRunner.cancel(core: core, runID: failed.id)
+            XCTFail("Completed runs cannot be cancelled")
+        } catch PipelineError.validation { }
+        let finished = try await core.store.getPipelineRun(id: failed.id)
+        XCTAssertEqual(finished?.status, .completed)
 
         // Step 1 must NOT have been re-executed on resume (total calls = 3: s1, s2 fail, s2 ok).
         let calls = try String(contentsOf: callLog, encoding: .utf8).split(separator: "\n")

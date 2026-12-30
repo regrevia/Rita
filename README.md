@@ -53,7 +53,7 @@
 git clone https://github.com/regrevia/Rita.git
 cd Rita
 
-# UI-Guard 检查与全部 77 项测试（54 项 Runtime + 23 项 App）
+# UI-Guard 检查与全部 Swift 测试
 ./scripts/ui-guard-lint.sh
 swift test
 

@@ -88,12 +88,14 @@ struct RitaCLIMain {
         while i < args.count {
             let arg = args[i]
             if (arg == "-e" || arg == "--engine") && i + 1 < args.count {
-                if let parsed = EngineID(rawValue: args[i + 1].lowercased()) {
-                    engine = parsed
+                guard let parsed = EngineID(rawValue: args[i + 1].lowercased()) else {
+                    throw PipelineError.validation("未知 Agent")
                 }
+                engine = parsed
                 i += 2
             } else if (arg == "-m" || arg == "--model") && i + 1 < args.count {
-                model = args[i + 1]
+                model = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard model != "" else { throw PipelineError.validation("模型不能为空") }
                 i += 2
             } else if (arg == "-t" || arg == "--thread") && i + 1 < args.count {
                 threadIDArg = args[i + 1]
@@ -138,8 +140,19 @@ struct RitaCLIMain {
             fputs("[thread: \(thread.id)]\n", stderr)
         }
 
-        let priorMessages = try await core.listMessages(threadID: thread.id)
-            .map { (id: $0.id, author: $0.role == .user ? "你" : engine.displayName, content: $0.content) }
+        let participantKey = "engine:\(engine.rawValue)"
+        let existingBinding = try await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)?.matching(model: model)
+        // Fresh sessions only consume the last eight messages. Page back to a known watermark otherwise.
+        let watermark = existingBinding?.lastSyncedMessageID
+        var page = try await core.listMessagePage(threadID: thread.id, limit: watermark == nil ? 8 : 160)
+        var pages = [page.messages]
+        while let watermark, !page.messages.contains(where: { $0.id == watermark }), let cursor = page.olderCursor {
+            page = try await core.listMessagePage(threadID: thread.id, before: cursor)
+            pages.append(page.messages)
+        }
+        let priorMessages = pages.reversed().joined().map {
+            (id: $0.id, author: $0.role == .user ? "你" : ($0.authorKey ?? "Assistant"), content: $0.content)
+        }
 
         let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
         _ = try await core.insertMessage(userMsg)
@@ -153,8 +166,6 @@ struct RitaCLIMain {
             status: .running
         ))
 
-        let participantKey = "engine:\(engine.rawValue)"
-        let existingBinding = try? await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)
         let effectivePrompt = RitaRuntimeCore.buildDeltaPrompt(
             prompt: prompt,
             priorMessages: priorMessages,
@@ -211,6 +222,7 @@ struct RitaCLIMain {
                     binding: ThreadSessionBinding(
                         participantKey: participantKey,
                         externalSessionID: sid,
+                        model: model,
                         lastSyncedMessageID: realSyncedID,
                         worktreePath: workdir
                     )
@@ -260,7 +272,7 @@ struct RitaCLIMain {
             } else {
                 for r in runs {
                     let branch = r.branchName.map { " [\($0)]" } ?? ""
-                    print("\(r.id.prefix(8))  \(r.status.rawValue.padding(toLength: 10, withPad: " ", startingAt: 0))  \(r.currentStepIndex)/\(r.totalSteps)  \(r.name)\(branch)")
+                    print("\(r.id)  \(r.status.rawValue.padding(toLength: 10, withPad: " ", startingAt: 0))  \(r.currentStepIndex)/\(r.totalSteps)  \(r.name)\(branch)")
                 }
             }
 

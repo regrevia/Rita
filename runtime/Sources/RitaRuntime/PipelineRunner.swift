@@ -77,7 +77,7 @@ public enum PipelineRunner {
         if let site = config.website {
             guard let url = URL(string: site),
                   let scheme = url.scheme?.lowercased(),
-                  ["http", "https"].contains(scheme) else {
+                  ["http", "https"].contains(scheme), url.host?.isEmpty == false else {
                 throw PipelineError.validation("website 只支持 http 或 https")
             }
         }
@@ -176,6 +176,10 @@ public enum PipelineRunner {
             lastOutput: "",
             specJSON: specJSON
         )
+        guard let owner = try WorkspaceLease.pipeline(database: core.config.dbPath, id: runID) else {
+            throw PipelineError.validation("管线仍在运行，请稍后重试")
+        }
+        defer { withExtendedLifetime(owner) {} }
         try await core.store.createPipelineRun(record)
 
         return try await driveSteps(
@@ -198,6 +202,10 @@ public enum PipelineRunner {
         timeoutOverrideSeconds: Double? = nil,
         onEvent: @escaping @Sendable (PipelineEvent) -> Void
     ) async throws -> PipelineExecutionOutcome {
+        guard let owner = try WorkspaceLease.pipeline(database: core.config.dbPath, id: runID) else {
+            throw PipelineError.validation("管线仍在运行，请稍后重试")
+        }
+        defer { withExtendedLifetime(owner) {} }
         guard var record = try await core.store.getPipelineRun(id: runID) else {
             throw PipelineError.notFound(runID)
         }
@@ -227,13 +235,11 @@ public enum PipelineRunner {
 
     @discardableResult
     public static func cancel(core: RitaRuntimeCore, runID: String) async throws -> PipelineRunRecord {
-        guard var record = try await core.store.getPipelineRun(id: runID) else {
+        let changed = try await core.store.cancelPipeline(runID, reason: "用户已取消")
+        guard let record = try await core.store.getPipelineRun(id: runID) else {
             throw PipelineError.notFound(runID)
         }
-        record.status = .cancelled
-        record.errorMessage = "用户已取消"
-        record.updatedAt = Date()
-        try await core.store.updatePipelineRun(record)
+        guard changed else { throw PipelineError.validation("管线未在运行") }
         await publishEvent(core: core, record: record)
         return record
     }
@@ -242,6 +248,7 @@ public enum PipelineRunner {
         guard var record = try await core.store.getPipelineRun(id: runID) else {
             throw PipelineError.notFound(runID)
         }
+        guard record.status == .completed else { throw PipelineError.validation("只能合回已完成的管线") }
         guard let repoPath = record.repoPath,
               let worktreePath = record.worktreePath,
               let branchName = record.branchName else {
@@ -283,12 +290,26 @@ public enum PipelineRunner {
         let needsWriteLease = allSteps.dropFirst(startIndex).contains { $0.effectivePermission != .read }
         let runLease: WorkspaceLease?
         if needsWriteLease, let execDir {
-            runLease = try await WorkspaceLease.acquire(
-                directory: execDir,
-                engine: .claude,
-                resumeSessionID: nil,
-                permissionMode: .acceptEdits
-            )
+            do {
+                runLease = try await WorkspaceLease.acquire(
+                    directory: execDir,
+                    engine: .claude,
+                    resumeSessionID: nil,
+                    permissionMode: .acceptEdits,
+                    checkWaiting: {
+                        guard try await core.store.pipelineIsRunning(initialRecord.id) else {
+                            throw PipelineError.cancelled
+                        }
+                    }
+                )
+            } catch {
+                record.status = error is CancellationError || (error as? PipelineError) == .cancelled ? .cancelled : .failed
+                record.errorMessage = error.localizedDescription
+                record.updatedAt = Date()
+                try? await core.store.updatePipelineRun(record, whileRunning: true)
+                await publishEvent(core: core, record: record)
+                throw error
+            }
         } else {
             runLease = nil
         }
@@ -318,7 +339,7 @@ public enum PipelineRunner {
             record.currentStepIndex = index
             record.currentStepID = label
             record.updatedAt = Date()
-            try? await core.store.updatePipelineRun(record)
+            try await core.store.updatePipelineRun(record, whileRunning: true)
             await publishEvent(core: core, record: record)
 
             let stepRunID = UUID().uuidString
@@ -359,7 +380,7 @@ public enum PipelineRunner {
                 record.lastOutput = previous
                 record.currentStepIndex = index + 1
                 record.updatedAt = Date()
-                try? await core.store.updatePipelineRun(record)
+                try await core.store.updatePipelineRun(record, whileRunning: true)
 
                 try? await core.finishRun(id: stepRunID, status: .completed, exitCode: 0, errorMessage: nil)
 
@@ -385,7 +406,7 @@ public enum PipelineRunner {
                 record.status = isCancel ? .cancelled : .failed
                 record.errorMessage = error.localizedDescription
                 record.updatedAt = Date()
-                try? await core.store.updatePipelineRun(record)
+                try? await core.store.updatePipelineRun(record, whileRunning: true)
                 await publishEvent(core: core, record: record)
                 onEvent(PipelineEvent(
                     type: "error",
@@ -413,7 +434,7 @@ public enum PipelineRunner {
         record.status = .completed
         record.currentStepIndex = allSteps.count
         record.updatedAt = Date()
-        try? await core.store.updatePipelineRun(record)
+        try await core.store.updatePipelineRun(record, whileRunning: true)
         await publishEvent(core: core, record: record)
 
         if let branch = record.branchName, let wt = record.worktreePath {
@@ -457,15 +478,17 @@ public enum PipelineRunner {
                     workspaceLease: workspaceLease
                 )
                 var output = ""
+                var bytes = 0
                 var sessionID: String?
                 for try await event in stream {
                     try Task.checkCancellation()
                     switch event {
                     case .text(let chunk):
-                        output.append(chunk)
-                        if output.utf8.count > outputCapBytes {
+                        bytes += chunk.utf8.count
+                        if bytes > outputCapBytes {
                             throw PipelineError.outputCapExceeded(step: label, maxBytes: outputCapBytes)
                         }
+                        output.append(chunk)
                         onEvent(PipelineEvent(
                             type: "delta",
                             runID: runID,
@@ -480,7 +503,17 @@ public enum PipelineRunner {
                         sessionID = sid
                     }
                 }
+                try Task.checkCancellation()
+                guard output.contains(where: { !$0.isWhitespace }) else {
+                    throw PipelineError.stepNoResult(step: label)
+                }
                 return PipelineStepResult(output: output, sessionID: sessionID)
+            }
+            group.addTask {
+                while try await core.store.pipelineIsRunning(runID) {
+                    try await Task.sleep(for: .milliseconds(500))
+                }
+                throw PipelineError.cancelled
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(sleepSeconds))

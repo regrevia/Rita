@@ -2904,14 +2904,14 @@ public actor SQLiteStore {
         }
     }
 
-    public func updatePipelineRun(_ run: PipelineRunRecord) throws {
+    public func updatePipelineRun(_ run: PipelineRunRecord, whileRunning: Bool = false) throws {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
         UPDATE pipeline_runs SET
             status = ?, current_step_index = ?, current_step_id = ?,
             worktree_path = ?, branch_name = ?, last_output = ?,
             error_message = ?, updated_at = ?
-        WHERE id = ?;
+        WHERE id = ? AND (? = 0 OR status = 'running');
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -2927,9 +2927,11 @@ public actor SQLiteStore {
         bindOptionalText(stmt, 7, run.errorMessage)
         bindText(stmt, 8, formatDate(run.updatedAt))
         bindText(stmt, 9, run.id)
+        sqlite3_bind_int(stmt, 10, whileRunning ? 1 : 0)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw SQLiteStoreError.stepFailed(lastError(db))
         }
+        if whileRunning && sqlite3_changes(db) == 0 { throw PipelineError.cancelled }
     }
 
     public func getPipelineRun(id: String) throws -> PipelineRunRecord? {
@@ -2971,23 +2973,54 @@ public actor SQLiteStore {
         return rows
     }
 
-    public func recoverStalePipelines() throws -> Int {
+    func pipelineIsRunning(_ id: String) throws -> Bool {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        let sql = """
-        UPDATE pipeline_runs
-        SET status = 'cancelled', error_message = '进程异常退出后已自动回收', updated_at = ?
-        WHERE status = 'running';
-        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM pipeline_runs WHERE id = ? AND status = 'running'", -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, id)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw SQLiteStoreError.stepFailed(lastError(db))
+        }
+    }
+
+    func cancelPipeline(_ id: String, reason: String) throws -> Bool {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = "UPDATE pipeline_runs SET status = 'cancelled', error_message = ?, updated_at = ? WHERE id = ? AND status = 'running'"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw SQLiteStoreError.prepareFailed(lastError(db))
         }
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, formatDate(Date()))
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw SQLiteStoreError.stepFailed(lastError(db))
+        bindText(stmt, 1, reason)
+        bindText(stmt, 2, formatDate(Date()))
+        bindText(stmt, 3, id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw SQLiteStoreError.stepFailed(lastError(db)) }
+        return sqlite3_changes(db) == 1
+    }
+
+    public func recoverStalePipelines() throws -> Int {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT id FROM pipeline_runs WHERE status = 'running'", -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
         }
-        return Int(sqlite3_changes(db))
+        var ids: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            ids.append(String(cString: sqlite3_column_text(stmt, 0)))
+        }
+        sqlite3_finalize(stmt)
+        var count = 0
+        for id in ids {
+            guard let owner = try WorkspaceLease.pipeline(database: path, id: id) else { continue }
+            defer { withExtendedLifetime(owner) {} }
+            if try cancelPipeline(id, reason: "进程异常退出后已自动回收") { count += 1 }
+        }
+        return count
     }
 
     private func decodePipelineRunRow(_ stmt: OpaquePointer?) -> PipelineRunRecord? {

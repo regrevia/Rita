@@ -29,8 +29,16 @@ public final class WorkspaceLease: Sendable {
         return nil
     }
 
-    private static func attempt(_ root: URL) throws -> WorkspaceLease? {
-        let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    // A run can span worktrees or be read-only. Its owner lock must be independent of the checkout.
+    static func pipeline(database: String, id: String) throws -> WorkspaceLease? {
+        guard UUID(uuidString: id) != nil else { throw PipelineError.validation("无效管线 ID") }
+        let root = URL(fileURLWithPath: database + ".runs")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return try attempt(root.appendingPathComponent(id), flags: O_RDWR | O_CREAT | O_NOFOLLOW)
+    }
+
+    private static func attempt(_ root: URL, flags: Int32 = O_RDONLY | O_DIRECTORY) throws -> WorkspaceLease? {
+        let fd = open(root.path, flags | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         if flock(fd, LOCK_EX | LOCK_NB) == 0 { return WorkspaceLease(root: root, descriptor: fd) }
         let code = errno
@@ -48,6 +56,7 @@ public final class WorkspaceLease: Sendable {
     public static func acquire(
         directory: String?, engine: EngineID, resumeSessionID: String?,
         permissionMode: BotPermissionMode = .ask, existing: WorkspaceLease? = nil,
+        checkWaiting: @Sendable () async throws -> Void = {},
         waiting: @Sendable (Bool) async -> Void = { _ in }
     ) async throws -> WorkspaceLease? {
         try Task.checkCancellation()
@@ -61,6 +70,7 @@ public final class WorkspaceLease: Sendable {
             var delay = 40
             while true {
                 try await Task.sleep(for: .milliseconds(delay))
+                try await checkWaiting()
                 if let lease = try attempt(root) {
                     await waiting(false)
                     return lease

@@ -1331,6 +1331,7 @@ public final class LocalServer: @unchecked Sendable {
                                             binding: ThreadSessionBinding(
                                                 participantKey: participantKey,
                                                 externalSessionID: sid,
+                                                model: target.model,
                                                 lastSyncedMessageID: realSyncedID,
                                                 worktreePath: workdir
                                             )
