@@ -21,6 +21,13 @@ public enum RelayLifecycle {
         "implement", "build", "review", "audit", "fix", "test", "plan", "design", "then", "handoff"
     ]
 
+    /// Words that indicate a live multi-turn round-table discussion between agents.
+    private static let discussionKeywords: [String] = [
+        "讨论", "辩论", "聊聊", "商量", "探讨", "互相点评", "互相回应", "直接讨论", "圆桌",
+        "你们俩", "你们几个", "一起聊", "头脑风暴",
+        "discuss", "debate", "brainstorm", "roundtable", "talk to each other"
+    ]
+
     private static let reviewRoleKeywords: [String] = [
         "审阅", "审查", "评审", "复审", "审计", "review", "audit"
     ]
@@ -47,9 +54,10 @@ public enum RelayLifecycle {
             }
         }
 
-        // Must express some role/workflow/sequence intent
+        // Must express either a coding workflow/role intent or a round-table discussion intent.
+        let isDiscussion = discussionKeywords.contains(where: { lowered.contains($0) })
         let hasRelayIntent = relayRoleKeywords.contains(where: { lowered.contains($0) })
-        guard hasRelayIntent else { return nil }
+        guard hasRelayIntent || isDiscussion else { return nil }
 
         // Find all distinct mentioned engines in order of appearance
         let engineAliases: [(EngineID, [String])] = [
@@ -74,6 +82,28 @@ public enum RelayLifecycle {
             if let range = earliest {
                 matched.append((engine, range))
             }
+        }
+
+        // Round-table discussion: if user didn't name 2+ engines explicitly (e.g. "你们俩讨论一下"),
+        // automatically invite the first 2 ready engines in the room.
+        if isDiscussion && !hasRelayIntent {
+            let chosenEngines: [EngineID]
+            if matched.count >= 2 {
+                chosenEngines = matched.sorted { $0.range.lowerBound < $1.range.lowerBound }.map(\.engine)
+            } else if availableEngines.count >= 2 {
+                var picks = matched.map(\.engine)
+                for eng in availableEngines where !picks.contains(eng) {
+                    picks.append(eng)
+                    if picks.count >= 2 { break }
+                }
+                chosenEngines = picks
+            } else {
+                return nil
+            }
+            let participants = chosenEngines.map {
+                RelayParticipant(engineID: $0, role: "圆桌讨论", isReadOnlyReviewer: true)
+            }
+            return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds, 4))
         }
 
         guard matched.count >= 2 else { return nil }
@@ -239,6 +269,19 @@ public enum RelayLifecycle {
             return .waitForUser(question: question, stopReason: .needsUser)
         }
 
+        // Round-table discussion: ping-pong cleanly across participants until maxRounds or [DONE].
+        let isDiscussion = !run.participants.isEmpty && run.participants.allSatisfy { $0.role == "圆桌讨论" }
+        if isDiscussion {
+            if signal == .done { return .complete(stopReason: .done) }
+            guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
+            let nextParticipant = next ?? run.participants.first!
+            return .dispatch(
+                participantKey: nextParticipant.participantKey,
+                nextRound: run.currentRound + 1,
+                handoffReason: "请回应上一轮观点"
+            )
+        }
+
         // The plan owns the order. Only the final reviewer may return work to an implementer.
         if next == nil && signal == .done { return .complete(stopReason: .done) }
         guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
@@ -286,6 +329,23 @@ public enum RelayLifecycle {
         deltaContext: String,
         gitDiffStat: String?
     ) -> String {
+        if participant.role == "圆桌讨论" {
+            let peers = run.participants.filter { $0.participantKey != participant.participantKey }.map(\.displayName).joined(separator: "、")
+            var lines = [
+                "议题：\(run.goal)",
+                "身份：你是群聊圆桌中的 \(participant.displayName)（其他成员：\(peers)），当前第 \(run.currentRound)/\(run.maxRounds) 轮。只读讨论，不要修改文件，不要代其他成员发言。"
+            ]
+            if run.currentRound <= 1 {
+                lines.append("请直接亮出你的核心观点与依据，简明扼要。")
+            } else if run.currentRound >= run.maxRounds {
+                lines.append("这是收尾轮：请综合各方已发表的观点，直接给出共同结论、核心分歧与可执行建议，末行写 [DONE]。")
+            } else {
+                lines.append("请直接回应上一位成员的观点（赞同、反驳或补充盲区），不要重复已说过的内容。若已达成共识，末行写 [DONE]。")
+            }
+            if !deltaContext.isEmpty { lines.append("前面发言：\n\(deltaContext.suffix(3600))") }
+            return lines.joined(separator: "\n")
+        }
+
         var lines = ["目标：\(run.goal)", "职责：\(participant.role)。只交付本阶段结果和依据。"]
         if participant.isReadOnlyReviewer {
             let target = run.participants.last(where: { $0.role == "开发实现" })?.engineID

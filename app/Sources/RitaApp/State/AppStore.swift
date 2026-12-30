@@ -306,6 +306,32 @@ final class AppStore {
         }
     }
     var sidebarSelection: SidebarSelection?
+    var preferredCoordinatorRaw: String = UserDefaults.standard.string(forKey: "rita.coordinator.engine") ?? "" {
+        didSet { UserDefaults.standard.set(preferredCoordinatorRaw, forKey: "rita.coordinator.engine") }
+    }
+
+    /// Coordinator harness used for leading group discussions & default routing:
+    /// honors explicit user setting if ready, otherwise falls back to the first ready engine.
+    var effectiveCoordinatorEngine: EngineID {
+        if let explicit = EngineID(rawValue: preferredCoordinatorRaw),
+           engines.contains(where: { $0.id == explicit && $0.status == .ready }) {
+            return explicit
+        }
+        return engines.first(where: { $0.status == .ready })?.id ?? activeEngineID
+    }
+
+    func orderedOnlineEngines(in threadID: String) -> [EngineID] {
+        let readyIDs = Set(engines.filter { $0.status == .ready }.map(\.id))
+        let room = roomMembers(for: threadID).filter { readyIDs.contains($0) }
+        var base = room.isEmpty ? engines.filter { $0.status == .ready }.map(\.id) : room
+        let coord = effectiveCoordinatorEngine
+        if let idx = base.firstIndex(of: coord), idx != 0 {
+            base.remove(at: idx)
+            base.insert(coord, at: 0)
+        }
+        return base
+    }
+
     var activeEngineID: EngineID = .codex
     var activeAPIBotID: String?
 
@@ -1892,7 +1918,11 @@ final class AppStore {
 
         let enqueue = streams[threadID] != nil
         guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
-        let relayPlan = RelayLifecycle.parseIntent(from: rawTrimmed)
+        let availableForRelay = orderedOnlineEngines(in: threadID)
+        let relayPlan = RelayLifecycle.parseIntent(
+            from: rawTrimmed,
+            availableEngines: availableForRelay.isEmpty ? EngineID.allCases : availableForRelay
+        )
         let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(in: rawTrimmed)
         if enqueue && (relayPlan != nil || multiMentionedEngines.count > 1) {
             lastErrorMessage = L10n.pick("本轮结束后再发起多人任务", "Start group tasks after this turn")
@@ -2492,12 +2522,13 @@ final class AppStore {
         }
 
         do {
+            let isPureDiscussion = !plan.participants.isEmpty && plan.participants.allSatisfy { $0.role == "圆桌讨论" }
             let relay = try await core.relayCoordinator.beginRelay(
                 threadID: threadID,
                 projectID: projectID,
                 repoPath: repoPath,
                 plan: plan,
-                createIsolatedWorktree: true
+                createIsolatedWorktree: !isPureDiscussion
             )
             activeRelayByThread[threadID] = relay
             executeRelayLoop(initialRun: relay, threadID: threadID, core: core)

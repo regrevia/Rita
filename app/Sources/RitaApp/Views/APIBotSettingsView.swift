@@ -27,6 +27,15 @@ struct APIBotSettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
+                Section(L10n.pick("默认协调者", "Default Coordinator")) {
+                    Picker(L10n.pick("主协调 Harness", "Coordinator Harness"), selection: $store.preferredCoordinatorRaw) {
+                        Text(L10n.pick("自动（首个就绪 Agent）", "Auto (First Ready Agent)")).tag("")
+                        ForEach(EngineID.allCases) { engine in
+                            Text(engine.displayName).tag(engine.rawValue)
+                        }
+                    }
+                }
+
                 Section(L10n.pick("自定义 Agent（API）", "Custom Agent (API)")) {
                     TextField(L10n.pick("名称", "Name"), text: $name, prompt: Text("DeepSeek Reasoner"))
 

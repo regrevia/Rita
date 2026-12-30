@@ -118,7 +118,9 @@ struct ConversationView: View {
                                   : L10n.pick("正在回复", "Responding"))
                         }
 
-                        Color.clear.frame(height: 152)
+                        Color.clear
+                            .frame(height: 168)
+                            .id("bottom-anchor")
                     }
                     .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth, alignment: .leading)
                     .padding(.horizontal, 32)
@@ -128,11 +130,17 @@ struct ConversationView: View {
                 .ritaSoftScrollEdge()
                 .onChange(of: store.currentMessages.count) { oldCount, newCount in
                     guard newCount == oldCount + 1 else { return }
-                    if let lastID = store.currentMessages.last?.id {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                            proxy.scrollTo(lastID, anchor: .bottom)
-                        }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
+                }
+                .onChange(of: store.currentMessages.last?.content.count ?? 0) { _, newLen in
+                    guard store.isStreaming, newLen > 0 else { return }
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                }
+                .onChange(of: store.currentTypingEngines.count) { _, newCount in
+                    guard newCount > 0 else { return }
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
 

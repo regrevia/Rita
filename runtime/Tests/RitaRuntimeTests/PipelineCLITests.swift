@@ -440,4 +440,41 @@ final class PipelineCLITests: XCTestCase {
             // expected
         }
     }
+
+    func testRoundTableDiscussionIntentAutoSelectsReadyEnginesAndPingPongsCleanly() {
+        // Unnamed discussion prompt picks first 2 ready engines in order (coordinator first).
+        let plan = RelayLifecycle.parseIntent(
+            from: "你们俩直接讨论一下下一步架构",
+            availableEngines: [.codex, .claude, .workbuddy]
+        )
+        XCTAssertNotNil(plan)
+        XCTAssertEqual(plan?.participants.map(\.engineID), [.codex, .claude])
+        XCTAssertEqual(plan?.participants.map(\.role), ["圆桌讨论", "圆桌讨论"])
+        XCTAssertEqual(plan?.maxRounds, 4)
+
+        // Multi-turn ping-pong: round 1 (codex) -> round 2 (claude) -> round 3 (codex) -> [DONE] completes.
+        guard let plan else { return }
+        var run = RelayRunRecord(
+            threadID: "t1",
+            projectID: "p1",
+            goal: plan.goal,
+            participants: plan.participants,
+            status: .running,
+            currentRound: 1,
+            maxRounds: plan.maxRounds,
+            activeParticipantKey: plan.participants[0].participantKey
+        )
+        let r2 = RelayLifecycle.decide(run: run, capturedGeneration: run.generation, signal: .none, currentProgressHash: nil)
+        XCTAssertEqual(r2, .dispatch(participantKey: "engine:claude", nextRound: 2, handoffReason: "请回应上一轮观点"))
+
+        run.currentRound = 2
+        run.activeParticipantKey = "engine:claude"
+        let r3 = RelayLifecycle.decide(run: run, capturedGeneration: run.generation, signal: .none, currentProgressHash: nil)
+        XCTAssertEqual(r3, .dispatch(participantKey: "engine:codex", nextRound: 3, handoffReason: "请回应上一轮观点"))
+
+        run.currentRound = 3
+        run.activeParticipantKey = "engine:codex"
+        let done = RelayLifecycle.decide(run: run, capturedGeneration: run.generation, signal: .done, currentProgressHash: nil)
+        XCTAssertEqual(done, .complete(stopReason: .done))
+    }
 }
