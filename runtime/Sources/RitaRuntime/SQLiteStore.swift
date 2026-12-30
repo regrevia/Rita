@@ -264,6 +264,25 @@ public actor SQLiteStore {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS ux_active_relay_per_thread
             ON relay_runs(thread_id) WHERE status = 'running';
+        CREATE TABLE IF NOT EXISTS pipeline_runs (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            repo_path TEXT,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            current_step_index INTEGER NOT NULL DEFAULT 0,
+            total_steps INTEGER NOT NULL,
+            current_step_id TEXT,
+            worktree_path TEXT,
+            branch_name TEXT,
+            last_output TEXT NOT NULL DEFAULT '',
+            spec_json TEXT NOT NULL,
+            error_message TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_active_pipeline_per_thread
+            ON pipeline_runs(thread_id) WHERE status = 'running';
         """
         try exec(db, sql: schemaSQL)
 
@@ -2846,6 +2865,156 @@ public actor SQLiteStore {
             roundDeadlineAt: roundDeadlineAt,
             createdAt: createdAt,
             updatedAt: updatedAt
+        )
+    }
+
+    // MARK: - Pipeline Runs
+
+    public func createPipelineRun(_ run: PipelineRunRecord) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        INSERT INTO pipeline_runs (
+            id, thread_id, repo_path, name, status, current_step_index, total_steps,
+            current_step_id, worktree_path, branch_name, last_output, spec_json,
+            error_message, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, run.id)
+        bindText(stmt, 2, run.threadID)
+        bindOptionalText(stmt, 3, run.repoPath)
+        bindText(stmt, 4, run.name)
+        bindText(stmt, 5, run.status.rawValue)
+        sqlite3_bind_int(stmt, 6, Int32(run.currentStepIndex))
+        sqlite3_bind_int(stmt, 7, Int32(run.totalSteps))
+        bindOptionalText(stmt, 8, run.currentStepID)
+        bindOptionalText(stmt, 9, run.worktreePath)
+        bindOptionalText(stmt, 10, run.branchName)
+        bindText(stmt, 11, run.lastOutput)
+        bindText(stmt, 12, run.specJSON)
+        bindOptionalText(stmt, 13, run.errorMessage)
+        bindText(stmt, 14, formatDate(run.createdAt))
+        bindText(stmt, 15, formatDate(run.updatedAt))
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw SQLiteStoreError.stepFailed(lastError(db))
+        }
+    }
+
+    public func updatePipelineRun(_ run: PipelineRunRecord) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        UPDATE pipeline_runs SET
+            status = ?, current_step_index = ?, current_step_id = ?,
+            worktree_path = ?, branch_name = ?, last_output = ?,
+            error_message = ?, updated_at = ?
+        WHERE id = ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, run.status.rawValue)
+        sqlite3_bind_int(stmt, 2, Int32(run.currentStepIndex))
+        bindOptionalText(stmt, 3, run.currentStepID)
+        bindOptionalText(stmt, 4, run.worktreePath)
+        bindOptionalText(stmt, 5, run.branchName)
+        bindText(stmt, 6, run.lastOutput)
+        bindOptionalText(stmt, 7, run.errorMessage)
+        bindText(stmt, 8, formatDate(run.updatedAt))
+        bindText(stmt, 9, run.id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw SQLiteStoreError.stepFailed(lastError(db))
+        }
+    }
+
+    public func getPipelineRun(id: String) throws -> PipelineRunRecord? {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        SELECT id, thread_id, repo_path, name, status, current_step_index, total_steps,
+               current_step_id, worktree_path, branch_name, last_output, spec_json,
+               error_message, created_at, updated_at
+        FROM pipeline_runs WHERE id = ? LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, id)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return decodePipelineRunRow(stmt)
+    }
+
+    public func listPipelineRuns(limit: Int = 20) throws -> [PipelineRunRecord] {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        SELECT id, thread_id, repo_path, name, status, current_step_index, total_steps,
+               current_step_id, worktree_path, branch_name, last_output, spec_json,
+               error_message, created_at, updated_at
+        FROM pipeline_runs ORDER BY updated_at DESC LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, Int32(limit))
+        var rows: [PipelineRunRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let rec = decodePipelineRunRow(stmt) { rows.append(rec) }
+        }
+        return rows
+    }
+
+    public func recoverStalePipelines() throws -> Int {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        UPDATE pipeline_runs
+        SET status = 'cancelled', error_message = '进程异常退出后已自动回收', updated_at = ?
+        WHERE status = 'running';
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, formatDate(Date()))
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw SQLiteStoreError.stepFailed(lastError(db))
+        }
+        return Int(sqlite3_changes(db))
+    }
+
+    private func decodePipelineRunRow(_ stmt: OpaquePointer?) -> PipelineRunRecord? {
+        guard let id = columnText(stmt, 0),
+              let threadID = columnText(stmt, 1),
+              let name = columnText(stmt, 3),
+              let statusRaw = columnText(stmt, 4),
+              let status = PipelineRunStatus(rawValue: statusRaw),
+              let specJSON = columnText(stmt, 11) else {
+            return nil
+        }
+        return PipelineRunRecord(
+            id: id,
+            threadID: threadID,
+            repoPath: columnText(stmt, 2),
+            name: name,
+            status: status,
+            currentStepIndex: Int(sqlite3_column_int(stmt, 5)),
+            totalSteps: Int(sqlite3_column_int(stmt, 6)),
+            currentStepID: columnText(stmt, 7),
+            worktreePath: columnText(stmt, 8),
+            branchName: columnText(stmt, 9),
+            lastOutput: columnText(stmt, 10) ?? "",
+            specJSON: specJSON,
+            errorMessage: columnText(stmt, 12),
+            createdAt: columnText(stmt, 13).map(parseDate) ?? Date(),
+            updatedAt: columnText(stmt, 14).map(parseDate) ?? Date()
         )
     }
 

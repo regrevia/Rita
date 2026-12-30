@@ -90,10 +90,10 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(mode.lowercased(), "wal")
 
         let tables = try await store.tableNames()
-        XCTAssertEqual(tables.count, 15)
+        XCTAssertEqual(tables.count, 16)
         XCTAssertEqual(
             Set(tables),
-            Set(["projects", "threads", "messages", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules", "relay_runs"])
+            Set(["projects", "threads", "messages", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules", "relay_runs", "pipeline_runs"])
         )
 
         let project = try await store.createProject(ProjectRecord(name: "Rita", rootPath: "/tmp/rita-demo"))
@@ -223,7 +223,7 @@ final class RitaRuntimeTests: XCTestCase {
         let health = try RitaJSON.makeDecoder().decode(HealthResponse.self, from: data)
         XCTAssertEqual(health.status, "ok")
         XCTAssertEqual(health.dbJournalMode.lowercased(), "wal")
-        XCTAssertEqual(health.dbTableCount, 15)
+        XCTAssertEqual(health.dbTableCount, 16)
     }
 
     func testCLIAndAPISSEParmers() {

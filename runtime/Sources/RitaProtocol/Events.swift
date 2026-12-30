@@ -10,6 +10,7 @@ public enum EventTopic: String, Codable, Sendable, CaseIterable {
     case pluginSlotUpdated = "plugin.slot_updated"
     case stateUpdated = "state.updated"
     case relayUpdated = "relay.updated"
+    case pipelineUpdated = "pipeline.updated"
 }
 
 public enum JSONValue: Codable, Sendable, Equatable {

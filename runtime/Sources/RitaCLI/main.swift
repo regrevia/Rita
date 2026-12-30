@@ -229,31 +229,133 @@ struct RitaCLIMain {
     // MARK: - Agent pipeline CLI
 
     private static func cmdPipeline(core: RitaRuntimeCore, args: [String]) async throws {
-        let options = try PipelineCLIOptions.parse(arguments: args)
-        let url = URL(fileURLWithPath: (options.configPath as NSString).expandingTildeInPath)
-        var config = try RitaJSON.makeDecoder().decode(PipelineConfig.self, from: Data(contentsOf: url))
-        if let websiteOverride = options.websiteOverride {
-            config = config.overridingWebsite(websiteOverride)
-        }
-        let validation = try PipelineRunner.validate(config)
-        for warning in validation.warnings {
-            fputs("[warn] \(warning)\n", stderr)
-        }
-        if options.validateOnly {
-            emitPipeline(
-                PipelineEvent(type: "valid", text: config.name ?? "Rita pipeline", unlimited: options.unlimited),
-                json: options.json
+        let command = try PipelineCLICommand.parse(arguments: args)
+        switch command {
+        case .initSample(let outputPath):
+            let url = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
+            guard !FileManager.default.fileExists(atPath: url.path) else {
+                throw PipelineError.validation("文件已存在：\(url.path)")
+            }
+            let sample = PipelineRunner.sampleConfigJSON(workingDirectory: FileManager.default.currentDirectoryPath)
+            try Data(sample.utf8).write(to: url)
+            print("已生成管线配置：\(url.path)")
+            print("运行校验：rita run validate --config \(outputPath)")
+            print("开始执行：rita run --config \(outputPath) --json")
+
+        case .status(let runID, let json):
+            let runs: [PipelineRunRecord]
+            if let runID {
+                guard let one = try await core.store.getPipelineRun(id: runID) else {
+                    throw PipelineError.notFound(runID)
+                }
+                runs = [one]
+            } else {
+                runs = try await core.store.listPipelineRuns(limit: 10)
+            }
+            if json {
+                let data = try RitaJSON.makeEncoder().encode(runs)
+                if let str = String(data: data, encoding: .utf8) { print(str) }
+            } else if runs.isEmpty {
+                print("暂无管线运行记录。")
+            } else {
+                for r in runs {
+                    let branch = r.branchName.map { " [\($0)]" } ?? ""
+                    print("\(r.id.prefix(8))  \(r.status.rawValue.padding(toLength: 10, withPad: " ", startingAt: 0))  \(r.currentStepIndex)/\(r.totalSteps)  \(r.name)\(branch)")
+                }
+            }
+
+        case .cancel(let runID):
+            let rec = try await PipelineRunner.cancel(core: core, runID: runID)
+            print("已取消管线 \(rec.id)（状态：\(rec.status.rawValue)）")
+
+        case .merge(let runID, let json):
+            let res = try await PipelineRunner.merge(core: core, runID: runID)
+            if json {
+                let data = try RitaJSON.makeEncoder().encode(res)
+                if let str = String(data: data, encoding: .utf8) { print(str) }
+            } else if res.merged {
+                print("已安全合回主分支 \(res.targetBranch) 并清理隔离工作树。")
+            } else {
+                throw PipelineError.stepFailed(step: "merge", message: res.conflictSummary ?? "合回被拒绝，主分支保持原样。")
+            }
+
+        case .validate(let configPath, let json, let websiteOverride, let inPlaceOverride):
+            var config = try loadPipelineConfig(path: configPath)
+            config = config.overriding(
+                website: websiteOverride,
+                isolation: inPlaceOverride ? .inPlace : nil
             )
-            return
+            let validation = try PipelineRunner.validate(config)
+            for warning in validation.warnings {
+                fputs("[warn] \(warning)\n", stderr)
+            }
+            emitPipeline(
+                PipelineEvent(type: "valid", text: config.name ?? "Rita pipeline", unlimited: false),
+                json: json
+            )
+
+        case .run(let configPath, let unlimited, let json, let websiteOverride, let inPlaceOverride):
+            let loaded = try loadPipelineConfig(path: configPath)
+            let finalConfig = loaded.overriding(
+                website: websiteOverride,
+                isolation: inPlaceOverride ? .inPlace : nil
+            )
+            let validation = try PipelineRunner.validate(finalConfig)
+            for warning in validation.warnings {
+                fputs("[warn] \(warning)\n", stderr)
+            }
+            let outcome = try await runWithSignalCancellation {
+                try await PipelineRunner.executeWithRecord(
+                    core: core,
+                    config: finalConfig,
+                    unlimited: unlimited
+                ) { event in
+                    emitPipeline(event, json: json)
+                }
+            }
+            let dataDir = await core.config.dataDir
+            notifyRunningRuntimeIfPresent(dataDir: dataDir, threadID: outcome.record.threadID)
+
+        case .resume(let runID, let unlimited, let json):
+            let outcome = try await runWithSignalCancellation {
+                try await PipelineRunner.resume(
+                    core: core,
+                    runID: runID,
+                    unlimited: unlimited
+                ) { event in
+                    emitPipeline(event, json: json)
+                }
+            }
+            let dataDir = await core.config.dataDir
+            notifyRunningRuntimeIfPresent(dataDir: dataDir, threadID: outcome.record.threadID)
         }
-        let emitJSON = options.json
-        _ = try await PipelineRunner.execute(
-            core: core,
-            config: config,
-            unlimited: options.unlimited
-        ) { event in
-            emitPipeline(event, json: emitJSON)
+    }
+
+    private static func loadPipelineConfig(path: String) throws -> PipelineConfig {
+        let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        return try RitaJSON.makeDecoder().decode(PipelineConfig.self, from: Data(contentsOf: url))
+    }
+
+    private static func runWithSignalCancellation<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let task = Task { try await operation() }
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        let queue = DispatchQueue(label: "app.rita.cli.signals")
+        let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: queue)
+        let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
+        sigInt.setEventHandler { task.cancel() }
+        sigTerm.setEventHandler { task.cancel() }
+        sigInt.resume()
+        sigTerm.resume()
+        defer {
+            sigInt.cancel()
+            sigTerm.cancel()
+            signal(SIGINT, SIG_DFL)
+            signal(SIGTERM, SIG_DFL)
         }
+        return try await task.value
     }
 
     private static func emitPipeline(_ event: PipelineEvent, json: Bool) {

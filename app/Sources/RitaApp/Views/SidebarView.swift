@@ -17,9 +17,9 @@ struct SidebarView: View {
     @State private var renameDraft: String = ""
     @State private var hoveredProjectID: String?
     @State private var hoveredBotID: String?
+    @State private var isAgentsCollapsed: Bool = true
     @State private var isPinnedCollapsed: Bool = false
     @State private var showAllPluginTopItems: Bool = false
-    @State private var isNewChatHovered: Bool = false
 
     @Environment(\.ritaScale) private var scale
 
@@ -27,48 +27,50 @@ struct SidebarView: View {
 
     var body: some View {
         List(selection: $store.sidebarSelection) {
-            // MARK: - Top Navigation (Core + Plugin-Extensible `sidebar.top` Slot)
+            // MARK: - Compact Icon-First Top Bar (Core + Plugin-Extensible `sidebar.top` Slot)
             Section {
-                Button {
-                    Task { await store.createNewThread() }
-                } label: {
-                    HStack(spacing: RitaTokens.Space.sm) {
-                        RitaSymbolIcon("square.and.pencil", slotSize: RitaTokens.Icon.sm, color: isNewChatHovered ? .primary : .secondary)
-                        Text(L10n.t("sidebar.new_chat"))
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                        Spacer()
+                HStack(spacing: 4) {
+                    RitaIconButton("square.and.pencil", help: L10n.t("sidebar.new_chat")) {
+                        Task { await store.createNewThread() }
                     }
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(RitaTactileIconButtonStyle(isHovered: isNewChatHovered))
-                .onHover { isNewChatHovered = $0 }
+                    .accessibilityLabel(L10n.t("sidebar.new_chat"))
 
-                HStack(spacing: RitaTokens.Space.sm) {
-                    RitaSymbolIcon("clock.arrow.circlepath", slotSize: RitaTokens.Icon.sm)
-                    Text(L10n.t("sidebar.automation"))
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                }
-                .tag(SidebarSelection.automation)
-
-                HStack(spacing: RitaTokens.Space.sm) {
-                    RitaSymbolIcon("puzzlepiece.extension", slotSize: RitaTokens.Icon.sm)
-                    Text(L10n.t("sidebar.plugins"))
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if !store.pluginConflicts.isEmpty {
-                        Circle()
-                            .fill(RitaPalette.statusWarning)
-                            .frame(width: 6, height: 6)
+                    RitaIconButton("clock.arrow.circlepath", help: L10n.t("sidebar.automation")) {
+                        store.sidebarSelection = .automation
                     }
-                }
-                .tag(SidebarSelection.marketplace)
+                    .background(
+                        store.sidebarSelection == .automation ? Color.primary.opacity(0.09) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .accessibilityLabel(L10n.t("sidebar.automation"))
 
-                // Plugin-registered `sidebar.top` items (like DSH's plugin nav entries)
+                    ZStack(alignment: .topTrailing) {
+                        RitaIconButton("puzzlepiece.extension", help: L10n.t("sidebar.plugins")) {
+                            store.sidebarSelection = .marketplace
+                        }
+                        .background(
+                            store.sidebarSelection == .marketplace ? Color.primary.opacity(0.09) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .accessibilityLabel(L10n.t("sidebar.plugins"))
+                        if !store.pluginConflicts.isEmpty {
+                            Circle()
+                                .fill(RitaPalette.statusWarning)
+                                .frame(width: 5, height: 5)
+                                .offset(x: -2, y: 2)
+                        }
+                    }
+
+                    Spacer()
+
+                    RitaIconButton("folder.badge.plus", help: L10n.t("sidebar.add_workspace")) {
+                        chooseAndAddWorkspace()
+                    }
+                    .accessibilityLabel(L10n.t("sidebar.add_workspace"))
+                }
+                .padding(.vertical, 2)
+
+                // Plugin-registered `sidebar.top` items (folded icon-first when > 3)
                 let pluginItems = store.pluginSidebarItems
                 let visiblePluginItems = showAllPluginTopItems ? pluginItems : Array(pluginItems.prefix(3))
                 ForEach(visiblePluginItems) { item in
@@ -87,69 +89,81 @@ struct SidebarView: View {
                     Button {
                         showAllPluginTopItems.toggle()
                     } label: {
-                        HStack(spacing: RitaTokens.Space.sm) {
-                            RitaSymbolIcon(showAllPluginTopItems ? "chevron.up" : "square.grid.2x2", slotSize: RitaTokens.Icon.sm)
-                            Text(showAllPluginTopItems ? L10n.t("sidebar.collapse") : L10n.t("sidebar.more"))
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                        }
-                        .contentShape(Rectangle())
+                        Image(systemName: showAllPluginTopItems ? "chevron.up" : "ellipsis")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .help(showAllPluginTopItems ? L10n.t("sidebar.collapse") : L10n.t("sidebar.more"))
                 }
             }
 
-            // MARK: - Agents (Collapsible Multi-Chat Standalone Sessions)
+            // MARK: - Agents (Folded by Default, Collapsible Multi-Chat Standalone Sessions)
             Section {
-                ForEach(store.bots) { bot in
-                    agentHeaderRow(bot)
+                if !isAgentsCollapsed {
+                    ForEach(store.bots) { bot in
+                        agentHeaderRow(bot)
 
-                    if store.expandedAgentIDs.contains(bot.id) {
-                        let allDirect = store.directThreads(for: bot)
-                        let isListExpanded = store.expandedAgentThreadListIDs.contains(bot.id)
-                        let visibleDirect = isListExpanded
-                            ? allDirect
-                            : Array(allDirect.prefix(maxVisibleThreadsPerWorkspace))
+                        if store.expandedAgentIDs.contains(bot.id) {
+                            let allDirect = store.directThreads(for: bot)
+                            let isListExpanded = store.expandedAgentThreadListIDs.contains(bot.id)
+                            let visibleDirect = isListExpanded
+                                ? allDirect
+                                : Array(allDirect.prefix(maxVisibleThreadsPerWorkspace))
 
-                        if visibleDirect.isEmpty {
-                            Button {
-                                Task { await store.createDirectThread(for: bot) }
-                            } label: {
-                                Text(L10n.t("sidebar.no_threads"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.leading, 22)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            ForEach(visibleDirect) { thread in
-                                directThreadRow(thread, bot: bot)
-                            }
-
-                            if allDirect.count > maxVisibleThreadsPerWorkspace {
+                            if visibleDirect.isEmpty {
                                 Button {
-                                    store.toggleAgentThreadsListExpanded(id: bot.id)
+                                    Task { await store.createDirectThread(for: bot) }
                                 } label: {
-                                    Text(isListExpanded ? L10n.t("sidebar.collapse") : L10n.t("sidebar.expand"))
-                                        .font(.caption)
+                                    Image(systemName: "plus")
+                                        .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .padding(.leading, 22)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .help(L10n.t("sidebar.new_chat"))
+                            } else {
+                                ForEach(visibleDirect) { thread in
+                                    directThreadRow(thread, bot: bot)
+                                }
+
+                                if allDirect.count > maxVisibleThreadsPerWorkspace {
+                                    Button {
+                                        store.toggleAgentThreadsListExpanded(id: bot.id)
+                                    } label: {
+                                        Image(systemName: isListExpanded ? "chevron.up" : "ellipsis")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .padding(.leading, 22)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(isListExpanded ? L10n.t("sidebar.collapse") : L10n.t("sidebar.expand"))
+                                }
                             }
                         }
                     }
                 }
             } header: {
                 HStack(spacing: 4) {
-                    Text("Agents")
-                        .font(.caption.weight(.medium))
+                    Button {
+                        isAgentsCollapsed.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isAgentsCollapsed ? "chevron.right" : "chevron.down")
+                                .font(.caption2)
+                            Text("Agents")
+                                .font(.caption.weight(.medium))
+                        }
                         .foregroundStyle(.secondary)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                     Spacer()
                     RitaIconButton("plus", help: L10n.t("sidebar.add_custom_agent")) {
                         store.showAPIBotSheet = true

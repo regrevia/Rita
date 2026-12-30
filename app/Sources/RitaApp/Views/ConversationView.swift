@@ -79,16 +79,23 @@ struct ConversationView: View {
                         }
 
                         if store.isStreaming {
-                            HStack(spacing: 8) {
+                            let waiting = store.selectedThreadID.map(store.isWaitingForWorkspace) == true
+                            HStack(spacing: 6) {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text(store.selectedThreadID.map(store.isWaitingForWorkspace) == true
-                                     ? L10n.pick("等待工作区空闲", "Waiting for workspace")
-                                     : L10n.pick("正在回复", "Responding"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                if waiting {
+                                    Image(systemName: "lock.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             .padding(.top, 2)
+                            .help(waiting
+                                  ? L10n.pick("等待工作区空闲", "Waiting for workspace")
+                                  : L10n.pick("正在回复", "Responding"))
+                            .accessibilityLabel(waiting
+                                                ? L10n.pick("等待工作区空闲", "Waiting for workspace")
+                                                : L10n.pick("正在回复", "Responding"))
                         }
 
                         Color.clear.frame(height: 152)
@@ -422,15 +429,21 @@ struct ConversationView: View {
                         Button {
                             showModels = true
                         } label: {
+                            let selectedModel = groupThreadID == nil ? target.flatMap { store.model(threadID: thread.id, botID: $0.id) } : nil
                             HStack(spacing: 4) {
-                                Text(groupThreadID == nil ? (target.flatMap { store.model(threadID: thread.id, botID: $0.id) } ?? label) : label)
-                                    .lineLimit(1)
+                                if let selectedModel {
+                                    Text(selectedModel)
+                                        .lineLimit(1)
+                                } else {
+                                    Image(systemName: "cpu")
+                                        .font(.caption)
+                                }
                                 Image(systemName: "chevron.down").font(.caption2)
                             }
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 8)
-                            .frame(minWidth: 60, minHeight: 28)
+                            .frame(minWidth: 38, minHeight: 28)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -439,6 +452,7 @@ struct ConversationView: View {
                                 .fill(Color.primary.opacity(0.045))
                                 .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75))
                         )
+                        .help(label)
                         .accessibilityLabel(label)
                         .popover(isPresented: $showModels, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
                             ThreadModelPicker(store: store, threadID: thread.id, initial: target, isGroup: groupThreadID != nil)
@@ -466,23 +480,29 @@ struct ConversationView: View {
                         .frame(width: 7, height: 7)
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     ForEach(Array(relay.participants.enumerated()), id: \.element.id) { index, p in
                         if index > 0 {
-                            Text("→")
-                                .font(.caption2)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
                                 .foregroundStyle(.tertiary)
                         }
                         let isActive = (relay.status == .running && relay.activeParticipantKey == p.participantKey)
-                        Text(p.displayName)
-                            .font(.caption.weight(isActive ? .semibold : .regular))
-                            .foregroundStyle(isActive ? .primary : .secondary)
+                        EngineIconView(engine: p.engineID, size: RitaTokens.Icon.sm)
+                            .opacity(isActive || relay.status != .running ? 1.0 : 0.45)
+                            .help(p.displayName)
+                            .accessibilityLabel(p.displayName)
                     }
                 }
 
-                Text(L10n.pick("第 \(relay.currentRound) 轮，共 \(relay.maxRounds) 轮", "Round \(relay.currentRound) of \(relay.maxRounds)"))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.caption2)
+                    Text("\(relay.currentRound)")
+                        .font(.caption.monospacedDigit())
+                }
+                .foregroundStyle(.secondary)
+                .help(L10n.pick("第 \(relay.currentRound) 轮，共 \(relay.maxRounds) 轮", "Round \(relay.currentRound) of \(relay.maxRounds)"))
 
                 Spacer(minLength: 8)
 
@@ -497,11 +517,9 @@ struct ConversationView: View {
                         }
                     }
                     if relay.worktreePath != nil, relay.branchName != nil {
-                        Button(L10n.pick("预检并合回主分支", "Preflight & Merge")) {
+                        RitaIconButton("arrow.triangle.merge", help: L10n.pick("预检并合回主分支", "Preflight & Merge")) {
                             Task { await store.mergeCurrentRelayWorktree() }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
                     }
                 }
             }

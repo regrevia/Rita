@@ -5,7 +5,13 @@ Rita 的自动化入口收敛为一个 `rita` CLI。桌面端只是可选的观�
 ## 最小流程
 
 ```bash
-rita run --config pipeline.json --json
+rita run init                           # 一键生成示例 pipeline.json
+rita run validate --config pipeline.json # 校验配置与权限
+rita run --config pipeline.json --json   # 默认在隔离 Git Worktree 中运行
+rita run status                          # 查看最近运行记录与进度
+rita run resume <run_id> --json          # 从失败/中断步骤断点续跑
+rita run merge <run_id>                  # 冲突预检后安全合回主分支
+rita run cancel <run_id>                 # 取消运行中的管线
 ```
 
 `pipeline.json` 只描述目标、步骤和每一步的模型。模型绑定在步骤上，前一步的结果可通过 `${previous}` 传给下一步。

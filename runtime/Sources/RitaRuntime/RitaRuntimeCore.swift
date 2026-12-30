@@ -67,7 +67,8 @@ public actor RitaRuntimeCore {
     /// P0-1 / R11: Call at app/server startup to recover any stale `status = 'running'` relays from prior crashes.
     @discardableResult
     public func recoverStaleRelays(staleThresholdSeconds: TimeInterval = 120, now: Date = Date()) async throws -> [RelayRunRecord] {
-        try await relayCoordinator.recoverStaleRelays(staleThresholdSeconds: staleThresholdSeconds, now: now)
+        _ = try? await store.recoverStalePipelines()
+        return try await relayCoordinator.recoverStaleRelays(staleThresholdSeconds: staleThresholdSeconds, now: now)
     }
 
     public func latestRelay(threadID: String) async throws -> RelayRunRecord? {

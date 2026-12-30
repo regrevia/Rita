@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-black.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/regrevia/Rita/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-black.svg" alt="Release v0.2.0" /></a>
+  <a href="https://github.com/regrevia/Rita/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/Release-v0.2.1-black.svg" alt="Release v0.2.1" /></a>
   <img src="https://img.shields.io/badge/macOS-15%2B-black.svg" alt="macOS 15+" />
   <img src="https://img.shields.io/badge/Swift-6-black.svg" alt="Swift 6" />
 </p>
@@ -30,7 +30,7 @@ Ask Codex to implement a change and Claude Code to review it in the same convers
 
 **What can you undo?** `rita state undo` reverses eligible workspace metadata changes only. Git checkpoints restore tracked paths from a snapshot and may leave newly created, untracked files in place.
 
-Built on a single-process **Swift 6 runtime + SQLite WAL (15 core tables)**, Rita unifies **Claude Code**, **Codex**, **Antigravity**, **DeepSeek Harness**, **WorkBuddy**, and custom API agents inside a calm **native macOS 15+ SwiftUI app** (with native Liquid Glass on macOS 26/27) plus a **zero-dependency local Web UI** (`rita web`).
+Built on a single-process **Swift 6 runtime + SQLite WAL (16 core tables)**, Rita unifies **Claude Code**, **Codex**, **Antigravity**, **DeepSeek Harness**, **WorkBuddy**, and custom API agents inside a calm **native macOS 15+ SwiftUI app** (with native Liquid Glass on macOS 26/27) plus a **zero-dependency local Web UI** (`rita web`).
 
 ### Why Rita Hits Different
 
@@ -66,7 +66,7 @@ Rita states plainly what the runtime **enforces in code** vs. what is **delegate
 
 ### Quick Start (macOS 15+, Apple Silicon)
 
-Download the build from **[Releases](https://github.com/regrevia/Rita/releases/tag/v0.2.0)** (first launch: Right-click `Rita.app` → Open), or build from source:
+Download the build from **[Releases](https://github.com/regrevia/Rita/releases/tag/v0.2.1)** (first launch: Right-click `Rita.app` → Open), or build from source:
 
 ```bash
 git clone https://github.com/regrevia/Rita.git
@@ -100,7 +100,7 @@ rita web --port 4789 # Launch the zero-dependency local Web frontend
 
 **撤销范围**　`rita state undo` 只撤销支持回退的工作台元数据变更。恢复源码需要 Git 检查点。检查点会恢复快照中已跟踪的路径，新建的未跟踪文件可能仍会保留。
 
-基于单进程 **Swift 6 运行时 + SQLite WAL（15 张核心表）**，Rita 把 **Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness**、**WorkBuddy** 与自定义 API Agent 收拢进一个极速的 **macOS 15+ 原生 SwiftUI 桌面端**（macOS 26/27 自动启用 Liquid Glass），同时附带同源 **零依赖本地 Web 端**（`rita web`）。
+基于单进程 **Swift 6 运行时 + SQLite WAL（16 张核心表）**，Rita 把 **Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness**、**WorkBuddy** 与自定义 API Agent 收拢进一个极速的 **macOS 15+ 原生 SwiftUI 桌面端**（macOS 26/27 自动启用 Liquid Glass），同时附带同源 **零依赖本地 Web 端**（`rita web`）。
 
 ### 为什么 Rita 更好用？
 
@@ -121,13 +121,13 @@ rita web --port 4789 # Launch the zero-dependency local Web frontend
 
 ### 快速开始（macOS 15+，Apple Silicon）
 
-直接前往 **[GitHub Releases](https://github.com/regrevia/Rita/releases/tag/v0.2.0)** 下载安装包（首次打开请右键 `Rita.app` → 打开），或源码一键编译安装：
+直接前往 **[GitHub Releases](https://github.com/regrevia/Rita/releases/tag/v0.2.1)** 下载安装包（首次打开请右键 `Rita.app` → 打开），或源码一键编译安装：
 
 ```bash
 git clone https://github.com/regrevia/Rita.git
 cd Rita
 
-# 运行 UI-Guard 检查与全部 71 项测试（48 项 Runtime，23 项 App）
+# 运行 UI-Guard 检查与全部 74 项测试（51 项 Runtime，23 项 App）
 ./scripts/ui-guard-lint.sh
 swift test
 

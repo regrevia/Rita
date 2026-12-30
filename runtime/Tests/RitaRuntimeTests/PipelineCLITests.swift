@@ -256,4 +256,149 @@ final class PipelineCLITests: XCTestCase {
         XCTAssertTrue(rendered.contains("目标网站：https://staging.example.com"))
         XCTAssertLessThan(rendered.count, 16_200)
     }
+
+    func testPipelineCLICommandParsingCoversSubcommands() throws {
+        XCTAssertEqual(try PipelineCLICommand.parse(arguments: ["init"]), .initSample(outputPath: "pipeline.json"))
+        XCTAssertEqual(try PipelineCLICommand.parse(arguments: ["init", "custom.json"]), .initSample(outputPath: "custom.json"))
+        XCTAssertEqual(try PipelineCLICommand.parse(arguments: ["status", "--json"]), .status(runID: nil, json: true))
+        XCTAssertEqual(try PipelineCLICommand.parse(arguments: ["cancel", "run-1"]), .cancel(runID: "run-1"))
+        XCTAssertEqual(try PipelineCLICommand.parse(arguments: ["resume", "run-1", "--unlimited", "--json"]), .resume(runID: "run-1", unlimited: true, json: true))
+        XCTAssertEqual(try PipelineCLICommand.parse(arguments: ["merge", "run-1", "--json"]), .merge(runID: "run-1", json: true))
+        XCTAssertEqual(
+            try PipelineCLICommand.parse(arguments: ["--config", "p.json", "--in-place"]),
+            .run(configPath: "p.json", unlimited: false, json: false, websiteOverride: nil, inPlaceOverride: true)
+        )
+    }
+
+    func testPipelinePersistsRunMessagesAndResumesFromFailedStep() async throws {
+        let dir = try makeTempDir()
+        let callLog = dir.appendingPathComponent("calls.log")
+        let failOnceFlag = dir.appendingPathComponent("fail-once")
+        try Data("1".utf8).write(to: failOnceFlag)
+
+        let scriptURL = dir.appendingPathComponent("resumable-claude")
+        try writeExecutable(at: scriptURL, script: """
+        #!/bin/sh
+        PROMPT="$2"
+        printf '%s\\n' "$PROMPT" >> "\(callLog.path)"
+        case "$PROMPT" in
+          *"STEP2:"*)
+            if [ -f "\(failOnceFlag.path)" ]; then
+              rm -f "\(failOnceFlag.path)"
+              echo "boom" >&2
+              exit 1
+            fi
+            printf '{"type":"result","result":"resumed:%s"}\\n' "$(printf '%s' "$PROMPT" | tr '\\n' ' ' | sed 's/"/\\\\"/g')"
+            ;;
+          *)
+            printf '{"type":"result","result":"step1-done"}\\n'
+            ;;
+        esac
+        """)
+
+        let core = try makeCore(dir: dir, environment: [
+            "RITA_CLI_CLAUDE_PATH": scriptURL.path,
+            "PATH": "/usr/bin:/bin"
+        ])
+        let config = PipelineConfig(
+            name: "resume-test",
+            workingDirectory: dir.path,
+            isolation: .inPlace,
+            steps: [
+                PipelineStep(id: "s1", engine: .claude, prompt: "STEP1"),
+                PipelineStep(id: "s2", engine: .claude, prompt: "STEP2:${previous}")
+            ]
+        )
+
+        do {
+            _ = try await PipelineRunner.executeWithRecord(core: core, config: config) { _ in }
+            XCTFail("Expected step 2 to fail on first attempt")
+        } catch {}
+
+        let runs = try await core.store.listPipelineRuns(limit: 5)
+        XCTAssertEqual(runs.count, 1)
+        let failed = try XCTUnwrap(runs.first)
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.currentStepIndex, 1)
+        XCTAssertEqual(failed.lastOutput, "step1-done")
+
+        let resumed = try await PipelineRunner.resume(core: core, runID: failed.id) { _ in }
+        XCTAssertEqual(resumed.record.status, .completed)
+        XCTAssertTrue(resumed.finalOutput.contains("step1-done"))
+
+        // Step 1 must NOT have been re-executed on resume (total calls = 3: s1, s2 fail, s2 ok).
+        let calls = try String(contentsOf: callLog, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(calls.count, 3)
+
+        // Messages persisted into the shared thread with real authorKey.
+        let messages = try await core.store.listMessages(threadID: failed.threadID)
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertEqual(messages[0].authorKey, "engine:claude")
+        XCTAssertEqual(messages[1].authorKey, "engine:claude")
+    }
+
+    func testPipelineWorktreeIsolationAndMergeBack() async throws {
+        let dir = try makeTempDir()
+        let repoDir = dir.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+
+        func git(_ args: [String]) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = repoDir
+            try p.run()
+            p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 0, "git \(args.joined(separator: " ")) failed")
+        }
+
+        try git(["init"])
+        try git(["config", "core.hooksPath", "/dev/null"])
+        try git(["config", "user.email", "test@example.com"])
+        try git(["config", "user.name", "Test"])
+        try Data("base\n".utf8).write(to: repoDir.appendingPathComponent("README.md"))
+        try git(["add", "README.md"])
+        try git(["commit", "--no-verify", "-m", "init"])
+
+        let scriptURL = dir.appendingPathComponent("writer-dsh")
+        try writeExecutable(at: scriptURL, script: """
+        #!/bin/sh
+        printf 'from-worktree\\n' > hello.txt
+        git add hello.txt
+        git commit --no-verify -m "add hello" >/dev/null
+        echo "wrote hello.txt"
+        """)
+
+        let core = try makeCore(dir: dir, environment: [
+            "RITA_CLI_DSH_PATH": scriptURL.path,
+            "PATH": "/usr/bin:/bin"
+        ])
+        let config = PipelineConfig(
+            name: "wt-test",
+            workingDirectory: repoDir.path,
+            isolation: .worktree,
+            steps: [
+                PipelineStep(id: "write", engine: .dsh, permission: .edit, prompt: "write file")
+            ]
+        )
+
+        let collector = LockedEvents()
+        let outcome = try await PipelineRunner.executeWithRecord(core: core, config: config) { event in
+            collector.append(event)
+        }
+        XCTAssertEqual(outcome.record.status, .completed)
+        XCTAssertNotNil(outcome.record.worktreePath)
+        XCTAssertTrue(outcome.record.branchName?.hasPrefix("rita/pipeline-") == true)
+        XCTAssertTrue(collector.all.contains { $0.type == "merge_ready" })
+
+        // Main checkout must remain untouched before explicit merge.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("hello.txt").path))
+
+        let merge = try await PipelineRunner.merge(core: core, runID: outcome.record.id)
+        XCTAssertTrue(merge.merged)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("hello.txt").path))
+
+        let afterMerge = try await core.store.getPipelineRun(id: outcome.record.id)
+        XCTAssertNil(afterMerge?.worktreePath)
+    }
 }
