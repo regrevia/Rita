@@ -2668,7 +2668,6 @@ final class AppStore {
         pendingAttachments = []
         errorByThread.removeValue(forKey: threadID)
         lastErrorMessage = nil
-        _ = try? await core.insertMessage(MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: humanPrompt))
 
         if wasRunning {
             streams[threadID]?.task.cancel()

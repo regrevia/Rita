@@ -194,7 +194,7 @@ struct ConversationView: View {
 
             VStack(spacing: 10) {
                 if let relay = store.currentThreadRelay,
-                   relay.status == .running || relay.status == .waitingUser || (relay.status == .done && relay.worktreePath != nil) {
+                   relay.status == .running || isResumable(relay) || (relay.status == .done && relay.worktreePath != nil) {
                     relayStatusStrip(relay)
                 }
 
@@ -653,6 +653,15 @@ struct ConversationView: View {
         return accepted
     }
 
+    private func isResumable(_ relay: RelayRunRecord) -> Bool {
+        relay.status == .waitingUser
+            || (relay.status == .aborted && (
+                relay.stopReason == .staleRecovered
+                || relay.stopReason == .timedOut
+                || relay.stopReason == .engineError
+            ))
+    }
+
     private func relayStatusStrip(_ relay: RelayRunRecord) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -661,7 +670,11 @@ struct ConversationView: View {
                         .controlSize(.mini)
                 } else {
                     Circle()
-                        .fill(relay.status == .done ? RitaPalette.statusReady : RitaPalette.statusWarning)
+                        .fill(
+                            relay.status == .done
+                                ? RitaPalette.statusReady
+                                : (relay.status == .aborted ? RitaPalette.statusError : RitaPalette.statusWarning)
+                        )
                         .frame(width: 7, height: 7)
                 }
 
@@ -687,7 +700,7 @@ struct ConversationView: View {
                         Task { await store.pauseCurrentRelay() }
                     }
                 } else {
-                    if relay.status == .waitingUser {
+                    if isResumable(relay) {
                         RitaIconButton("play.fill", help: L10n.pick("继续接力", "Resume relay")) {
                             Task { await store.resumeCurrentRelay() }
                         }
