@@ -8,6 +8,14 @@ import XCTest
 
 @MainActor
 final class AppStoreHistoryTests: XCTestCase {
+    func testRelayTimeoutKeepsPartialTextButDropsStaleReplies() {
+        let action = RelayNextAction.waitForUser(question: "timeout", stopReason: .timedOut)
+        let partial = AppStore.relayDisplayOutput("", streamed: "partial", stop: .timedOut, action: action)
+        XCTAssertTrue(partial.hasSuffix("\n\npartial"))
+        XCTAssertEqual(AppStore.relayDisplayOutput("", streamed: "  ", stop: .timedOut, action: action), "")
+        XCTAssertEqual(AppStore.relayDisplayOutput("old", streamed: "old", stop: .timedOut, action: .discardStale), "")
+    }
+
     func testRepeatPauseNoticeKeepsLatestAnchor() {
         let text = "↳ 接力已暂停等待你指示：需要确认"
         let first = PrototypeMessage(role: .system, authorName: "Rita", content: text)

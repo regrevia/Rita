@@ -589,6 +589,43 @@ final class PipelineCLITests: XCTestCase {
             currentProgressHash: nil, hasOutput: false) else { return XCTFail("No evidence") }
     }
 
+    func testRelayProgressExtendsOnlyActiveTurnsAndKeepsHardLimit() async throws {
+        let dir = try makeTempDir()
+        let core = try makeCore(dir: dir, environment: [:])
+        let project = try await core.createProject(CreateProjectRequest(name: "Progress", rootPath: dir.path))
+        let plan = RelayIntentPlan(goal: "Review", participants: [RelayParticipant(engineID: .antigravity, role: "分析")])
+        for mode in ["active", "idle", "limit"] {
+            let thread = try await core.createThread(CreateThreadRequest(projectID: project.id, title: mode))
+            let run = try await core.relayCoordinator.beginRelay(threadID: thread.id, projectID: project.id, repoPath: nil, plan: plan)
+            let result = try await core.relayCoordinator.executeSerializedRound(
+                runID: run.id, threadID: thread.id, roundTimeoutSeconds: 0.25
+            ) { _, _, progress in
+                for n in 1...(mode == "limit" ? 14 : 5) {
+                    try await Task.sleep(for: .milliseconds(80))
+                    if mode == "idle" {
+                        progress.record(.phase(.waiting))
+                        progress.record(.phase(.thinking))
+                        progress.record(.text("  "))
+                    } else {
+                        progress.record(n % 2 == 0 ? .phase(.tool) : .text("part"))
+                    }
+                }
+                return "reviewed\n[DONE]"
+            }
+            XCTAssertNil(result.run.roundDeadlineAt)
+            if mode == "active" {
+                XCTAssertEqual(result.run.status, .done)
+                XCTAssertEqual(result.cleanedOutput, "reviewed")
+            } else {
+                guard case .waitForUser(let reason, .timedOut) = result.action else { return XCTFail("Timeout expected") }
+                XCTAssertTrue(reason.contains(mode == "idle" ? "没有新输出" : "时间上限"))
+                XCTAssertEqual(result.run.stopReason, .timedOut)
+                XCTAssertEqual(result.run.status, .waitingUser)
+                XCTAssertEqual(result.cleanedOutput, "")
+            }
+        }
+    }
+
     func testRoundTableDiscussionIntentAutoSelectsReadyEnginesAndPingPongsCleanly() {
         // Unnamed discussion prompt picks first 2 ready engines in order (coordinator first).
         let plan = RelayLifecycle.parseIntent(

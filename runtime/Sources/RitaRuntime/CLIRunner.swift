@@ -500,9 +500,12 @@ public struct CLIRunner: Sendable {
         // agy 1.6 emits event envelopes. Only agent_response contains public deltas.
         if engine == .antigravity, let event = obj["event"] as? String {
             if event == "step_update", let step = obj[event] as? [String: Any],
-               step["step_type"] as? String == "agent_response",
-               let delta = step["text_delta"] as? String, !delta.isEmpty {
-                events.append(.text(delta))
+               let kind = step["step_type"] as? String {
+                if kind == "agent_response", let delta = step["text_delta"] as? String, !delta.isEmpty {
+                    events.append(.text(delta))
+                } else if ["tool_call", "tool_use", "run_command"].contains(kind) {
+                    events.append(.phase(step["state"] as? String == "DONE" ? .waiting : .tool))
+                }
             } else if event == "result", let result = obj[event] as? [String: Any] {
                 if let status = result["status"] as? String, status != "SUCCESS" {
                     events.append(.error("Antigravity did not complete"))

@@ -133,7 +133,7 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
     public var stopReason: RelayStopReason?
     /// Updated at round start and on streaming delta to detect crashed/hung relays (P0-1 / R10 / R11).
     public var heartbeatAt: Date
-    /// Per-round wall-clock deadline (default 180s).
+    /// Hard deadline for the current turn. A shorter idle timeout may fire first.
     public var roundDeadlineAt: Date?
     public let createdAt: Date
     public var updatedAt: Date

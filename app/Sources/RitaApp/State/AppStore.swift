@@ -2847,6 +2847,15 @@ final class AppStore {
         }
     }
 
+    // Never feed interrupted text to the relay state machine as a completed turn.
+    static func relayDisplayOutput(_ cleaned: String, streamed: String, stop: RelayStopReason?, action: RelayNextAction) -> String {
+        guard action != .discardStale else { return "" }
+        guard cleaned.isEmpty, stop == .timedOut, !streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return cleaned
+        }
+        return L10n.pick("> 未完成，回复超时", "> Incomplete response (timed out)") + "\n\n" + streamed
+    }
+
     private func executeRelayLoop(
         initialRun: RelayRunRecord,
         threadID: String,
@@ -2930,10 +2939,9 @@ final class AppStore {
                     let result = try await core.relayCoordinator.executeSerializedRound(
                         runID: activeRunID,
                         threadID: threadID,
-                        roundTimeoutSeconds: 180,
                         messageID: placeholderID,
                         model: roundModel
-                    ) { _, _ in
+                    ) { _, _, progress in
                         let scratch = discussion ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
                         if let scratch { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false) }
                         defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
@@ -2952,6 +2960,7 @@ final class AppStore {
                             if case .error(let message) = event {
                                 throw CLIRunnerError.processFailed(exitCode: 1, stderr: message)
                             }
+                            progress.record(event)
                             if case .text(let chunk) = event {
                                 acc.append(chunk)
                                 let snap = acc
@@ -2965,17 +2974,18 @@ final class AppStore {
                                 }
                             }
                         }
-                        await MainActor.run {
-                            self.streamingBatcher.flush(streamKey)
-                        }
                         return acc
                     }
 
                     currentRun = result.run
+                    self.streamingBatcher.flush(streamKey)
+                    let partial = self.messagesByThread[threadID]?.first { $0.id == placeholderID }?.content ?? ""
+                    let output = Self.relayDisplayOutput(result.cleanedOutput, streamed: partial,
+                                                         stop: result.run.stopReason, action: result.action)
                     let failed = (result.cleanedOutput.isEmpty && (discussion || result.run.stopReason == .needsUser)) || result.run.stopReason == .engineError || result.run.stopReason == .timedOut
                     await MainActor.run {
                         if !Task.isCancelled && result.action != .discardStale { self.activeRelayByThread[threadID] = result.run }
-                        if result.action == .discardStale || result.cleanedOutput.isEmpty {
+                        if output.isEmpty {
                             // P1-1: Remove empty ghost placeholder bubble on stale discard / empty output
                             self.messagesByThread[threadID]?.removeAll(where: { $0.id == placeholderID })
                             if discussion && result.action != .discardStale {
@@ -2985,15 +2995,15 @@ final class AppStore {
                                 ))
                             }
                         } else if let idx = self.messagesByThread[threadID]?.firstIndex(where: { $0.id == placeholderID }) {
-                            self.messagesByThread[threadID]?[idx].content = result.cleanedOutput
+                            self.messagesByThread[threadID]?[idx].content = output
                         }
                     }
-                    if result.action != .discardStale, !result.cleanedOutput.isEmpty {
+                    if !output.isEmpty {
                         _ = try? await core.insertMessage(MessageRecord(
                             id: placeholderID,
                             threadID: threadID,
                             role: .assistant,
-                            content: result.cleanedOutput,
+                            content: output,
                             runID: runRecordID
                         ))
                     }

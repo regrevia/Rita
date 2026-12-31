@@ -1963,6 +1963,8 @@ final class RitaRuntimeTests: XCTestCase {
         for kind in ["user_input", "thinking", "tool_result"] {
             XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"\#(kind)","text_delta":"hidden"}}"#), [])
         }
+        XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"run_command","state":"ACTIVE","text_delta":"hidden"}}"#), [.phase(.tool)])
+        XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"run_command","state":"DONE"}}"#), [.phase(.waiting)])
         let delta = #"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"你好"}}"#
         XCTAssertEqual(parse(delta), [.text("你好")])
         XCTAssertEqual(parse(delta, emitted: true), [.text("你好")])

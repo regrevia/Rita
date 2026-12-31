@@ -1,5 +1,45 @@
 import Foundation
 import RitaProtocol
+import Synchronization
+
+/// A single sleeper per turn. Text deltas only move an in-memory deadline.
+public final class RelayProgress: Sendable {
+    public static let defaultIdleSeconds: TimeInterval = 180
+    static let maximumWindows = 3
+    private let idle: Duration
+    private let limit: ContinuousClock.Instant
+    private let deadline: Mutex<ContinuousClock.Instant>
+
+    init(seconds: TimeInterval) {
+        let start = ContinuousClock.now
+        idle = .seconds(max(0.05, seconds))
+        limit = start + idle * Self.maximumWindows
+        deadline = Mutex(start + idle)
+    }
+
+    public func record(_ event: CLIStreamEvent) {
+        switch event {
+        case .text(let text) where text.contains(where: { !$0.isWhitespace }): break
+        case .phase(.tool): break
+        default: return
+        }
+        deadline.withLock { end in
+            let now = ContinuousClock.now
+            if now < end { end = min(limit, now + idle) }
+        }
+    }
+
+    func waitForTimeout() async throws -> Never {
+        while true {
+            let (end, expired) = deadline.withLock { ($0, ContinuousClock.now >= $0) }
+            if expired {
+                let reason = end == limit ? "已达到本轮时间上限" : "长时间没有新输出或工具活动"
+                throw NSError(domain: "RitaRelay", code: 408, userInfo: [NSLocalizedDescriptionKey: reason])
+            }
+            try await Task.sleep(until: end, clock: .continuous)
+        }
+    }
+}
 
 /// Coordinates Lightweight Relay Workflows across multiple local CLI engines & API Bots:
 /// - Single authoritative state in SQLite (`relay_runs`) with partial unique index (`status = 'running'`)
@@ -96,7 +136,7 @@ public actor RelayCoordinator {
             lastHandoffReason: nil,
             stopReason: nil,
             heartbeatAt: now,
-            roundDeadlineAt: now.addingTimeInterval(180),
+            roundDeadlineAt: now.addingTimeInterval(RelayProgress.defaultIdleSeconds * Double(RelayProgress.maximumWindows)),
             createdAt: now,
             updatedAt: now
         )
@@ -111,11 +151,25 @@ public actor RelayCoordinator {
     public func executeSerializedRound(
         runID: String,
         threadID: String,
-        roundTimeoutSeconds: TimeInterval = 180,
+        roundTimeoutSeconds: TimeInterval = RelayProgress.defaultIdleSeconds,
         messageID: String? = nil,
         model: String? = nil,
         spokenParticipantKeys _: Set<String> = [],
         runner: @escaping @Sendable (RelayRunRecord, RelayParticipant) async throws -> String
+    ) async throws -> (run: RelayRunRecord, cleanedOutput: String, action: RelayNextAction) {
+        try await executeSerializedRound(runID: runID, threadID: threadID, roundTimeoutSeconds: roundTimeoutSeconds,
+                                         messageID: messageID, model: model) { run, participant, _ in
+            try await runner(run, participant)
+        }
+    }
+
+    public func executeSerializedRound(
+        runID: String,
+        threadID: String,
+        roundTimeoutSeconds: TimeInterval = RelayProgress.defaultIdleSeconds,
+        messageID: String? = nil,
+        model: String? = nil,
+        runner: @escaping @Sendable (RelayRunRecord, RelayParticipant, RelayProgress) async throws -> String
     ) async throws -> (run: RelayRunRecord, cleanedOutput: String, action: RelayNextAction) {
         return try await turnSerializer.withLock(key: "relay:\(runID)") { [store, worktreeManager] in
             guard var current = try await store.getActiveRelayRun(threadID: threadID),
@@ -124,25 +178,28 @@ public actor RelayCoordinator {
                 throw NSError(domain: "RitaRelay", code: 409, userInfo: [NSLocalizedDescriptionKey: "接力已结束或被中断"])
             }
 
+            guard roundTimeoutSeconds.isFinite, roundTimeoutSeconds > 0, roundTimeoutSeconds < Double(Int.max / RelayProgress.maximumWindows) else {
+                throw NSError(domain: "RitaRelay", code: 422, userInfo: [NSLocalizedDescriptionKey: "无效的接力超时时间"])
+            }
             let capturedGeneration = current.generation
+            let hardTimeout = max(0.05, roundTimeoutSeconds) * Double(RelayProgress.maximumWindows)
             let roundStart = Date()
             current.heartbeatAt = roundStart
-            current.roundDeadlineAt = roundStart.addingTimeInterval(roundTimeoutSeconds)
+            current.roundDeadlineAt = roundStart.addingTimeInterval(hardTimeout)
             try await store.updateRelayRun(current)
             await self.publishRelayEvent(current)
 
-            // Execute round with wall-clock deadline (R10)
+            let progress = RelayProgress(seconds: roundTimeoutSeconds)
             let runSnapshot = current
             let rawOutput: String
             var missed: String?
             do {
                 rawOutput = try await withThrowingTaskGroup(of: String.self) { group in
                     group.addTask {
-                        try await runner(runSnapshot, participant)
+                        try await runner(runSnapshot, participant, progress)
                     }
                     group.addTask {
-                        try await Task.sleep(nanoseconds: UInt64(max(0.05, roundTimeoutSeconds) * 1_000_000_000))
-                        throw NSError(domain: "RitaRelay", code: 408, userInfo: [NSLocalizedDescriptionKey: "本轮接力超时（超过 \(Int(roundTimeoutSeconds))s）"])
+                        try await progress.waitForTimeout()
                     }
                     guard let first = try await group.next() else {
                         throw NSError(domain: "RitaRelay", code: 500, userInfo: [NSLocalizedDescriptionKey: "接力轮次未返回结果"])
@@ -157,11 +214,15 @@ public actor RelayCoordinator {
                     return (latest, "", .discardStale)
                 }
                 var timedOutRun = latest
-                let isTimeout = (error as NSError).code == 408
+                let isTimeout = (error as NSError).domain == "RitaRelay" && (error as NSError).code == 408
                 if latest.isDiscussion && latest.currentRound < latest.synthesisRound && !Task.isCancelled && !(error is CancellationError) {
                     missed = isTimeout ? "超时" : "未回应"
                     rawOutput = ""
                 } else {
+                    let question = isTimeout
+                        ? "\(participant.displayName) 超时，\(error.localizedDescription)。发送「继续」可重试。"
+                        : error.localizedDescription
+                    timedOutRun.roundDeadlineAt = nil
                     timedOutRun.status = .waitingUser
                     timedOutRun.stopReason = isTimeout ? .timedOut : .engineError
                     timedOutRun.generation += 1
@@ -171,7 +232,7 @@ public actor RelayCoordinator {
                     return (
                         timedOutRun,
                         "",
-                        .waitForUser(question: error.localizedDescription, stopReason: timedOutRun.stopReason ?? .engineError)
+                        .waitForUser(question: question, stopReason: timedOutRun.stopReason ?? .engineError)
                     )
                 }
             }
@@ -215,6 +276,7 @@ public actor RelayCoordinator {
             )
 
             let now = Date()
+            fresh.roundDeadlineAt = nil
             fresh.heartbeatAt = now
             fresh.updatedAt = now
             if let nextHash {
@@ -233,7 +295,7 @@ public actor RelayCoordinator {
                 fresh.activeParticipantKey = nextKey
                 fresh.currentRound = nextRound
                 fresh.lastHandoffReason = reason
-                fresh.roundDeadlineAt = now.addingTimeInterval(roundTimeoutSeconds)
+                fresh.roundDeadlineAt = now.addingTimeInterval(hardTimeout)
                 try await store.updateRelayRun(fresh)
                 await self.publishRelayEvent(fresh)
             case .waitForUser(let question, let stopReason):
@@ -363,7 +425,7 @@ public actor RelayCoordinator {
         latest.activeParticipantKey = nextParticipant?.participantKey ?? latest.participants.first?.participantKey
         latest.generation += 1
         latest.heartbeatAt = Date()
-        latest.roundDeadlineAt = Date().addingTimeInterval(180)
+        latest.roundDeadlineAt = Date().addingTimeInterval(RelayProgress.defaultIdleSeconds * Double(RelayProgress.maximumWindows))
         latest.updatedAt = Date()
         // Notice: `currentRound` is NOT incremented for the human round (R15)!
         try await store.updateRelayRun(latest)
