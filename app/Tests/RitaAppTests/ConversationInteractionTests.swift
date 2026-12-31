@@ -289,6 +289,25 @@ final class ConversationInteractionTests: XCTestCase {
         _ = try await control(.button, label: next + "  " + L10n.pick("运行中", "Running"))
     }
 
+    func testOfficeSpritePalette() throws {
+        let agents = EngineID.allCases.map(\.rawValue)
+        XCTAssertEqual(Set(agents.map { OfficeSprite.colors($0).shell }).count, agents.count)
+        for scheme in [ColorScheme.light, .dark] {
+            var images = Set<Data>()
+            for agent in agents {
+                for status in ["idle", "typing", "waiting"] {
+                    let member = OfficeMember(id: agent, name: agent, agent: agent, thread: nil, status: status, title: "")
+                    let renderer = ImageRenderer(content: OfficeSprite(member: member, frozen: true)
+                        .frame(width: 30, height: 30).environment(\.displayScale, 2).environment(\.colorScheme, scheme))
+                    renderer.scale = 2
+                    let image = try XCTUnwrap(renderer.cgImage)
+                    let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+                    XCTAssertTrue(images.insert(data).inserted, "\(agent) \(status)")
+                }
+            }
+        }
+    }
+
     func testOfficeInteraction() async throws {
         _ = NSApplication.shared
         let store = AppStore()

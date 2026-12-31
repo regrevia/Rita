@@ -557,7 +557,7 @@
       return {
         key: s.key, h, s,
         skin: pick(SKIN, h, 3), hair: pick(HAIR, h, 7), pants: pick(PANTS, h, 13),
-        shirt: pick(SHIRT[s.agent] || SHIRT.claude, h, 11),
+        shirt: s.shirt || pick(SHIRT[s.agent] || SHIRT.claude, h, 11),
         hairStyle: h % 4,
         phase: (h % 1000) / 1000 * Math.PI * 2,
         x: door.x, y: door.y,

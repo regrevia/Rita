@@ -143,40 +143,95 @@ struct AgentOffice: View {
 }
 
 // Small native sprites keep WebKit out of the always-visible sidebar.
-private struct OfficeSprite: View {
+// Each pixel is snapped to the display grid, including at non-default zoom.
+struct OfficeSprite: View {
     let member: OfficeMember
     let frozen: Bool
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var scheme
+
+    static func colors(_ agent: String, dark: Bool = false) -> (shell: UInt32, trim: UInt32) {
+        switch EngineID(rawValue: agent) {
+        case .codex: (0xFAFAFC, 0x464A60)
+        case .claude: (0xEE744B, 0xAE4629)
+        case .antigravity: (0x4989FF, 0x3057BC)
+        case .dsh: dark ? (0x64728B, 0x424E65) : (0x353B4B, 0x171B29)
+        case .workbuddy: (0x04C6A4, 0x008571)
+        case nil: (0x9982EF, 0x5C4B9D)
+        }
+    }
+
     var body: some View {
         TimelineView(.animation(minimumInterval: 0.32, paused: frozen || member.status == "idle")) { tick in
-            Canvas { context, size in
-                let unit = size.width / 16
-                let up = !frozen && Int(tick.date.timeIntervalSinceReferenceDate * 3).isMultiple(of: 2)
-                let shirt: Color = switch member.agent {
-                case "codex": .mint
-                case "claude": .orange
-                case "antigravity": .blue
-                case "workbuddy": .green
-                default: .indigo
+            let up = !frozen && Int(tick.date.timeIntervalSinceReferenceDate * 3).isMultiple(of: 2)
+            let (shell, trim) = Self.colors(member.agent, dark: scheme == .dark)
+            Canvas { [displayScale] context, size in
+                let unit = min(size.width, size.height) * displayScale / 16
+                let white: UInt32 = 0xFAFAFC
+                let ink: UInt32 = 0x232739
+                func block(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ rgb: UInt32) {
+                    func edge(_ n: Int) -> CGFloat { (CGFloat(n) * unit).rounded() / displayScale }
+                    let rect = CGRect(x: edge(x), y: edge(y), width: edge(x + w) - edge(x), height: edge(y + h) - edge(y))
+                    let color = Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double(rgb >> 8 & 255) / 255,
+                                      blue: Double(rgb & 255) / 255)
+                    context.fill(Path(rect), with: .color(color))
                 }
-                func block(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: Color) {
-                    context.fill(Path(CGRect(x: x * unit, y: y * unit, width: w * unit, height: h * unit)), with: .color(color))
+
+                // Boots and jacket.
+                for x in [5, 9] {
+                    block(x, 13, 2, 2, trim)
+                    block(x, 14, 2, 1, ink)
                 }
-                let skin = Color(red: 0.95, green: 0.78, blue: 0.63)
-                block(5, 13, 2, 2, .secondary)
-                block(9, 13, 2, 2, .secondary)
-                block(4, 8, 8, 5, shirt)
-                block(4, 3, 8, 5, skin)
-                block(4, 2, 8, 2, .brown)
-                block(5, 1, 6, 1, .brown)
-                for x: CGFloat in [6, 10] { block(x, 5, 1, 1, .black) }
-                if member.status == "typing" {
-                    block(3, up ? 9 : 10, 2, 2, skin)
-                    block(11, up ? 10 : 9, 2, 2, skin)
-                    block(5, 10, 6, 4, .gray)
-                    block(3, 14, 10, 1, .secondary)
-                } else if member.status == "waiting" {
-                    block(12, 6, 2, 4, shirt)
-                    block(up ? 12 : 13, 4, 2, 2, skin)
+                block(5, 9, 6, 4, trim)
+                block(5, 10, 6, 2, shell)
+                block(7, 10, 2, 1, member.agent == "codex" ? ink : white)
+
+                // Helmet, visor and eyes.
+                block(4, 3, 8, 6, trim)
+                block(3, 4, 10, 4, trim)
+                block(4, 2, 8, 6, shell)
+                block(3, 3, 10, 4, shell)
+                let light = member.agent == "workbuddy" || member.agent == "dsh"
+                block(4, 4, 8, 3, light ? white : ink)
+                for x in [6, 9] { block(x, 5, 1, 1, light ? trim : white) }
+                switch EngineID(rawValue: member.agent) {
+                case .workbuddy:
+                    for x in [4, 10] { block(x, 1, 2, 2, shell) }
+                    block(9, 7, 3, 1, 0x75DA6C)
+                case .claude:
+                    for x in [5, 7, 9] { block(x, 1, 1, 2, shell) }
+                    block(7, 2, 1, 2, white)
+                    block(6, 3, 3, 1, white)
+                case .antigravity:
+                    block(5, 2, 2, 2, 0x44CBA2)
+                    block(7, 1, 2, 2, 0xFFBE47)
+                    block(9, 2, 2, 2, 0xF76A61)
+                case .dsh:
+                    block(8, 1, 3, 1, shell)
+                    block(10, 0, 2, 1, shell)
+                case .codex, nil:
+                    block(7, 1, 2, 2, trim)
+                    for x in [2, 12] { block(x, 4, 2, 3, trim) }
+                }
+
+                let typing = member.status == "typing"
+                for x in [3, 11] {
+                    let raised = member.status == "waiting" && x == 11
+                    let y = typing && up == (x == 3) ? 9 : 10
+                    let arm = typing ? (x == 3 ? 2 : 12) : x
+                    if raised {
+                        block(11, 9, 4, 2, shell)
+                        block(14, 6, 1, 4, trim)
+                        block(14, up ? 3 : 4, 2, 3, shell)
+                    } else {
+                        block(arm, y - 1, 2, 2, shell)
+                        block(arm, y + 1, 2, 1, trim)
+                    }
+                }
+                if typing {
+                    block(4, 10, 8, 4, 0x858EA3)
+                    block(7, 11, 2, 1, white)
+                    block(3, 14, 10, 1, 0x535D73)
                 }
             }
         }
@@ -254,7 +309,8 @@ struct OfficeScene: NSViewRepresentable {
             let data: [[String: Any]] = scene.rows.map { row in
                 let key = keys[row.id] ?? UUID().uuidString
                 keys[row.id] = key
-                return ["key": key, "name": row.name, "agent": row.agent, "status": row.status, "jump": row.thread != nil]
+                return ["key": key, "name": row.name, "agent": row.agent,
+                        "shirt": String(format: "#%06X", OfficeSprite.colors(row.agent).shell), "status": row.status, "jump": row.thread != nil]
             }
             web.callAsyncJavaScript("refresh(rows)", arguments: ["rows": data], in: nil, in: .page, completionHandler: nil)
         }
