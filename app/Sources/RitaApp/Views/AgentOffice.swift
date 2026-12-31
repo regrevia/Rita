@@ -16,7 +16,8 @@ struct OfficeIntervalPicker: View {
 }
 
 struct OfficeMember: Identifiable, Equatable {
-    let id: String
+    let botID: String
+    var id: String { thread.map { botID + ":" + $0 } ?? botID }
     let name: String
     let agent: String
     let thread: String?
@@ -52,40 +53,56 @@ struct AgentOffice: View {
         let bots = store.bots
         var rows: [OfficeMember] = []
         func add(_ bot: RitaBotProfile, _ thread: String?, _ status: String) {
-            rows.append(OfficeMember(id: bot.id + ":" + (thread ?? ""), name: bot.name,
+            rows.append(OfficeMember(botID: bot.id, name: bot.name,
                 agent: bot.engineID?.rawValue ?? "api", thread: thread, status: status,
                 title: thread.flatMap { id in store.threads.first { $0.id == id }?.title } ?? ""))
         }
-        for id in active.keys.sorted() {
-            for bot in bots where active[id]?.contains(bot.id) == true { add(bot, id, "typing") }
-        }
+        let threads = active.keys.sorted()
         for bot in bots {
+            let start = rows.count
+            for id in threads where active[id]?.contains(bot.id) == true {
+                add(bot, id, "typing")
+            }
             if let ids = waiting[bot.id] {
                 for id in ids.sorted() where active[id]?.contains(bot.id) != true { add(bot, id, "waiting") }
             }
-            else if bot.isOnline && !active.values.contains(where: { $0.contains(bot.id) }) {
+            if bot.isOnline && rows.count == start {
                 add(bot, store.directThreads(for: bot).first?.id, "idle")
             }
         }
         return rows
     }
 
+    // One seat per agent in the sidebar. The office retains every session.
+    static func seats(_ rows: [OfficeMember]) -> [OfficeMember] {
+        var seen = Set<String>()
+        return rows.filter { seen.insert($0.botID).inserted }
+    }
+
     var body: some View {
         let rows = Self.members(store, snapshot: snapshot)
+        let seats = Self.seats(rows)
         HStack(spacing: 4 * scale) {
             GeometryReader { bounds in
-                let count = max(1, Int(bounds.size.width / (33 * scale)))
-                HStack(spacing: 3 * scale) {
-                    ForEach(rows.prefix(count)) { row in
+                let available = bounds.size.width / CGFloat(max(1, seats.count))
+                let pitch = min(33 * scale, max(26, available))
+                let strip = HStack(spacing: 0) {
+                    ForEach(seats, id: \.botID) { row in
                         Button { jump(row) } label: {
                             OfficeSprite(member: row, frozen: reduceMotion)
-                                .frame(width: 30 * scale, height: 30 * scale)
+                                .frame(width: pitch - 3, height: pitch - 3)
+                                .frame(width: pitch, height: 32 * scale)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OfficeButtonStyle())
                         .help(row.title.isEmpty ? row.label : row.label + "\n" + row.title)
                         .accessibilityLabel(row.label)
                     }
+                }
+                if available < 26 {
+                    ScrollView(.horizontal) { strip }.scrollIndicators(.hidden)
+                } else {
+                    strip
                 }
             }.frame(height: 32 * scale)
             Button { expanded.toggle() } label: {
@@ -142,6 +159,19 @@ struct AgentOffice: View {
     }
 }
 
+private struct OfficeButtonStyle: ButtonStyle {
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .offset(y: hovered && !configuration.isPressed && !reduceMotion ? -1 : 0)
+            .background(.primary.opacity(configuration.isPressed ? 0.13 : hovered ? 0.07 : 0),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .onHover { hovered = $0 }
+    }
+}
+
 // Small native sprites keep WebKit out of the always-visible sidebar.
 // Each pixel is snapped to the display grid, including at non-default zoom.
 struct OfficeSprite: View {
@@ -169,11 +199,11 @@ struct OfficeSprite: View {
                 let unit = min(size.width, size.height) * displayScale / 16
                 let white: UInt32 = 0xFAFAFC
                 let ink: UInt32 = 0x232739
-                func block(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ rgb: UInt32) {
+                func block(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ rgb: UInt32, opacity: Double = 1) {
                     func edge(_ n: Int) -> CGFloat { (CGFloat(n) * unit).rounded() / displayScale }
                     let rect = CGRect(x: edge(x), y: edge(y), width: edge(x + w) - edge(x), height: edge(y + h) - edge(y))
                     let color = Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double(rgb >> 8 & 255) / 255,
-                                      blue: Double(rgb & 255) / 255)
+                                      blue: Double(rgb & 255) / 255, opacity: opacity)
                     context.fill(Path(rect), with: .color(color))
                 }
 
@@ -190,6 +220,7 @@ struct OfficeSprite: View {
                 block(4, 3, 8, 6, trim)
                 block(3, 4, 10, 4, trim)
                 block(4, 2, 8, 6, shell)
+                block(5, 2, 2, 1, white, opacity: 0.32)
                 block(3, 3, 10, 4, shell)
                 let light = member.agent == "workbuddy" || member.agent == "dsh"
                 block(4, 4, 8, 3, light ? white : ink)
@@ -229,8 +260,10 @@ struct OfficeSprite: View {
                     }
                 }
                 if typing {
-                    block(4, 10, 8, 4, 0x858EA3)
-                    block(7, 11, 2, 1, white)
+                    block(4, 10, 8, 4, 0x454F65)
+                    block(5, 11, 6, 2, 0x202A3C)
+                    block(6, 11, 2, 1, 0x78EBC6)
+                    block(8, 12, up ? 1 : 2, 1, 0x78EBC6)
                     block(3, 14, 10, 1, 0x535D73)
                 }
             }
@@ -253,7 +286,7 @@ struct RoomOffice: View {
             let rows = store.bots.compactMap { bot -> OfficeMember? in
                 guard running.contains(bot.id) || bot.engineID.map(room.contains) == true else { return nil }
                 let waiting = relay?.status == .waitingUser && relay?.stopReason == .needsUser && relay?.activeParticipantKey == bot.id
-                return OfficeMember(id: bot.id, name: bot.name, agent: bot.engineID?.rawValue ?? "api",
+                return OfficeMember(botID: bot.id, name: bot.name, agent: bot.engineID?.rawValue ?? "api",
                     thread: nil, status: running.contains(bot.id) ? "typing" : waiting ? "waiting" : "idle", title: "")
             }
             OfficeScene(rows: rows, threeD: threeD, jump: { _ in })

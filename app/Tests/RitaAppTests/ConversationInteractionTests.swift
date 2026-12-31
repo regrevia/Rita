@@ -289,6 +289,34 @@ final class ConversationInteractionTests: XCTestCase {
         _ = try await control(.button, label: next + "  " + L10n.pick("运行中", "Running"))
     }
 
+    func testOfficeStripKeepsAgentOrder() async throws {
+        let store = AppStore()
+        store.engines = EngineID.allCases.map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
+        let thread = ThreadRecord(projectID: "project", title: "WorkBuddy")
+        store.threads = [thread]
+        let idle = AgentOffice.seats(AgentOffice.members(store, snapshot: [:]))
+        store.typingAgentsByThread[thread.id] = [.workbuddy]
+        let rows = AgentOffice.members(store, snapshot: ["other": ["engine:workbuddy"]])
+        let seats = AgentOffice.seats(rows)
+        XCTAssertEqual(seats.map(\.botID), idle.map(\.botID))
+        XCTAssertEqual(rows.filter { $0.agent == "workbuddy" }.count, 2)
+        XCTAssertEqual(seats.first { $0.agent == "workbuddy" }?.status, "typing")
+
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 212, height: 48),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: AgentOffice(store: store)
+            .environment(\.ritaScale, 1.5).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        let last = try XCTUnwrap(seats.last)
+        XCTAssertEqual(last.agent, "workbuddy")
+        try await press(last.label)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
+    }
+
     func testOfficeSpritePalette() throws {
         let agents = EngineID.allCases.map(\.rawValue)
         XCTAssertEqual(Set(agents.map { OfficeSprite.colors($0).shell }).count, agents.count)
@@ -296,7 +324,7 @@ final class ConversationInteractionTests: XCTestCase {
             var images = Set<Data>()
             for agent in agents {
                 for status in ["idle", "typing", "waiting"] {
-                    let member = OfficeMember(id: agent, name: agent, agent: agent, thread: nil, status: status, title: "")
+                    let member = OfficeMember(botID: agent, name: agent, agent: agent, thread: nil, status: status, title: "")
                     let renderer = ImageRenderer(content: OfficeSprite(member: member, frozen: true)
                         .frame(width: 30, height: 30).environment(\.displayScale, 2).environment(\.colorScheme, scheme))
                     renderer.scale = 2

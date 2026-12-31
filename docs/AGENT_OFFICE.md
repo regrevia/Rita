@@ -1,6 +1,6 @@
 # Agent Office
 
-Settings → Built-in Plugins → Agent Office toggles the native sidebar strip. Click a character to open its session or the building to view the room. Hover for a session title when available. A raised hand marks a pending decision. Reduce Motion keeps the static strip and session list.
+Settings → Built-in Plugins → Agent Office toggles the native sidebar strip. The strip follows the online icon order and shows one character per agent. Click a character to open its active session or the building to see all concurrent sessions. Scroll horizontally if the strip is full. Hover for a session title when available. A raised hand marks a pending decision. Reduce Motion keeps the static strip and session list.
 
 Click the member avatars at the top right of a group chat to see the current room. The expanded activity panel uses the same scene. With Reduce Motion enabled, use the member list for status.
 
