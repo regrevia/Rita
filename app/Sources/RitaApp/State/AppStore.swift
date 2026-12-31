@@ -2066,6 +2066,27 @@ final class AppStore {
         try? await core.finishRun(id: runID, status: .cancelled, exitCode: 130, errorMessage: nil)
     }
 
+    func discussionMembers(_ plan: RelayIntentPlan) -> [RelayParticipant] {
+        plan.participants.filter { member in
+            guard let id = member.engineID,
+                  let path = engines.first(where: { $0.id == id && $0.status == .ready })?.executablePath else { return false }
+            return CLIRunner.supportsDiscussion(id, path: path)
+        }
+    }
+
+    func collaborationRoute(_ text: String, in threadID: String) -> (plan: RelayIntentPlan?, parallel: [EngineID]) {
+        guard !text.isEmpty, !ChatPlugin.matches(text) else { return (nil, []) }
+        let online = orderedOnlineEngines(in: threadID)
+        let room = roomMembers(for: threadID)
+        let direct = threads.first(where: { $0.id == threadID }).map(isDirectBotThread) ?? false
+        let invited = direct ? online : online + room.filter { !online.contains($0) }
+        if let plan = RelayLifecycle.parseIntent(from: text, availableEngines: invited, allowImplicitDiscussion: !direct) {
+            return (plan, [])
+        }
+        guard !online.isEmpty || !RitaRuntimeCore.containsAllMention(in: text) else { return (nil, []) }
+        return (nil, RitaRuntimeCore.parseMentionedEngines(in: text, availableEngines: online))
+    }
+
     func sendMessage() async {
         let rawTrimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!rawTrimmed.isEmpty || !pendingAttachments.isEmpty),
@@ -2086,16 +2107,9 @@ final class AppStore {
             }
         }
 
-        // Check if this message explicitly starts a fresh relay plan (e.g. "@所有人 聊会天..." in an old thread).
-        let availableForRelay = orderedOnlineEngines(in: threadID)
-        let room = roomMembers(for: threadID)
-        let invited = availableForRelay.filter { room.contains($0) } + room.filter { !availableForRelay.contains($0) }
-        let direct = selectedThread.map { isDirectBotThread($0) } ?? false
-        let relayPlan = pluginCommand == nil ? RelayLifecycle.parseIntent(
-            from: rawTrimmed,
-            availableEngines: direct || invited.isEmpty ? availableForRelay : invited,
-            allowImplicitDiscussion: !direct
-        ) : nil
+        let route = collaborationRoute(rawTrimmed, in: threadID)
+        let relayPlan = route.plan
+        let multiMentionedEngines = route.parallel
 
         if !pendingAttachments.isEmpty,
            relayPlan?.mode == .discussion || currentThreadRelay?.status == .running || currentThreadRelay?.status == .waitingUser {
@@ -2129,14 +2143,10 @@ final class AppStore {
 
         let enqueue = streams[threadID] != nil
         guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
-        if pluginCommand == nil, RitaRuntimeCore.containsAllMention(in: rawTrimmed), availableForRelay.isEmpty {
+        if pluginCommand == nil, RitaRuntimeCore.containsAllMention(in: rawTrimmed), orderedOnlineEngines(in: threadID).isEmpty {
             lastErrorMessage = L10n.pick("群内暂无在线成员", "No online members in this chat")
             return
         }
-        let multiMentionedEngines = pluginCommand != nil ? [] : RitaRuntimeCore.parseMentionedEngines(
-            in: rawTrimmed,
-            availableEngines: availableForRelay
-        )
         if enqueue && (relayPlan != nil || multiMentionedEngines.count > 1) {
             lastErrorMessage = L10n.pick("本轮结束后再发起多人任务", "Start group tasks after this turn")
             return
@@ -2145,12 +2155,7 @@ final class AppStore {
         // Natural-language lightweight relay detection (e.g. "开发登录模块，Codex 实现，Claude Code 审阅")
         if var relayPlan {
             if relayPlan.mode == .discussion {
-                let eligible = relayPlan.participants.filter { member in
-                    guard let id = member.engineID,
-                          let engine = engines.first(where: { $0.id == id && $0.status == .ready }),
-                          let path = engine.executablePath else { return false }
-                    return CLIRunner.supportsDiscussion(id, path: path)
-                }
+                let eligible = discussionMembers(relayPlan)
                 let excluded = relayPlan.participants.filter { !eligible.contains($0) }.map(\.displayName).joined(separator: ", ")
                 if eligible.count < 2 {
                     lastErrorMessage = L10n.pick("至少需要两位只读成员。不可用：\(excluded)", "Two read-only agents required. Unavailable: \(excluded)")

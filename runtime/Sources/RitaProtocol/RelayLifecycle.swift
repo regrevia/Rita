@@ -126,7 +126,8 @@ public enum RelayLifecycle {
         // without explicit per-agent role assignments (e.g. "@所有人 聊会天 给一个开发 spec").
         if openFloor || isDiscussion && (!hasPerAgentRoleAssignment || lowered.contains("先讨论")) {
             let chosen: [(EngineID, String?)]
-            if openFloor && matched.count < 2 && availableEngines.count >= 2 {
+            let wholeRoom = openFloor || ["大家", "所有人", "全体", "everyone"].contains { lowered.contains($0) }
+            if allowImplicitDiscussion && wholeRoom && matched.count < 2 && availableEngines.count >= 2 {
                 chosen = availableEngines.map { ($0, nil) }
             } else if matched.count >= 2 {
                 chosen = matched.sorted { $0.range.lowerBound < $1.range.lowerBound }.map { ($0.engine, $0.modelHint) }
@@ -153,10 +154,20 @@ public enum RelayLifecycle {
         guard matched.count >= 2 else { return nil }
         matched.sort { $0.range.lowerBound < $1.range.lowerBound }
 
+        var firstStep: Int?
+        var lastStep: Int?
         var participants: [RelayParticipant] = matched.enumerated().map { index, item in
             // A following name ends the role even when there is no punctuation.
             let end = index + 1 < matched.count ? matched[index + 1].range.lowerBound : lowered.endIndex
             let snippet = lowered[item.range.upperBound..<end].prefix(24).prefix { !"，,。.;；\n".contains($0) }
+            let prefix = lowered[..<item.range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            let action = snippet.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ["先", "先让", "首先由", "first"].contains(where: prefix.hasSuffix) || action.hasPrefix("先") || action.hasSuffix("first") {
+                firstStep = index
+            }
+            if ["最后", "最后让", "最后由", "finally"].contains(where: prefix.hasSuffix) || action.hasPrefix("最后") || action.hasSuffix("last") {
+                lastStep = index
+            }
             let isReview = reviewRoleKeywords.contains(where: { snippet.contains($0) })
             let isImpl = implementRoleKeywords.contains(where: { snippet.contains($0) })
             let isCopywriting = ["写文案", "文案", "文档", "写文档", "翻译", "润色", "copy", "docs", "write", "translate"].contains(where: { snippet.contains($0) })
@@ -166,6 +177,8 @@ public enum RelayLifecycle {
                 roleLabel = "代码审阅与静态检查"
             } else if isImpl {
                 roleLabel = "开发实现"
+            } else if ["测试", "验证", "验收", "test"].contains(where: { snippet.contains($0) }) {
+                roleLabel = "测试验证"
             } else if isCopywriting {
                 roleLabel = "文案与文档"
             } else if isAnalysis {
@@ -184,9 +197,19 @@ public enum RelayLifecycle {
             )
         }
 
-        // Order: if user wrote "Claude Code 审阅，Codex 开发", put the implementer first!
-        if participants.first?.isReadOnlyReviewer == true,
-           let implIdx = participants.firstIndex(where: { !$0.isReadOnlyReviewer }) {
+        // An explicit sequence takes precedence over the default implementation-before-review order.
+        let explicit = ["先", "再", "然后", "接着", "最后", "依次", "交给", "→", "->", "first", "then", "before", "next"]
+            .contains { lowered.contains($0) }
+        if let firstStep, firstStep > 0 {
+            let first = participants.remove(at: firstStep)
+            participants.insert(first, at: 0)
+        }
+        if let lastStep, lastStep != firstStep,
+           let last = participants.firstIndex(where: { $0.engineID == matched[lastStep].engine }) {
+            participants.append(participants.remove(at: last))
+        }
+        if !explicit, firstStep == nil, lastStep == nil, participants.first?.isReadOnlyReviewer == true,
+           let implIdx = participants.firstIndex(where: { $0.allowsEdits == true }) {
             let impl = participants.remove(at: implIdx)
             participants.insert(impl, at: 0)
         }

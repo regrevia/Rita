@@ -1940,6 +1940,19 @@ final class RitaRuntimeTests: XCTestCase {
         try? await core.removeWorktree(repoPath: repoDir.path, worktreePath: worker2.worktreePath, force: true)
     }
 
+    func testNaturalWorkflowSequenceAndWholeRoom() throws {
+        for input in ["Claude 先审阅，Codex 再修复", "先让 Claude 审查，然后交给 Codex 开发", "Claude review then Codex fix", "Codex 再修复，Claude 先审阅", "Codex 最后修复，Claude 审阅"] {
+            let plan = try XCTUnwrap(RelayLifecycle.parseIntent(from: input))
+            XCTAssertEqual(plan.participants.map(\.engineID), [.claude, .codex])
+            XCTAssertTrue(plan.participants[0].isReadOnlyReviewer)
+            XCTAssertEqual(plan.participants[1].allowsEdits, true)
+        }
+        let room = try XCTUnwrap(RelayLifecycle.parseIntent(from: "大家讨论一下发布计划", availableEngines: [.workbuddy, .codex, .claude]))
+        XCTAssertEqual(room.participants.map(\.engineID), [.workbuddy, .codex, .claude])
+        XCTAssertEqual(room.mode, .discussion)
+        XCTAssertEqual(RelayLifecycle.parseIntent(from: "Codex 实现，Claude 测试")?.participants.last?.role, "测试验证")
+    }
+
     func testOrderedRelayPreventsSkippingAndEmptyDelivery() throws {
         let prompt = "antigravity 负责方案设计 codex 实现 claude 审阅"
         let plan = try XCTUnwrap(RelayLifecycle.parseIntent(from: prompt))

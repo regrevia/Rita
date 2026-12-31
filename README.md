@@ -33,7 +33,7 @@
 ### 核心体验
 
 1. **一句话跨 Agent 协作与圆桌讨论（零流程图、零 YAML）**
-   - 直接说人话即可分工：`codex 开发 opus 写文案`、`Codex 实现，Claude Code 审阅`、`你们俩讨论一下架构`。
+   - 在空闲群聊输入 `Claude 先审阅，Codex 再修复`，发送前可看到分工和顺序。输入 `大家讨论一下架构` 可邀请全群，发送时确认只读成员。输入 `@Claude @Codex 各自评价` 可并行回答。
    - 群聊里支持按项目会话勾选参与 Agent，并行 `@` 时谁先吐字谁先出现，底部实时显示正在输入的 Agent；随时可打字插嘴或暂停接管（立即终止真实 OS 子进程）。
    - 工具栏自带**会话 Token 统计饼图**，随时看清各成员消耗占比。
 2. **AI 原生检查器与极客快捷交互**
@@ -88,7 +88,7 @@ Built on a single-process **Swift 6 runtime + SQLite WAL (16 core tables)**, Rit
 ### Highlights
 
 1. **Natural-Language Multi-Agent Workflows & Round-Table Discussions**
-   - Coordinate agents in plain language: *"codex implements, opus writes docs"*, *"Codex builds, Claude Code reviews"*, or *"discuss the architecture together"*.
+   - Preview the order in an idle group chat with `Claude review then Codex fix`. Use `everyone discuss the architecture` for a read-only discussion or `@Claude @Codex compare these options` for parallel replies.
    - Pick participating agents per project thread, stream first-output-first with live typing indicators, inspect live **session token breakdown pie charts**, and interrupt or chime in at any moment (terminating the real OS child process).
 2. **AI-Native Inspector & Fast Geek Ergonomics**
    - Built-in AI browser with **one-click page snapshot to chat**, **DOM text extraction to chat**, and optional local Chrome mirror.

@@ -6,7 +6,7 @@ public struct ChatPlugin: Sendable {
     public let id: String
     let goal: String
 
-    private static func matches(_ text: String) -> Bool {
+    public static func matches(_ text: String) -> Bool {
         text == "/plugin" || (text.hasPrefix("/plugin") && text.dropFirst(7).first?.isWhitespace == true)
     }
 

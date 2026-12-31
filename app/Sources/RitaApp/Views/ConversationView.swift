@@ -216,6 +216,8 @@ struct ConversationView: View {
                 if let relay = store.currentThreadRelay,
                    relay.status == .running || isResumable(relay) {
                     relayStatusStrip(relay)
+                } else if let threadID = groupThreadID, !store.isStreaming {
+                    WorkflowDraft(store: store, threadID: threadID).id(threadID)
                 }
 
                 if let err = store.currentThreadError, !err.isEmpty {
@@ -705,20 +707,9 @@ struct ConversationView: View {
                         .frame(width: 7, height: 7)
                 }
 
-                HStack(spacing: 4) {
-                    ForEach(Array(relay.participants.enumerated()), id: \.element.id) { index, p in
-                        if index > 0 {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        let isActive = (relay.status == .running && relay.activeParticipantKey == p.participantKey)
-                        EngineIconView(engine: p.engineID, size: RitaTokens.Icon.sm)
-                            .opacity(isActive || relay.status != .running ? 1.0 : 0.45)
-                            .help(p.displayName)
-                            .accessibilityLabel(p.displayName)
-                    }
-                }
+                WorkflowSteps(members: relay.participants,
+                              mode: relay.isDiscussion ? (relay.isOpenFloor ? .floor : .discussion) : .relay,
+                              active: relay.status == .running ? relay.activeParticipantKey : nil)
 
                 Spacer(minLength: 8)
 
@@ -998,6 +989,110 @@ private struct ThreadModelPicker: View {
             if !Task.isCancelled {
                 choices = ids
                 loading = false
+            }
+        }
+    }
+}
+
+private struct WorkflowDraft: View {
+    let store: AppStore
+    let threadID: String
+    @State private var settled = ""
+
+    var body: some View {
+        let text = store.composerText
+        VStack(alignment: .leading, spacing: 0) {
+            if !settled.isEmpty, !text.isEmpty {
+                WorkflowPrediction(store: store, threadID: threadID, text: settled)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: text) {
+            if !text.isEmpty { try? await Task.sleep(for: .milliseconds(130)) }
+            if !Task.isCancelled { settled = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+    }
+}
+
+private struct WorkflowPrediction: View {
+    let store: AppStore
+    let threadID: String
+    let text: String
+
+    var body: some View {
+        let route = store.collaborationRoute(text, in: threadID)
+        if let plan = route.plan {
+            if plan.mode == .discussion {
+                let eligible = store.discussionMembers(plan)
+                WorkflowSteps(members: plan.participants,
+                              mode: plan.participants.first?.openFloor == true ? .floor : .discussion,
+                              unavailable: plan.participants.filter { !eligible.contains($0) })
+            } else {
+                let online = store.orderedOnlineEngines(in: threadID)
+                WorkflowSteps(members: plan.participants, mode: .relay,
+                              unavailable: plan.participants.filter { $0.engineID.map(online.contains) != true })
+            }
+        } else if route.parallel.count > 1 {
+            WorkflowSteps(members: route.parallel.map { RelayParticipant(engineID: $0, role: "") }, mode: .parallel)
+        }
+    }
+}
+
+private struct WorkflowSteps: View {
+    enum Mode { case relay, discussion, floor, parallel }
+    let members: [RelayParticipant]
+    let mode: Mode
+    var active: String?
+    var unavailable: [RelayParticipant] = []
+
+    private var title: String {
+        switch mode {
+        case .relay: L10n.pick("接力", "Relay")
+        case .discussion: L10n.pick("圆桌讨论", "Discussion")
+        case .floor: L10n.pick("自由发言", "Open floor")
+        case .parallel: L10n.pick("并行回答", "Parallel replies")
+        }
+    }
+
+    private func step(_ p: RelayParticipant) -> String {
+        switch p.role {
+        case "方案设计": L10n.pick("设计", "Design")
+        case "开发实现": L10n.pick("实现", "Build")
+        case "代码审阅与静态检查": L10n.pick("审阅", "Review")
+        case "测试验证": L10n.pick("验证", "Test")
+        case "文案与文档": L10n.pick("文档", "Docs")
+        case "分析与总结": L10n.pick("分析", "Analysis")
+        default: p.displayName
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row(labels: true).fixedSize()
+            row(labels: false)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    private func row(labels: Bool) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+            ForEach(Array(members.enumerated()), id: \.element.id) { index, p in
+                if index > 0 && mode == .relay {
+                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.tertiary)
+                }
+                let blocked = unavailable.contains(p)
+                let info = [p.displayName, mode == .relay ? step(p) : nil, blocked ? L10n.pick("不可用", "Unavailable") : nil]
+                    .compactMap { $0 }.joined(separator: " ")
+                HStack(spacing: 4) {
+                    EngineIconView(engine: p.engineID, size: RitaTokens.Icon.sm)
+                    if labels && mode == .relay { Text(step(p)) }
+                    if blocked { Image(systemName: "exclamationmark.triangle").foregroundStyle(RitaPalette.statusWarning) }
+                }
+                .opacity(active == nil || active == p.participantKey ? 1 : 0.45)
+                .accessibilityElement(children: .ignore).accessibilityLabel(info).help(info)
             }
         }
     }

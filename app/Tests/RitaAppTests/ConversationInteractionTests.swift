@@ -84,6 +84,50 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(store.currentMessages.last?.content.contains("Build\nShip") == true)
     }
 
+    func testNaturalWorkflowPreviewAndSend() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let core = try RitaRuntimeCore(config: config)
+        let project = try await core.createProject(CreateProjectRequest(name: "Test", rootPath: root.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Chat"))
+        let store = AppStore(runtimeCore: core)
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.threads = [thread]
+        store.selectedThreadID = thread.id
+        store.threadParticipants[thread.id] = ["claude", "codex", "workbuddy"]
+        store.engines = [EngineID.claude, .codex, .workbuddy].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready, executablePath: "/fixture/codebuddy")
+        }
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 520),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        store.composerText = "大家讨论一下"
+        _ = try await control(.staticText, label: L10n.pick("圆桌讨论", "Discussion"))
+        store.composerText = "@Claude @Codex 各自评价"
+        _ = try await control(.staticText, label: L10n.pick("并行回答", "Parallel replies"))
+        store.composerText = "Claude 先审阅，Codex 再修复"
+        _ = try await control(.staticText, label: L10n.pick("接力", "Relay"))
+        let route = store.collaborationRoute(store.composerText, in: thread.id)
+        XCTAssertEqual(route.plan?.participants.map(\.engineID), [.claude, .codex])
+        XCTAssertNil(store.currentThreadRelay)
+        XCTAssertNil(store.collaborationRoute("/plugin demo Claude 审阅 Codex 开发", in: thread.id).plan)
+        XCTAssertNil(store.collaborationRoute("你好", in: thread.id).plan)
+        store.engines.removeAll { $0.id == .claude }
+        store.engines.append(EngineRecord(id: .claude, displayName: "Claude", status: .notInstalled))
+        try await press(L10n.pick("发送", "Send"))
+        for _ in 0..<50 where store.lastErrorMessage == nil { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertTrue(store.lastErrorMessage?.contains("Claude") == true)
+        XCTAssertNil(store.currentThreadRelay)
+    }
+
     func testPluginDeveloperCreatesChecksAndPreviewsProjectSource() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
