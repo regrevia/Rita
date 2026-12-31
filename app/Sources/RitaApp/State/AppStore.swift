@@ -2696,6 +2696,18 @@ final class AppStore {
         }
     }
 
+    func answerDecision(_ relay: RelayRunRecord, answer: String) async {
+        let reply = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = relay.threadID
+        guard !reply.isEmpty, let core = runtimeCore, let current = currentThreadRelay,
+              current.id == relay.id, current.generation == relay.generation,
+              current.status == .waitingUser, streams[id] == nil,
+              preparingTurns.insert(id).inserted else { return }
+        defer { preparingTurns.remove(id) }
+        await interruptAndResumeRelay(humanPrompt: reply, wasRunning: false, threadID: id,
+                                      core: core, clearDraft: false)
+    }
+
     func resumeCurrentRelay() async {
         guard let threadID = selectedThreadID, let core = runtimeCore,
               currentThreadRelay?.canResume == true, streams[threadID] == nil,
@@ -2809,7 +2821,8 @@ final class AppStore {
         humanPrompt: String?,
         wasRunning: Bool,
         threadID: String,
-        core: RitaRuntimeCore
+        core: RitaRuntimeCore,
+        clearDraft: Bool = true
     ) async {
         errorByThread.removeValue(forKey: threadID)
         lastErrorMessage = nil
@@ -2830,7 +2843,7 @@ final class AppStore {
                 messagesByThread[threadID, default: []].append(
                     PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: humanPrompt)
                 )
-                if selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == humanPrompt {
+                if clearDraft, selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == humanPrompt {
                     composerText = ""
                     quotedMessage = nil
                 }

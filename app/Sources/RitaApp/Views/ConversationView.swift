@@ -16,6 +16,7 @@ struct ConversationView: View {
     @State private var showInvitePopover = false
     @State private var showTokenPie = false
     @State private var showModels = false
+    @State private var decisionReply = ""
     @State private var savingMembers = false
     @State private var isLoadingOlderMessages = false
     @State private var isDropTargeted = false
@@ -218,7 +219,7 @@ struct ConversationView: View {
                     exhaustedQuotaBanner(quota)
                 }
 
-                if let query = store.mentionQuery {
+                if pendingQuestion == nil, let query = store.mentionQuery {
                     mentionSuggestionBar(query: query.lowercased())
                 }
 
@@ -448,16 +449,95 @@ struct ConversationView: View {
         }
     }
 
+    struct Decision {
+        let question: String
+        let yes: String
+        let no: String
+
+        init(_ raw: String) {
+            let restricted = ["bypassPermissions", "permissions.allow", "skip-permissions", "跳过权限"].contains {
+                raw.localizedCaseInsensitiveContains($0)
+            }
+            if restricted {
+                question = L10n.pick("保持现有权限，改在聊天里给出结果吗？", "Share the result in chat without changing permissions?")
+                yes = L10n.pick("只在聊天里给出结果，不改权限或文件。", "Reply in chat only. Do not change permissions or files.")
+                no = L10n.pick("不继续这项操作，不改权限或文件。", "Skip this operation. Do not change permissions or files.")
+            } else {
+                question = raw
+                yes = L10n.pick("是", "Yes")
+                no = L10n.pick("否", "No")
+            }
+        }
+    }
+
+    private func decisionRow(_ raw: String, relay: RelayRunRecord) -> some View {
+        let decision = Decision(raw)
+        let placeholder = L10n.pick("输入其他答复", "Type another answer")
+        let submit: () -> Void = {
+            let answer = decisionReply
+            Task { await store.answerDecision(relay, answer: answer) }
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(decision.question)
+                .font(.system(size: 14 * scale, weight: .medium))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(raw)
+            HStack(spacing: 8) {
+                decisionButton("checkmark", label: L10n.pick("同意", "Yes"), answer: decision.yes, relay: relay)
+                decisionButton("xmark", label: L10n.pick("不同意", "No"), answer: decision.no, relay: relay)
+                TextField(placeholder, text: $decisionReply)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13 * scale))
+                    .focused($composerFocused)
+                    .onSubmit(submit)
+                    .padding(.leading, 6)
+                RitaIconButton("return", help: L10n.pick("提交答复", "Submit answer")) { submit() }
+                    .disabled(decisionReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .disabled(store.isSending || store.isStreaming || store.showCommandPalette)
+        }
+        .onChange(of: relay.id) { decisionReply = "" }
+        .onDisappear { decisionReply = "" }
+    }
+
+    private func decisionButton(_ symbol: String, label: String, answer: String, relay: RelayRunRecord) -> some View {
+        Button {
+            Task { await store.answerDecision(relay, answer: answer) }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 13 * scale, weight: .semibold))
+                .frame(width: 30 * scale, height: 30 * scale)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .ritaGlass(in: Circle(), interactive: true)
+        .accessibilityLabel(label)
+        .help(answer)
+    }
+
     private var floatingComposer: some View {
         RitaGlassContainer(spacing: 10) {
+            composerContent
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .ritaGlass(in: RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous), interactive: false, elevated: true)
+            .overlay(
+                RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous)
+                    .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.65) : .clear, lineWidth: 1.5)
+            )
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                pendingQuestion == nil && handleFileDrop(providers)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var composerContent: some View {
+        if let pendingQuestion, let relay = store.currentThreadRelay {
+            decisionRow(pendingQuestion, relay: relay)
+        } else {
             VStack(alignment: .leading, spacing: 10) {
-                if let pendingQuestion {
-                    Text(pendingQuestion)
-                        .font(.body)
-                        .lineLimit(3)
-                        .help(pendingQuestion)
-                        .accessibilityLabel(pendingQuestion)
-                }
                 if let preview = store.queuedPreview, let id = store.selectedThreadID {
                     HStack(spacing: 8) {
                         Image(systemName: "text.append")
@@ -494,7 +574,6 @@ struct ConversationView: View {
                     }
                     .padding(.horizontal, 4)
                 }
-
                 if !store.pendingAttachments.isEmpty {
                     ScrollView(.horizontal) {
                         LazyHStack(spacing: 8) {
@@ -511,7 +590,6 @@ struct ConversationView: View {
                     }
                     .fixedSize(horizontal: false, vertical: true)
                 }
-
                 HStack(alignment: .bottom, spacing: 10) {
                     MentionComposerTextView(
                         text: $store.composerText,
@@ -524,7 +602,6 @@ struct ConversationView: View {
                     )
                     .focused($composerFocused)
                     .disabled(store.showCommandPalette)
-
                     let runningRelay = store.currentThreadRelay?.status == .running
                     if runningRelay || store.isStreaming {
                         let action = runningRelay ? L10n.pick("暂停接力", "Pause relay") : L10n.t("composer.stop")
@@ -548,7 +625,7 @@ struct ConversationView: View {
                     let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && store.pendingAttachments.isEmpty
                     if !runningRelay && store.queuedPreview == nil && (!store.isStreaming || (store.canQueue && !isEmptyInput)) {
-                        if isEmptyInput, let relay = activityRelay, relay.canResume, pendingQuestion == nil {
+                        if isEmptyInput, let relay = activityRelay, relay.canResume {
                             let paused = relay.stopReason == .humanInterrupt
                             let action = paused ? L10n.pick("继续接力", "Resume relay") : L10n.pick("重试当前成员", "Retry current agent")
                             let name = relay.activeParticipant?.displayName ?? ""
@@ -589,7 +666,6 @@ struct ConversationView: View {
                         }
                     }
                 }
-
                 HStack(spacing: 8) {
                     // Attach file / image button
                     Button {
@@ -603,7 +679,6 @@ struct ConversationView: View {
                     .buttonStyle(.plain)
                     .ritaGlassCapsule(interactive: true)
                     .help(L10n.t("composer.attach"))
-
                     // Quick @Mention button (replaces legacy single-chat Agent dropdown)
                     Button {
                         if store.mentionQuery == nil {
@@ -621,7 +696,6 @@ struct ConversationView: View {
                     .ritaGlassCapsule(interactive: true)
                     .accessibilityLabel(L10n.t("composer.mention_help"))
                     .help(L10n.t("composer.mention_help"))
-
                     if let thread = store.selectedThread {
                         let target = store.composerText.contains("@")
                             ? store.resolveMentionTarget(from: store.composerText).bot ?? store.activeBot
@@ -655,19 +729,8 @@ struct ConversationView: View {
                             ThreadModelPicker(store: store, threadID: thread.id, initial: target, isGroup: groupThreadID != nil)
                         }
                     }
-
                     Spacer()
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .ritaGlass(in: RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous), interactive: false, elevated: true)
-            .overlay(
-                RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous)
-                    .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.65) : .clear, lineWidth: 1.5)
-            )
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleFileDrop(providers)
             }
         }
     }

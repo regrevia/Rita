@@ -93,6 +93,14 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(store.currentMessages.last?.content.contains("Build\nShip") == true)
     }
 
+    func testDecisionUsesSafeAlternativeForPermissionBypass() {
+        let decision = ConversationView.Decision("是否以 bypassPermissions 重跑，或将 Write/Edit 加入 permissions.allow？")
+        XCTAssertEqual(decision.question, L10n.pick("保持现有权限，改在聊天里给出结果吗？", "Share the result in chat without changing permissions?"))
+        XCTAssertFalse(decision.yes.contains("bypassPermissions"))
+        XCTAssertNotEqual(decision.yes, decision.no)
+        XCTAssertEqual(ConversationView.Decision("覆盖现有文件吗？").question, "覆盖现有文件吗？")
+    }
+
     func testNaturalWorkflowPreviewAndSend() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -188,13 +196,27 @@ final class ConversationInteractionTests: XCTestCase {
         store.activeRelayByThread[thread.id] = timeout
         try await press(L10n.pick("重试当前成员", "Retry current agent"))
         _ = try await control(.staticText, label: "Which file?")
+        store.composerText = "draft"
+        for (label, reply) in [(L10n.pick("同意", "Yes"), L10n.pick("是", "Yes")),
+                               (L10n.pick("不同意", "No"), L10n.pick("否", "No"))] {
+            try await press(label)
+            for _ in 0..<100 where store.currentThreadRelay?.participants.first?.revisions?.last != reply || store.isStreaming {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            XCTAssertEqual(store.currentThreadRelay?.participants.first?.revisions?.last, reply)
+            XCTAssertEqual(store.currentThreadRelay?.id, run.id)
+        }
         let prompt = "继续，直到达成共识，Codex 开发，Claude 审阅"
-        store.composerText = prompt
-        try await press(L10n.pick("发送", "Send"))
-        for _ in 0..<100 where !store.composerText.isEmpty || store.isStreaming {
+        let placeholder = L10n.pick("输入其他答复", "Type another answer")
+        try await enter(prompt, in: placeholder)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        for _ in 0..<100 where store.currentThreadRelay?.participants.first?.revisions?.last != prompt || store.isStreaming {
             try await Task.sleep(for: .milliseconds(30))
         }
         XCTAssertEqual(store.currentThreadRelay?.id, run.id)
+        XCTAssertEqual(store.composerText, "draft")
+        store.composerText = ""
         XCTAssertEqual(store.currentThreadRelay?.currentRound, run.currentRound)
         XCTAssertEqual(store.currentThreadRelay?.activeParticipantKey, run.activeParticipantKey)
         let args = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
