@@ -21,6 +21,8 @@ with Path(__file__).with_name("calls").open("a") as out:
 if "--resume" in args and "stale" in args:
     sys.exit("session not found")
 result = {"type": "result", "result": "OK"}
+if "Rita static panel" in args[1] and "release list" in args[1]:
+    result["result"] = json.dumps(["Build", "Test", "Ship"])
 if "--resume" not in args:
     result["session_id"] = "fixture-session"
 print(json.dumps(result))
@@ -68,4 +70,16 @@ print(json.dumps(result))
     run(*chat, "-m", "", "empty model", reject=True)
     run(*chat, "-e", "unknown", "bad engine", reject=True)
     assert len(calls()) == 5
+    panel = json.loads(run(*chat, "/plugin release-list release list"))
+    assert panel["stack"]["items"][1]["label"]["text"] == "Test"
+    assert "--resume" not in calls()[-1] and "--tools" in calls()[-1] and "first" not in calls()[-1][1]
+    run("plugins", "preview", "release-list", reject=True)
+    run(*chat, "/plugin release-list duplicate", reject=True)
+    run(*chat, "/plugin ../bad invalid", reject=True)
+    assert len(calls()) == 6
+    run(*chat, "/plugin bad malformed", reject=True)
+    assert not (project / "plugins/bad").exists()
+    run("plugins", "enable", "release-list")
+    assert json.loads(run("plugins", "preview", "release-list")) == panel
+    print("PASS chat plugin creation, isolation, validation, approval and preview")
     print("PASS chat context, model selection, stale recovery and rejected inputs")

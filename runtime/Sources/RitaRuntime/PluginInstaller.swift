@@ -129,7 +129,7 @@ public actor PluginInstaller {
     }
 
     /// Create editable project source. Never replace an existing directory or execute its contents.
-    public static func createProjectPlugin(id: String, projectRoot: String) throws -> URL {
+    public static func createProjectPlugin(id: String, projectRoot: String, panel: UIElementDescriptor? = nil, existing: [DiscoveredPlugin] = []) throws -> URL {
         guard isValidPluginID(id) else { throw PluginInstallerError.invalidPluginID(id) }
         let fm = FileManager.default
         let root = URL(fileURLWithPath: projectRoot).standardizedFileURL.resolvingSymlinksInPath()
@@ -142,6 +142,7 @@ public actor PluginInstaller {
         guard !fm.fileExists(atPath: folder.path) else { throw PluginInstallerError.alreadyExists(folder.path) }
         let manifest = PluginManifest(id: id, name: id, version: "0.1.0", entrypoint: "run.py",
                                       inspectorPanels: [PluginInspectorPanelManifest(id: "preview", title: id)])
+        let result = panel == nil ? #"{"label": {"text": "Hello from \#(id)", "tone": "neutral"}}"# : #"json.load(open("panel.json", encoding="utf-8"))"#
         let script = """
         import json
         import sys
@@ -149,10 +150,10 @@ public actor PluginInstaller {
         request = json.loads(sys.stdin.readline())
         response = {"jsonrpc": "2.0", "id": request["id"]}
         if request["method"] == "ui/renderPanel":
-            response["result"] = {"label": {"text": "Hello from \(id)", "tone": "neutral"}}
+            response["result"] = \(result)
         else:
             response["error"] = {"code": -32601, "message": "Unknown method"}
-        print(json.dumps(response))
+        print(json.dumps(response, ensure_ascii=False, separators=(",", ":")))
 
         """
         let staging = parent.appendingPathComponent(".rita-\(UUID().uuidString)", isDirectory: true)
@@ -160,6 +161,16 @@ public actor PluginInstaller {
         defer { try? fm.removeItem(at: staging) }
         try Data(script.utf8).write(to: staging.appendingPathComponent("run.py"))
         try RitaJSON.makeEncoder(prettyPrinted: true).encode(manifest).write(to: staging.appendingPathComponent("plugin.json"))
+        if let panel {
+            let conflicts = PluginHost.analyzeConflicts(candidate: manifest, candidateDir: staging.path, existing: existing)
+            guard !conflicts.contains(where: { $0.severity == "error" }) else {
+                throw PluginInstallerError.blocked("面板未通过静态检查")
+            }
+            let data = try RitaJSON.makeEncoder().encode(panel)
+            guard data.count <= 60_000 else { throw PluginHostError.panelTooLarge }
+            try data.write(to: staging.appendingPathComponent("panel.json"))
+        }
+        try Task.checkCancellation()
         try fm.moveItem(at: staging, to: folder)
         return folder
     }

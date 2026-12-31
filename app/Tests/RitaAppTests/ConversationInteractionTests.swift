@@ -15,6 +15,9 @@ final class ConversationInteractionTests: XCTestCase {
         let script = """
         #!/bin/sh
         printf '%s\\n' "$@" > "$0.args"
+        case "$2" in
+          *"Rita static panel"*) printf '%s\\n' '{"type":"result","result":"[\\"Build\\",\\"Ship\\"]"}'; exit 0;;
+        esac
         echo '{"type":"result","result":"fixture response","session_id":"fixture"}'
         """
         try script.write(to: engine, atomically: true, encoding: .utf8)
@@ -65,6 +68,20 @@ final class ConversationInteractionTests: XCTestCase {
         let args = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
         XCTAssertTrue(args.hasPrefix("-p\nfixture request\n"))
         XCTAssertTrue(args.contains("--model\nsonnet\n"))
+
+        store.composerText = "/plugin release-list 发布清单"
+        try await press(L10n.pick("发送", "Send"))
+        for _ in 0..<150 where store.discoveredPlugins.isEmpty || store.isStreaming {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let generated = try XCTUnwrap(store.discoveredPlugins.first { $0.id == "release-list" })
+        XCTAssertFalse(generated.enabled)
+        let request = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
+        XCTAssertTrue(request.contains("--model\nsonnet\n"))
+        XCTAssertFalse(request.contains("--resume"))
+        XCTAssertFalse(request.contains("fixture request"))
+        await store.reloadThreadMessages(threadID: id)
+        XCTAssertTrue(store.currentMessages.last?.content.contains("Build\nShip") == true)
     }
 
     func testPluginDeveloperCreatesChecksAndPreviewsProjectSource() async throws {

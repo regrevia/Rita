@@ -45,6 +45,7 @@
 4. **内置可选插件市场（默认关闭，零打扰）**
    - 默认保持极简界面；在设置（`⌘,`）开启**内置插件市场**后，可从 [regrevia/rita-market](https://github.com/regrevia/rita-market) 浏览、安装、一键开关进程外 JSON-RPC 2.0 插件（支持 Python / Node.js / 原生二进制，具备并发钩子与连续异常自动隔离）。
 
+   - 在项目聊天中发送 `/plugin release-list 做一份发布清单`，生成默认停用的静态面板。
    - [开发插件](docs/PLUGIN_DEVELOPMENT.md)可从「插件 → … → 开发者模式」或项目根目录的 `rita plugins init hello-panel` 开始。
    - CLI 支持[插件验收](docs/RITA_CLI_PIPELINE.md#插件验收)。修正交付文件后可单独重跑验收，保留前面各步的模型输出。
 
@@ -96,6 +97,7 @@ Built on a single-process **Swift 6 runtime + SQLite WAL (16 core tables)**, Rit
    - Coding tasks run inside isolated Git worktrees with dirty main-tree refusal, `git merge-tree --write-tree` conflict preflight, and automatic `git merge --abort` rollback.
    - **Undo scope**: `rita state undo` reverses workspace metadata only; source rollback uses Git checkpoints (tracked paths).
 4. **Opt-In Built-In Plugin Market (Off by Default)**
+   - Send `/plugin release-list Make a release checklist` in project chat to generate a static panel. Review it before enabling.
    - [Create a plugin](docs/PLUGIN_DEVELOPMENT.md) with `rita plugins init hello-panel` or open Developer Mode from the Plugins menu to preview native panels.
    - Use a [verification plugin](docs/RITA_CLI_PIPELINE.md#插件验收) to check a pipeline artifact. Fix the file and resume without rerunning completed agents.
    - Clean by default. Enable **Plugin Market** in Settings (`⌘,`) to browse, install, and toggle out-of-process JSON-RPC 2.0 plugins from [regrevia/rita-market](https://github.com/regrevia/rita-market) (Python, Node.js, or native binaries with parallel hooks and 3-strike quarantine).

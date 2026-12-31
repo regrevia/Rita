@@ -127,6 +127,7 @@ struct RitaCLIMain {
             Darwin.exit(1)
         }
 
+        let draft = try ChatPlugin(prompt)
         workdir = URL(fileURLWithPath: (workdir as NSString).expandingTildeInPath).standardizedFileURL.path
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: workdir, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -167,9 +168,10 @@ struct RitaCLIMain {
         }
         let participantKey = "engine:\(engine.rawValue)"
         if model == nil { model = try await core.store.preferredModel(thread: thread, participant: participantKey) }
-        let existingBinding = try await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)?
-            .matching(model: model, directory: workdir)
-        let history = try await core.store.chatHistory(threadID: thread.id)
+        if draft != nil { _ = await core.discoverPlugins(projectRoot: workdir) }
+        let existingBinding = draft == nil ? try await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)?
+            .matching(model: model, directory: workdir) : nil
+        let history = draft == nil ? try await core.store.chatHistory(threadID: thread.id) : []
         let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
         _ = try await core.insertMessage(userMsg)
 
@@ -187,25 +189,31 @@ struct RitaCLIMain {
         var accumulated = ""
         var capturedSessionID: String?
         do {
-            let stream = await core.chatEvents(threadID: thread.id, engine: engine, prompt: prompt,
-                history: history, binding: existingBinding, directory: workdir, model: model,
-                waiting: { waiting in
-                    if waiting { FileHandle.standardError.write(Data("等待工作区空闲…\n".utf8)) }
+            if let draft {
+                let (panel, message) = try await core.draftPlugin(draft, directory: workdir, engine: engine, model: model)
+                accumulated = message
+                print(String(decoding: try RitaJSON.makeEncoder().encode(panel), as: UTF8.self))
+            } else {
+                let stream = await core.chatEvents(threadID: thread.id, engine: engine, prompt: prompt,
+                    history: history, binding: existingBinding, directory: workdir, model: model,
+                    waiting: { waiting in
+                        if waiting { FileHandle.standardError.write(Data("等待工作区空闲…\n".utf8)) }
+                    }
+                )
+                for try await event in stream {
+                    switch event {
+                    case .text(let chunk):
+                        accumulated.append(chunk)
+                        FileHandle.standardOutput.write(Data(chunk.utf8))
+                        fflush(stdout)
+                    case .error(let msg):
+                        throw CLIError(msg)
+                    case .sessionID(let sid):
+                        capturedSessionID = sid
+                    }
                 }
-            )
-            for try await event in stream {
-                switch event {
-                case .text(let chunk):
-                    accumulated.append(chunk)
-                    FileHandle.standardOutput.write(Data(chunk.utf8))
-                    fflush(stdout)
-                case .error(let msg):
-                    throw CLIError(msg)
-                case .sessionID(let sid):
-                    capturedSessionID = sid
-                }
+                print("")
             }
-            print("")
 
             let assistantMsgID = UUID().uuidString
             var persistedAssistantID: String? = nil
@@ -911,6 +919,7 @@ struct RitaCLIMain {
           rita secret delete --ref <name>          删除 Keychain 凭据
           rita plugins list|init|check|preview|install|uninstall|enable|disable
           rita plugins preview <plugin_id> [panel_id]
+          rita chat -e claude "/plugin release-list 发布清单"
                                                    管理本地 JSON-RPC 2.0 插件
           rita state schema|dump|patch|undo        权威工作台状态引擎（乐观锁 + 单事务 + 一键撤回）
           rita worktree list|create|remove         管理按需 Git Worktree 隔离分支

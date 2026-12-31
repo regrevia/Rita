@@ -2075,16 +2075,27 @@ final class AppStore {
         guard preparingTurns.insert(threadID).inserted else { return }
         defer { preparingTurns.remove(threadID) }
 
+        let pluginCommand: ChatPlugin?
+        do { pluginCommand = try ChatPlugin(rawTrimmed) }
+        catch { lastErrorMessage = error.localizedDescription; return }
+        if pluginCommand != nil {
+            guard pendingAttachments.isEmpty, quotedMessage == nil, currentThreadRelay?.status != .running,
+                  currentThreadRelay?.status != .waitingUser else {
+                lastErrorMessage = L10n.pick("请在接力结束后单独发送插件需求", "Send a standalone plugin request after the relay ends.")
+                return
+            }
+        }
+
         // Check if this message explicitly starts a fresh relay plan (e.g. "@所有人 聊会天..." in an old thread).
         let availableForRelay = orderedOnlineEngines(in: threadID)
         let room = roomMembers(for: threadID)
         let invited = availableForRelay.filter { room.contains($0) } + room.filter { !availableForRelay.contains($0) }
         let direct = selectedThread.map { isDirectBotThread($0) } ?? false
-        let relayPlan = RelayLifecycle.parseIntent(
+        let relayPlan = pluginCommand == nil ? RelayLifecycle.parseIntent(
             from: rawTrimmed,
             availableEngines: direct || invited.isEmpty ? availableForRelay : invited,
             allowImplicitDiscussion: !direct
-        )
+        ) : nil
 
         if !pendingAttachments.isEmpty,
            relayPlan?.mode == .discussion || currentThreadRelay?.status == .running || currentThreadRelay?.status == .waitingUser {
@@ -2118,11 +2129,11 @@ final class AppStore {
 
         let enqueue = streams[threadID] != nil
         guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
-        if RitaRuntimeCore.containsAllMention(in: rawTrimmed), availableForRelay.isEmpty {
+        if pluginCommand == nil, RitaRuntimeCore.containsAllMention(in: rawTrimmed), availableForRelay.isEmpty {
             lastErrorMessage = L10n.pick("群内暂无在线成员", "No online members in this chat")
             return
         }
-        let multiMentionedEngines = RitaRuntimeCore.parseMentionedEngines(
+        let multiMentionedEngines = pluginCommand != nil ? [] : RitaRuntimeCore.parseMentionedEngines(
             in: rawTrimmed,
             availableEngines: availableForRelay
         )
@@ -2172,7 +2183,7 @@ final class AppStore {
             return
         }
 
-        let (mentionedBot, trimmed) = resolveMentionTarget(from: rawTrimmed)
+        let (mentionedBot, trimmed) = pluginCommand == nil ? resolveMentionTarget(from: rawTrimmed) : (nil, rawTrimmed)
         if let mentionedBot {
             if let apiID = mentionedBot.apiBotID {
                 activeAPIBotID = apiID
@@ -2215,7 +2226,7 @@ final class AppStore {
         lastErrorMessage = nil
         let send: @MainActor () async -> Bool = { [weak self] in
             guard let self else { return false }
-            return await self.sendSingle(userMsg, threadID: threadID, replyToID: replyToID, basePrompt: basePrompt,
+            return await self.sendSingle(userMsg, threadID: threadID, replyToID: replyToID, basePrompt: basePrompt, draft: pluginCommand,
                                    selectedBot: selectedBot, selectedEngine: selectedEngine, workingDir: workingDir,
                                    chosenModel: chosenModel, needsGitContext: needsGitContext, core: core)
         }
@@ -2228,7 +2239,7 @@ final class AppStore {
     }
 
     private func sendSingle(
-        _ userMsg: PrototypeMessage, threadID: String, replyToID: String?, basePrompt: String,
+        _ userMsg: PrototypeMessage, threadID: String, replyToID: String?, basePrompt: String, draft: ChatPlugin?,
         selectedBot: APIBotRecord?, selectedEngine: EngineID, workingDir: String?,
         chosenModel: String?, needsGitContext: Bool, core: RitaRuntimeCore
     ) async -> Bool {
@@ -2240,7 +2251,7 @@ final class AppStore {
             return false
         }
         let history: [ChatHistoryItem]
-        do { history = try await core.store.chatHistory(threadID: threadID) }
+        do { history = draft == nil ? try await core.store.chatHistory(threadID: threadID) : [] }
         catch { lastErrorMessage = error.localizedDescription; return false }
         let trimmed = userMsg.content
         let targetName = selectedBot?.name ?? selectedEngine.displayName
@@ -2299,6 +2310,20 @@ final class AppStore {
             var capturedSessionID: String?
             do {
                 try Task.checkCancellation()
+                if let draft, let workingDir {
+                    if let wt = thread.worktreePath, !wt.isEmpty, wt != "__direct_bot__", workingDir != wt {
+                        throw PluginInstallerError.blocked("会话工作树不可用")
+                    }
+                    let result = try await core.draftPlugin(draft, directory: workingDir, engine: selectedEngine,
+                                                          bot: selectedBot, model: chosenModel)
+                    self.updateAssistantMessage(threadID: threadID, messageID: assistantMsgID) { $0.content = result.message }
+                    _ = try await core.insertMessage(MessageRecord(id: assistantMsgID, threadID: threadID,
+                        role: .assistant, content: result.message, runID: runID))
+                    try await core.finishRun(id: runID, status: .completed, exitCode: 0, errorMessage: nil)
+                    if self.selectedProject?.rootPath == workingDir { await self.loadPlugins() }
+                    if self.selectedThreadID != threadID { self.unreadThreadIDs.insert(threadID) }
+                    return
+                }
                 let existingBinding = selectedBot == nil ? try await core.getSessionBinding(
                     threadID: threadID, participantKey: participantKey
                 )?.matching(model: chosenModel, directory: workingDir) : nil

@@ -511,6 +511,18 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(redacted, "Request failed for sk-***9988")
     }
 
+    func testPluginDraftOnlyAcceptsExplicitRequestsAndBoundedDisplayText() throws {
+        XCTAssertNil(try ChatPlugin("explain /plugin demo"))
+        XCTAssertNil(try ChatPlugin("/plugins"))
+        XCTAssertThrowsError(try ChatPlugin("/plugin ../demo create"))
+        XCTAssertThrowsError(try ChatPlugin("/plugin demo"))
+        let request = try XCTUnwrap(ChatPlugin("/plugin demo 清单"))
+        XCTAssertEqual(try request.lines("```json\n[\"ok\"]\n```"), ["ok"])
+        for invalid in ["[]", #"[" "]"#, "{}", "[1]", "[\"\(String(repeating: "a", count: 241))\"]"] {
+            XCTAssertThrowsError(try request.lines(invalid))
+        }
+    }
+
     func testPluginDevelopmentSeparatesProjectAndInstalledCopies() async throws {
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
