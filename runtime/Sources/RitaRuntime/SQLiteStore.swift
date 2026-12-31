@@ -2924,7 +2924,12 @@ public actor SQLiteStore {
         systemNotice: String? = nil,
         now: Date = Date()
     ) throws -> RelayRunRecord? {
-        guard var active = try getActiveRelayRun(threadID: threadID) else { return nil }
+        var target = try getActiveRelayRun(threadID: threadID)
+        if target == nil, stopReason == .humanInterrupt,
+           let latest = try getLatestRelayRun(threadID: threadID), latest.canResume {
+            target = latest
+        }
+        guard var active = target else { return nil }
         active.status = .aborted
         active.stopReason = stopReason
         active.generation += 1

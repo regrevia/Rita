@@ -125,42 +125,6 @@ struct ConversationView: View {
                             }
                         }
 
-                        if store.isStreaming || !store.currentTypingEngines.isEmpty {
-                            let waiting = store.selectedThreadID.map(store.isWaitingForWorkspace) == true
-                            let typing = store.currentTypingEngines
-                            HStack(spacing: 6) {
-                                if !typing.isEmpty {
-                                    HStack(spacing: -4 * scale) {
-                                        ForEach(typing) { eng in
-                                            EngineIconView(engine: eng, size: RitaTokens.Icon.xs)
-                                                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                        }
-                                    }
-                                }
-                                ProgressView()
-                                    .controlSize(.mini)
-                                if waiting {
-                                    Image(systemName: "lock.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                if typing.count == 1, let only = typing.first {
-                                    Text(L10n.pick("\(only.displayName) 正在输入…", "\(only.displayName) is typing…"))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else if typing.count > 1 {
-                                    let names = typing.map(\.displayName).joined(separator: L10n.pick("、", ", "))
-                                    Text(L10n.pick("\(names) 共 \(typing.count) 个 Agent 正在输入…", "\(typing.count) agents typing…"))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.top, 2)
-                            .help(waiting
-                                  ? L10n.pick("等待工作区空闲", "Waiting for workspace")
-                                  : L10n.pick("正在回复", "Responding"))
-                        }
-
                         Color.clear
                             .frame(height: 168)
                             .id("bottom-anchor")
@@ -206,17 +170,10 @@ struct ConversationView: View {
                     guard store.searchTargetID == nil, store.isStreaming, newLen > 0 else { return }
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
-                .onChange(of: store.currentTypingEngines.count) { _, newCount in
-                    guard store.searchTargetID == nil, newCount > 0 else { return }
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                }
             }
 
             VStack(spacing: 10) {
-                if let relay = store.currentThreadRelay,
-                   relay.status == .running || isResumable(relay) {
-                    relayStatusStrip(relay)
-                } else if let threadID = groupThreadID, !store.isStreaming {
+                if let threadID = groupThreadID, !store.isStreaming, activityRelay == nil {
                     WorkflowDraft(store: store, threadID: threadID).id(threadID)
                 }
 
@@ -253,6 +210,15 @@ struct ConversationView: View {
             .frame(maxWidth: RitaTokens.Layout.composerMaxWidth)
             .padding(.horizontal, 28)
             .padding(.bottom, 18)
+
+            if let id = store.selectedThreadID,
+               activityRelay != nil || store.isStreaming || !store.currentTypingEngines.isEmpty {
+                AgentActivity(store: store, relay: activityRelay, waiting: store.isWaitingForWorkspace(id))
+                    .id(id)
+                    .padding(.trailing, 16)
+                    .padding(.top, 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
         }
         .toolbar {
             if let threadID = store.selectedThreadID {
@@ -532,27 +498,29 @@ struct ConversationView: View {
                     .focused($composerFocused)
                     .disabled(store.showCommandPalette)
 
-                    if store.isStreaming {
+                    let runningRelay = store.currentThreadRelay?.status == .running
+                    if runningRelay || store.isStreaming {
+                        let action = runningRelay ? L10n.pick("暂停接力", "Pause relay") : L10n.t("composer.stop")
                         Button {
-                            if store.currentThreadRelay?.status == .running {
+                            if runningRelay {
                                 Task { await store.pauseCurrentRelay() }
                             } else {
                                 store.stopStreaming()
                             }
                         } label: {
-                            Image(systemName: "stop.fill")
+                            Image(systemName: runningRelay ? "pause.fill" : "stop.fill")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(RitaPalette.statusError)
+                                .foregroundStyle(runningRelay ? Color.primary : RitaPalette.statusError)
                                 .frame(width: 30, height: 30)
                         }
                         .buttonStyle(.plain)
                         .ritaGlass(in: Circle(), interactive: true)
-                        .accessibilityLabel(L10n.t("composer.stop"))
-                        .help(L10n.t("composer.stop"))
+                        .accessibilityLabel(action)
+                        .help(action)
                     }
                     let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && store.pendingAttachments.isEmpty
-                    if store.queuedPreview == nil && (!store.isStreaming || (store.canQueue && !isEmptyInput)) {
+                    if !runningRelay && store.queuedPreview == nil && (!store.isStreaming || (store.canQueue && !isEmptyInput)) {
                         let action = store.canQueue ? L10n.pick("排到下一条", "Queue next") : L10n.pick("发送", "Send")
                         Button {
                             Task { await store.sendMessage() }
@@ -682,56 +650,10 @@ struct ConversationView: View {
         return accepted
     }
 
-    private func isResumable(_ relay: RelayRunRecord) -> Bool {
-        relay.status == .waitingUser
-            || (relay.status == .aborted && (
-                relay.stopReason == .staleRecovered
-                || relay.stopReason == .timedOut
-                || relay.stopReason == .engineError
-            ))
-    }
-
-    private func relayStatusStrip(_ relay: RelayRunRecord) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                if relay.status == .running {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Circle()
-                        .fill(
-                            relay.status == .done
-                                ? RitaPalette.statusReady
-                                : (relay.status == .aborted ? RitaPalette.statusError : RitaPalette.statusWarning)
-                        )
-                        .frame(width: 7, height: 7)
-                }
-
-                WorkflowSteps(members: relay.participants,
-                              mode: relay.isDiscussion ? (relay.isOpenFloor ? .floor : .discussion) : .relay,
-                              active: relay.status == .running ? relay.activeParticipantKey : nil)
-
-                Spacer(minLength: 8)
-
-                if relay.status == .running {
-                    RitaIconButton("pause.fill", help: L10n.pick("暂停接力", "Pause relay")) {
-                        Task { await store.pauseCurrentRelay() }
-                    }
-                } else {
-                    if isResumable(relay) {
-                        RitaIconButton("play.fill", help: L10n.pick("继续接力", "Resume relay")) {
-                            Task { await store.resumeCurrentRelay() }
-                        }
-                        RitaIconButton("xmark", help: L10n.pick("结束接力", "End relay")) {
-                            Task { await store.dismissCurrentRelay() }
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .ritaGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous), interactive: false, elevated: false)
+    private var activityRelay: RelayRunRecord? {
+        guard let relay = store.currentThreadRelay else { return nil }
+        if relay.status == .running { return relay }
+        return !store.isStreaming && store.currentTypingEngines.isEmpty && relay.canResume ? relay : nil
     }
 
     private func pickAttachments() {
@@ -994,6 +916,92 @@ private struct ThreadModelPicker: View {
     }
 }
 
+private struct AgentActivity: View {
+    let store: AppStore
+    let relay: RelayRunRecord?
+    let waiting: Bool
+    @State private var expanded = false
+
+    private var members: [RelayParticipant] {
+        if let relay { return relay.participants }
+        if !store.currentTypingEngines.isEmpty {
+            return store.currentTypingEngines.map { RelayParticipant(engineID: $0, role: "") }
+        }
+        guard let message = store.currentMessages.last, message.role == .assistant else { return [] }
+        if let engine = message.engineID { return [RelayParticipant(engineID: engine, role: "")] }
+        return [RelayParticipant(apiBotID: message.authorKey ?? message.id, displayName: message.authorName, role: "")]
+    }
+
+    var body: some View {
+        let paused = relay.map { $0.status != .running } ?? false
+        let people = members
+        let active = relay?.activeParticipant.map { [$0] } ?? people
+        let title = L10n.pick("Agent 活动", "Agent activity")
+        let status = paused ? L10n.pick("已暂停", "Paused") :
+            waiting ? L10n.pick("等待工作区", "Waiting for workspace") :
+            active.count > 1 ? L10n.pick("并行回答", "Parallel replies") : L10n.pick("正在回复", "Responding")
+        HStack(spacing: 4) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 7) {
+                    if paused || waiting {
+                        Image(systemName: paused ? "pause.fill" : "lock.fill").foregroundStyle(RitaPalette.statusWarning)
+                    } else {
+                        Circle().fill(RitaPalette.statusReady).frame(width: 6, height: 6)
+                    }
+                    HStack(spacing: -4) {
+                        ForEach(active) { member in
+                            EngineIconView(engine: member.engineID, size: RitaTokens.Icon.sm)
+                        }
+                    }
+                    if !paused, !waiting, let relay, !relay.isDiscussion, let participant = relay.activeParticipant {
+                        Text(WorkflowSteps.step(participant))
+                    } else if active.count == 1 && !paused && !waiting {
+                        Text(active[0].displayName)
+                    } else {
+                        Text(status)
+                    }
+                    Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+                }
+                .lineLimit(1).padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(([status] + active.map(\.displayName)).joined(separator: " "))
+            .help(title)
+            .popover(isPresented: $expanded, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(status).font(.headline)
+                    ForEach(people) { member in
+                        HStack(spacing: 8) {
+                            EngineIconView(engine: member.engineID, size: RitaTokens.Icon.sm)
+                            Text(member.displayName)
+                            Spacer()
+                            if let relay, !relay.isDiscussion, WorkflowSteps.step(member) != member.displayName {
+                                Text(WorkflowSteps.step(member)).foregroundStyle(.secondary)
+                            }
+                            if active.contains(member) && !paused && !waiting {
+                                Circle().fill(RitaPalette.statusReady).frame(width: 6, height: 6)
+                            }
+                        }
+                    }
+                }
+                .frame(width: 240).padding(RitaMetrics.popoverPadding)
+            }
+            if paused {
+                RitaIconButton("play.fill", help: L10n.pick("继续接力", "Resume relay")) {
+                    Task { await store.resumeCurrentRelay() }
+                }
+                RitaIconButton("xmark", help: L10n.pick("结束接力", "End relay")) {
+                    Task { await store.dismissCurrentRelay() }
+                }
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .padding(4)
+        .ritaGlass(in: Capsule(), interactive: false, elevated: true)
+    }
+}
+
 private struct WorkflowDraft: View {
     let store: AppStore
     let threadID: String
@@ -1043,7 +1051,6 @@ private struct WorkflowSteps: View {
     enum Mode { case relay, discussion, floor, parallel }
     let members: [RelayParticipant]
     let mode: Mode
-    var active: String?
     var unavailable: [RelayParticipant] = []
 
     private var title: String {
@@ -1055,7 +1062,7 @@ private struct WorkflowSteps: View {
         }
     }
 
-    private func step(_ p: RelayParticipant) -> String {
+    static func step(_ p: RelayParticipant) -> String {
         switch p.role {
         case "方案设计": L10n.pick("设计", "Design")
         case "开发实现": L10n.pick("实现", "Build")
@@ -1084,14 +1091,13 @@ private struct WorkflowSteps: View {
                     Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.tertiary)
                 }
                 let blocked = unavailable.contains(p)
-                let info = [p.displayName, mode == .relay ? step(p) : nil, blocked ? L10n.pick("不可用", "Unavailable") : nil]
+                let info = [p.displayName, mode == .relay ? Self.step(p) : nil, blocked ? L10n.pick("不可用", "Unavailable") : nil]
                     .compactMap { $0 }.joined(separator: " ")
                 HStack(spacing: 4) {
                     EngineIconView(engine: p.engineID, size: RitaTokens.Icon.sm)
-                    if labels && mode == .relay { Text(step(p)) }
+                    if labels && mode == .relay { Text(Self.step(p)) }
                     if blocked { Image(systemName: "exclamationmark.triangle").foregroundStyle(RitaPalette.statusWarning) }
                 }
-                .opacity(active == nil || active == p.participantKey ? 1 : 0.45)
                 .accessibilityElement(children: .ignore).accessibilityLabel(info).help(info)
             }
         }

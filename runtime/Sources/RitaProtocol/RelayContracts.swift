@@ -202,6 +202,11 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
         return (evidence + (participants.first?.revisions ?? []).map { "用户修订：\($0)" }).joined(separator: "\n")
     }
 
+    public var canResume: Bool {
+        status == .waitingUser || (status == .aborted &&
+            (stopReason == .staleRecovered || stopReason == .timedOut || stopReason == .engineError))
+    }
+
     public var activeParticipant: RelayParticipant? {
         guard let key = activeParticipantKey else { return participants.first }
         return participants.first(where: { $0.participantKey == key })

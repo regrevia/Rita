@@ -126,6 +126,37 @@ final class ConversationInteractionTests: XCTestCase {
         for _ in 0..<50 where store.lastErrorMessage == nil { try await Task.sleep(for: .milliseconds(30)) }
         XCTAssertTrue(store.lastErrorMessage?.contains("Claude") == true)
         XCTAssertNil(store.currentThreadRelay)
+
+        store.composerText = ""
+        store.clearCurrentError()
+        let plan = try XCTUnwrap(route.plan)
+        let run = try await core.relayCoordinator.beginRelay(threadID: thread.id, projectID: project.id,
+            repoPath: nil, plan: plan, createIsolatedWorktree: false)
+        store.activeRelayByThread[thread.id] = run
+        let activity = L10n.pick("Agent 活动", "Agent activity")
+        try await press(activity)
+        _ = try await control(.staticText, label: "Codex")
+        _ = try await control(.staticText, label: L10n.pick("正在回复", "Responding"))
+        try await press(activity)
+        try await waitForDismissal()
+        try await press(L10n.pick("暂停接力", "Pause relay"))
+        _ = try await control(.button, label: L10n.pick("继续接力", "Resume relay"))
+        XCTAssertEqual(store.currentThreadRelay?.status, .waitingUser)
+        let other = ThreadRecord(projectID: project.id, title: "Other")
+        store.threads.append(other)
+        store.selectedThreadID = other.id
+        store.typingAgentsByThread[other.id] = [.codex, .workbuddy]
+        try await press(activity)
+        _ = try await control(.staticText, label: "WorkBuddy")
+        _ = try await control(.staticText, label: L10n.pick("并行回答", "Parallel replies"))
+        try await press(activity)
+        try await waitForDismissal()
+        store.selectedThreadID = thread.id
+        try await press(L10n.pick("结束接力", "End relay"))
+        for _ in 0..<50 where store.currentThreadRelay?.status != .aborted { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertEqual(store.currentThreadRelay?.status, .aborted)
+        let saved = try await core.store.getLatestRelayRun(threadID: thread.id)
+        XCTAssertEqual(saved?.canResume, false)
     }
 
     func testPluginDeveloperCreatesChecksAndPreviewsProjectSource() async throws {

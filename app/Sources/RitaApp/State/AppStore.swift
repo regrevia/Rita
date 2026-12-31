@@ -2126,7 +2126,7 @@ final class AppStore {
                 if let closed = try? await core.relayCoordinator.abortRelay(
                     threadID: threadID,
                     stopReason: .humanInterrupt,
-                    message: nil
+                    message: ""
                 ) {
                     activeRelayByThread[threadID] = closed
                 }
@@ -2692,7 +2692,7 @@ final class AppStore {
         if let aborted = try? await core.relayCoordinator.abortRelay(
             threadID: threadID,
             stopReason: .humanInterrupt,
-            message: nil
+            message: ""
         ) {
             activeRelayByThread[threadID] = aborted
         }
