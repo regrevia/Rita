@@ -467,10 +467,17 @@ struct ConversationView: View {
             Task { await store.answerDecision(relay, answer: answer) }
         }
         return VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: summary ?? raw)
+            let question = Text(verbatim: summary ?? raw)
                 .font(.system(size: 14 * scale, weight: .medium))
                 .help(raw)
                 .fixedSize(horizontal: false, vertical: true)
+            // Keep narrow split-view size probes from turning every word into a required line.
+            ViewThatFits(in: .vertical) {
+                question
+                ScrollView { question }
+            }
+            .frame(maxHeight: 144 * scale)
+            .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 decisionButton("checkmark", label: L10n.pick("同意", "Yes"), answer: yes, relay: relay)
                 decisionButton("xmark", label: L10n.pick("不同意", "No"), answer: L10n.pick("否", "No"), relay: relay)

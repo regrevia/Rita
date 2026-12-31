@@ -8,6 +8,49 @@ import RitaRuntime
 
 @MainActor
 final class ConversationInteractionTests: XCTestCase {
+    func testSidebarStaysInsideWindowWithPendingDecision() async throws {
+        _ = NSApplication.shared
+        let store = AppStore()
+        let project = ProjectRecord(name: "Fixture", rootPath: "/tmp")
+        let thread = ThreadRecord(projectID: project.id, title: "Sample")
+        store.projects = [project]
+        store.threads = [thread]
+        store.selectedProjectID = project.id
+        store.selectedThreadID = thread.id
+        store.sidebarSelection = .thread(thread.id)
+        store.messagesByThread[thread.id] = [PrototypeMessage(role: .assistant, authorName: "Codex",
+            engineID: .codex, content: String(repeating: "## Section\n\n- Item\n\n", count: 80))]
+        store.activeRelayByThread[thread.id] = RelayRunRecord(threadID: thread.id, projectID: project.id,
+            goal: "Review", participants: [], status: .waitingUser,
+            lastHandoffReason: String(repeating: "确认继续执行下一步吗？", count: 9), stopReason: .needsUser)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 800),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "rita.builtin.office")
+        let host = NSHostingView(rootView: MainWorkspaceView(store: store).defaultAppStorage(defaults)
+            .environment(store).environment(\.accessibilityEnabled, true))
+        host.sizingOptions = []
+        window.contentView = host
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        for size in [CGSize(width: 1240, height: 800), CGSize(width: 960, height: 640)] {
+            window.setContentSize(size)
+            try await Task.sleep(for: .milliseconds(300))
+            for label in [AgentOffice.name, L10n.t("quota.title"), L10n.pick("同意", "Yes")] {
+                let button = try await control(.button, label: label)
+                let rect = try XCTUnwrap(button.accessibilityFrame?())
+                XCTAssertTrue(window.frame.contains(rect), "\(label) outside window: \(rect)")
+            }
+            store.activeRelayByThread[thread.id]?.lastHandoffReason = String(repeating: "Review this proposal? ", count: 100)
+        }
+        try await press(AgentOffice.name)
+        _ = try await control(.radioButton, label: "2D")
+    }
+
     func testOfficeIntervalChangeRefreshesExternalRuns() async throws {
         _ = NSApplication.shared
         let suite = UUID().uuidString
