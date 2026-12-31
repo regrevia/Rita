@@ -223,9 +223,8 @@ struct ConversationView: View {
             .padding(.horizontal, 28)
             .padding(.bottom, 18)
 
-            if let id = store.selectedThreadID,
-               activityRelay != nil || store.isStreaming || !store.currentTypingEngines.isEmpty {
-                AgentActivity(store: store, relay: activityRelay, threadID: id)
+            if let id = store.selectedThreadID {
+                AgentActivity(store: store, threadID: id, group: groupThreadID != nil)
                     .id(id)
                     .padding(.trailing, 16)
                     .padding(.top, 10)
@@ -273,10 +272,16 @@ struct ConversationView: View {
             .contentShape(Rectangle())
         }
         .accessibilityLabel(title)
+        .contextMenu {
+            if store.currentThreadRelay?.canResume == true {
+                Button(L10n.pick("继续接力", "Resume relay")) { Task { await store.resumeCurrentRelay() } }
+                Button(L10n.pick("结束接力", "End relay")) { Task { await store.dismissCurrentRelay() } }
+            }
+        }
         .accessibilityValue(names)
         .help(names)
         .popover(isPresented: $showInvitePopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
-            RitaMenuList(width: 220) {
+            RitaMenuList(width: 258 * scale) {
                 HStack {
                     RitaMenuSectionHeader(title)
                     Spacer()
@@ -288,15 +293,13 @@ struct ConversationView: View {
                 }
                 ForEach(EngineID.allCases) { engine in
                     let inRoom = members.contains(engine)
-                    let isReady = store.engines.contains { $0.id == engine && $0.status == .ready }
                     RitaMenuRow(title: engine.displayName, isSelected: inRoom) {
                         editMembers { await store.toggleRoomMember(engine, in: threadID) }
                     } leading: {
-                        ZStack(alignment: .bottomTrailing) {
-                            EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
-                            Circle()
-                                .fill(isReady ? RitaPalette.statusReady : Color.secondary.opacity(0.35))
-                                .frame(width: 5, height: 5)
+                        EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
+                    } trailing: {
+                        if inRoom {
+                            ActivityLabel(running: store.runningMemberIDs.contains("engine:\(engine.rawValue)"))
                         }
                     }
                     .accessibilityAddTraits(inRoom ? .isSelected : [])
@@ -791,6 +794,8 @@ private struct ThreadModelPicker: View {
     let initial: RitaBotProfile?
     let isGroup: Bool
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.ritaScale) private var scale
+    @State private var hovered: String?
     @State private var selectedID = ""
     @State private var choices: [String] = []
     @State private var loading = false
@@ -803,7 +808,7 @@ private struct ThreadModelPicker: View {
     }
 
     private var selectedBot: RitaBotProfile? {
-        targets.first { $0.id == selectedID } ?? initial ?? targets.first
+        isGroup ? targets.first { $0.id == selectedID } : initial
     }
 
     private func value(for bot: RitaBotProfile) -> String {
@@ -815,85 +820,126 @@ private struct ThreadModelPicker: View {
         drafts[bot.id] = model == (store.modelOverride(threadID: threadID, botID: bot.id) ?? "") ? nil : model
     }
 
-    private func modelRow(_ id: String, title: String, bot: RitaBotProfile) -> some View {
-        Button { choose(id, for: bot) } label: {
-            HStack(spacing: 6) {
-                Text(title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                Image(systemName: "checkmark").opacity(value(for: bot) == id ? 1 : 0)
-            }
-            .padding(.horizontal, 6).padding(.vertical, 6)
-            .contentShape(Rectangle())
+    private func row(_ key: String, selected: Bool = false, action: @escaping () -> Void,
+                     @ViewBuilder content: () -> some View) -> some View {
+        Button(action: action) {
+            HStack(spacing: 9) { content() }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5 * scale)
+                .frame(maxWidth: .infinity, minHeight: 32 * scale, alignment: .leading)
+                .background(Color.primary.opacity(hovered == key ? 0.09 : selected ? 0.055 : 0),
+                            in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(value(for: bot) == id ? .isSelected : [])
+        .onHover { inside in
+            if inside { hovered = key } else if hovered == key { hovered = nil }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func modelRow(_ id: String, bot: RitaBotProfile) -> some View {
+        let selected = value(for: bot) == id
+        let title = id.isEmpty ? L10n.pick("默认模型", "Default model") : id
+        return row(id, selected: selected, action: { choose(id, for: bot) }) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fontWeight(selected ? .medium : .regular)
+                if id.isEmpty, let inherited = store.inheritedModel(threadID: threadID, botID: bot.id) {
+                    Text(inherited).foregroundStyle(.secondary).font(.system(size: 11 * scale))
+                }
+            }
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if selected { Image(systemName: "checkmark").font(.system(size: 11 * scale, weight: .semibold)) }
+        }
+        .accessibilityLabel(title)
+    }
+
+    private func menuList(@ViewBuilder content: () -> some View) -> some View {
+        let rows = VStack(spacing: 2, content: content)
+        return ViewThatFits(in: .vertical) {
+            rows.fixedSize(horizontal: false, vertical: true)
+            ScrollView { rows }
+        }
+        .frame(maxHeight: 226 * scale)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func memberRow(_ bot: RitaBotProfile) -> some View {
+        let value = value(for: bot)
+        let inherited = store.inheritedModel(threadID: threadID, botID: bot.id)
+        let model = bot.engineID == .dsh ? L10n.pick("本机默认", "Local default")
+            : value.isEmpty ? inherited ?? L10n.pick("默认", "Default") : value
+        return row(bot.id, action: { selectedID = bot.id }) {
+            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.md)
+            Text(bot.name).lineLimit(1).layoutPriority(1)
+            Spacer(minLength: 0)
+            Text(model).font(.system(size: 11 * scale)).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle).monospacedDigit()
+            if drafts[bot.id] != nil {
+                Circle().fill(.secondary).frame(width: 5, height: 5)
+            }
+            Image(systemName: "chevron.right").font(.system(size: 10 * scale)).foregroundStyle(.tertiary)
+        }
+        .accessibilityLabel(bot.name)
+        .accessibilityValue(model)
+        .help(bot.name + "  " + model)
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                if isGroup {
-                    ScrollView {
-                        VStack(spacing: 2) {
-                            ForEach(targets) { bot in
-                                Button { selectedID = bot.id } label: {
-                                    HStack(spacing: 7) {
-                                        EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
-                                        Text(bot.name).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                                        Spacer(minLength: 0)
-                                        if drafts[bot.id] != nil {
-                                            Circle().fill(.secondary).frame(width: 5, height: 5)
-                                        }
-                                    }
-                                    .padding(7)
-                                    .background(bot.id == selectedBot?.id ? Color.accentColor.opacity(0.13) : Color.clear,
-                                                in: RoundedRectangle(cornerRadius: 7))
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(bot.id == selectedBot?.id ? .isSelected : [])
-                            }
-                        }
-                    }
-                    .frame(width: 176)
-                    Divider()
-                }
-
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
                 if let bot = selectedBot {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if bot.engineID == .dsh {
-                            Text(L10n.pick("使用本机 DSH 默认模型", "Uses the local DSH default"))
-                                .foregroundStyle(.secondary).padding(6)
-                        } else {
-                            ScrollView {
-                                VStack(spacing: 0) {
-                                    modelRow("", title: store.inheritedModel(threadID: threadID, botID: bot.id)
-                                             .map { L10n.pick("默认（\($0)）", "Default (\($0))") }
-                                             ?? L10n.pick("默认模型", "Default model"), bot: bot)
-                                    ForEach(choices, id: \.self) { id in
-                                        modelRow(id, title: id, bot: bot)
-                                    }
-                                    if loading { ProgressView().controlSize(.small) }
-                                }
-                            }
-                            .id(bot.id)
-                            TextField(L10n.pick("自定义模型 ID", "Custom model ID"), text: Binding(
-                                get: { value(for: bot) },
-                                set: { choose($0, for: bot) }
-                            ))
-                            .textFieldStyle(.roundedBorder)
+                    if isGroup {
+                        RitaIconButton("chevron.left", help: L10n.pick("返回成员", "Back to members")) {
+                            selectedID = ""
                         }
                     }
-                    .frame(width: 254, alignment: .leading)
+                    EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+                    Text(bot.name).lineLimit(1)
+                } else {
+                    Text(L10n.pick("会话模型", "Chat models"))
+                }
+                Spacer()
+                if loading { ProgressView().controlSize(.small) }
+            }
+            .fontWeight(.semibold)
+            .padding(.horizontal, 8)
+            .frame(height: 26 * scale)
+
+            if let bot = selectedBot {
+                if bot.engineID == .dsh {
+                    Text(L10n.pick("使用本机 DSH 默认模型", "Uses the local DSH default"))
+                        .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(9)
+                } else {
+                    menuList {
+                        modelRow("", bot: bot)
+                        ForEach(choices, id: \.self) { id in modelRow(id, bot: bot) }
+                    }
+                    .id(bot.id)
+                    HStack(spacing: 8) {
+                        Image(systemName: "pencil").foregroundStyle(.secondary)
+                        TextField(L10n.pick("自定义模型 ID", "Custom model ID"), text: Binding(
+                            get: { value(for: bot) },
+                            set: { choose($0, for: bot) }
+                        ))
+                        .textFieldStyle(.plain)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 32 * scale)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+                }
+            } else {
+                menuList {
+                    ForEach(targets) { memberRow($0) }
                 }
             }
-            .frame(height: 202, alignment: .top)
-            Divider()
+            Divider().opacity(0.55)
             HStack {
-                Text(L10n.pick("仅当前会话", "This chat only")).foregroundStyle(.secondary)
-                Spacer()
                 Button(L10n.pick("取消", "Cancel")) { dismiss() }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
                     .keyboardShortcut(.cancelAction)
+                Spacer()
                 Button(L10n.pick("保存", "Save")) {
                     saving = true
                     Task {
@@ -903,22 +949,24 @@ private struct ThreadModelPicker: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(saving || drafts.isEmpty || selectedBot == nil)
+                .disabled(saving || drafts.isEmpty)
             }
+            .padding(.horizontal, 8)
             if failed {
                 Text(L10n.pick("保存失败，请检查模型 ID 和写入权限", "Check the model ID and write access"))
-                    .font(.caption).foregroundStyle(RitaPalette.statusError)
+                    .font(.system(size: 11 * scale)).foregroundStyle(RitaPalette.statusError)
             }
         }
         .disabled(saving)
-        .font(.callout.monospacedDigit())
-        .frame(width: isGroup ? 451 : 254)
-        .padding(RitaMetrics.popoverPadding)
+        .font(.system(size: 12 * scale).monospacedDigit())
+        .frame(width: 306 * scale)
+        .padding(10)
         .task(id: selectedBot?.id) {
-            guard let bot = selectedBot else { return }
-            failed = false
+            hovered = nil
             choices = []
-            loading = bot.engineID != .dsh
+            loading = false
+            guard let bot = selectedBot, bot.engineID != .dsh else { return }
+            loading = true
             let ids = await store.modelChoices(for: bot)
             if !Task.isCancelled {
                 choices = ids
@@ -928,127 +976,75 @@ private struct ThreadModelPicker: View {
     }
 }
 
-private struct AgentActivity: View {
-    let store: AppStore
-    let relay: RelayRunRecord?
-    let threadID: String
-    @State private var expanded = false
-
-    private var members: [RelayParticipant] {
-        if let relay { return relay.participants }
-        if !store.currentTypingEngines.isEmpty {
-            return store.currentTypingEngines.map { RelayParticipant(engineID: $0, role: "") }
-        }
-        guard let message = store.currentMessages.last, message.role == .assistant else { return [] }
-        if let engine = message.engineID { return [RelayParticipant(engineID: engine, role: "")] }
-        return [RelayParticipant(apiBotID: message.authorKey.map { String($0.dropFirst(4)) } ?? message.id, displayName: message.authorName, role: "")]
-    }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var paused: Bool { relay.map { $0.status != .running } ?? false }
-
-    private func state(_ member: RelayParticipant) -> (String, String, Color) {
-        if let relay, member.participantKey != relay.activeParticipantKey {
-            if member.turns?.last?.failure != nil {
-                return ("exclamationmark.circle", L10n.pick("未回应", "No response"), RitaPalette.statusError)
-            }
-            if member.turns?.isEmpty == false {
-                return ("checkmark", L10n.pick("已发言", "Spoke"), .secondary)
-            }
-            if !relay.isDiscussion, let current = relay.activeParticipant,
-               let index = relay.participants.firstIndex(of: current),
-               relay.participants.prefix(index).contains(member) {
-                return ("checkmark", L10n.pick("已完成", "Completed"), .secondary)
-            }
-            return ("clock", L10n.pick("待接手", "Queued"), .secondary)
-        }
-        if paused {
-            switch relay?.stopReason {
-            case .engineError: return ("exclamationmark.circle", L10n.pick("执行失败", "Failed"), RitaPalette.statusError)
-            case .timedOut: return ("clock", L10n.pick("已超时", "Timed out"), RitaPalette.statusError)
-            case .needsUser: return ("person", L10n.pick("待确认", "Needs input"), RitaPalette.statusWarning)
-            default: return ("pause.fill", L10n.pick("已暂停", "Paused"), RitaPalette.statusWarning)
-            }
-        }
-        if store.isWaitingForWorkspace(threadID, member: member.participantKey) { return ("lock", L10n.pick("等待工作区", "Workspace busy"), RitaPalette.statusWarning) }
-        if store.agentPhases[threadID]?[member.participantKey] == .thinking {
-            return ("", L10n.pick("思考中", "Thinking"), .primary)
-        }
-        return ("", L10n.pick("处理中", "Working"), .primary)
-    }
+private struct ActivityLabel: View {
+    @Environment(\.ritaScale) private var scale
+    let running: Bool
 
     var body: some View {
-        let people = members
-        let active = relay?.activeParticipant.map { [$0] } ?? people
-        let title = L10n.pick("Agent 活动", "Agent activity")
-        let summary = active.count > 1 ? L10n.pick("并行回答", "Parallel replies") : active.first.map { state($0).1 } ?? title
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 4) {
+        HStack(spacing: 5) {
+            Circle().fill(running ? RitaPalette.statusReady : Color.secondary.opacity(0.35))
+                .frame(width: 6 * scale, height: 6 * scale)
+            Text(running ? L10n.pick("运行中", "Running") : L10n.pick("空闲中", "Idle"))
+                .foregroundStyle(running ? Color.primary : .secondary)
+        }
+        .font(.system(size: 11 * scale))
+        .fixedSize()
+    }
+}
+
+private struct AgentActivity: View {
+    let store: AppStore
+    let threadID: String
+    let group: Bool
+    @Environment(\.ritaScale) private var scale
+    @State private var expanded = false
+
+    var body: some View {
+        let running = store.runningMemberIDs
+        if expanded || !running.isEmpty {
+            let room = group ? store.roomMembers(for: threadID) : []
+            let members = store.bots.filter { running.contains($0.id) || $0.engineID.map(room.contains) == true }
+            let active = members.filter { running.contains($0.id) }
+            let title = L10n.pick("Agent 活动", "Agent activity")
+            VStack(spacing: 0) {
                 Button { expanded.toggle() } label: {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         if expanded {
-                            Text(relay?.goal ?? (people.count > 1 ? summary : title))
-                                .font(.callout.weight(.medium))
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(title).font(.system(size: 12 * scale, weight: .semibold))
+                            Spacer()
                         } else {
                             HStack(spacing: -4) {
-                                ForEach(active) { EngineIconView(engine: $0.engineID, size: RitaTokens.Icon.sm) }
+                                ForEach(active) { bot in
+                                    EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+                                }
                             }
-                            Text(summary).foregroundStyle(active.count == 1 ? state(active[0]).2 : Color.primary)
+                            ActivityLabel(running: true)
                         }
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2).foregroundStyle(.secondary)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                     }
-                    .lineLimit(1).padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+                    .frame(height: 28 * scale).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(title)
-                .accessibilityValue(([summary] + active.map(\.displayName)).joined(separator: " "))
-                .help(title)
-                if paused {
-                    RitaIconButton("play.fill", help: L10n.pick("继续接力", "Resume relay")) {
-                        Task { await store.resumeCurrentRelay() }
-                    }
-                    RitaIconButton("xmark", help: L10n.pick("结束接力", "End relay")) {
-                        Task { await store.dismissCurrentRelay() }
-                    }
-                }
-            }
-            if expanded {
-                VStack(alignment: .leading, spacing: 11) {
-                    ForEach(people) { member in
-                        let (icon, label, color) = state(member)
-                        let current = active.contains { $0.participantKey == member.participantKey }
-                        HStack(spacing: 7) {
-                            EngineIconView(engine: member.engineID, size: RitaTokens.Icon.sm)
-                            Text(member.displayName).lineLimit(1).truncationMode(.tail)
-                            if current && relay?.isDiscussion == false && WorkflowSteps.step(member) != member.displayName {
-                                Text(WorkflowSteps.step(member)).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 2)
-                            if current {
-                                Text(label).foregroundStyle(color).fixedSize()
-                            } else if icon != "clock" {
-                                Image(systemName: icon).foregroundStyle(color).accessibilityLabel(label)
-                            }
+                .accessibilityValue(active.map(\.name).joined(separator: ", "))
+                if expanded {
+                    ForEach(members) { bot in
+                        HStack(spacing: 9) {
+                            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+                            Text(bot.name).font(.system(size: 12 * scale)).lineLimit(1)
+                            Spacer()
+                            ActivityLabel(running: running.contains(bot.id))
                         }
-                        .opacity(current || icon == "exclamationmark.circle" ? 1 : 0.6)
-                        .help(label)
+                        .frame(height: 30 * scale)
                     }
                 }
-                .padding(.horizontal, 8).padding(.bottom, 9).padding(.top, 4)
             }
+            .padding(.horizontal, expanded ? 14 : 10)
+            .padding(.vertical, expanded ? 8 : 3)
+            .frame(width: expanded ? 236 * scale : nil)
+            .ritaGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), elevated: true)
         }
-        .font(.caption.monospacedDigit())
-        .padding(expanded ? 8 : 4)
-        .frame(width: expanded ? 304 : nil)
-        .ritaGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), elevated: true)
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: expanded)
     }
 }
 

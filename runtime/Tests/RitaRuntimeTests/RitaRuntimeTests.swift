@@ -1984,6 +1984,17 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(RelayLifecycle.parseIntent(from: "Codex 实现，Claude 测试")?.participants.last?.role, "测试验证")
     }
 
+    func testFinalReplyStopsWithoutRequestingAnotherTurn() {
+        let member = RelayParticipant(engineID: .claude, role: "协同处理")
+        let run = RelayRunRecord(threadID: "t", projectID: "p", goal: "summary", participants: [member],
+                                 currentRound: 1, activeParticipantKey: member.participantKey)
+        func decide(_ signal: RelaySignal) -> RelayNextAction {
+            RelayLifecycle.decide(run: run, capturedGeneration: run.generation, signal: signal, currentProgressHash: nil)
+        }
+        XCTAssertEqual(decide(.none), .complete(stopReason: .implicitStop))
+        XCTAssertEqual(decide(.needsUser(question: "权限")), .waitForUser(question: "权限", stopReason: .needsUser))
+    }
+
     func testOrderedRelayPreventsSkippingAndEmptyDelivery() throws {
         let prompt = "antigravity 负责方案设计 codex 实现 claude 审阅"
         let plan = try XCTUnwrap(RelayLifecycle.parseIntent(from: prompt))

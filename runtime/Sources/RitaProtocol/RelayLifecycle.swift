@@ -372,7 +372,7 @@ public enum RelayLifecycle {
             return .waitForUser(question: "多轮未检测到代码变化，请确认下一步。", stopReason: .pingPongGuard)
         }
         if !hasOutput || missingChange {
-            let question = missingChange ? "实现阶段未检测到代码变化，请确认是否继续。" : "\(current.displayName) 未返回正文，点继续可重试该成员。"
+            let question = missingChange ? "实现阶段未检测到代码变化，请确认是否继续。" : "\(current.displayName) 未返回正文，发送「继续」可重试该成员。"
             return .waitForUser(question: question, stopReason: .needsUser)
         }
 
@@ -385,6 +385,7 @@ public enum RelayLifecycle {
             }
             return .dispatch(participantKey: current.participantKey, nextRound: run.currentRound + 1, handoffReason: reminder)
         }
+        if next == nil, signal == .none { return .complete(stopReason: .implicitStop) }
         guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
         if case .handoff(let key, let reason) = signal {
             if key == current.participantKey || (unchanged && run.noProgressStreak >= 2 && next == nil) {

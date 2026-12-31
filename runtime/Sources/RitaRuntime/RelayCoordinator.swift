@@ -282,7 +282,7 @@ public actor RelayCoordinator {
         case .maxRounds:
             return "↳ 轮次预算不足，接力已停止，尚未验收（上限 \(maxRounds) 轮）。"
         case .implicitStop:
-            return "↳ 接力已自动结束（第 \(rounds) 轮未指定下一棒）。"
+            return "↳ 接力已结束，尚未验收。"
         case .pingPongGuard:
             return "↳ 连续多轮无新增改动，已触发防空转保护并暂停。"
         case .timedOut:

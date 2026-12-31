@@ -151,11 +151,13 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(stopped.map(\.status), [.cancelled])
         store.selectedThreadID = a
         XCTAssertTrue(store.isStreaming)
+        XCTAssertEqual(store.runningMemberIDs, ["engine:claude"])
         let live = try await fixture.core.listRuns(threadID: a)
         XCTAssertEqual(live.map(\.status), [.running])
         store.stopStreaming()
         let drained = await waitUntil { store.runningThreadIDs.isEmpty }
         XCTAssertTrue(drained)
+        XCTAssertTrue(store.runningMemberIDs.isEmpty)
     }
 
     func testParallelStopPersistsPartialTextAndCancelledRuns() async throws {

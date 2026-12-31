@@ -136,36 +136,52 @@ final class ConversationInteractionTests: XCTestCase {
         let activity = L10n.pick("Agent 活动", "Agent activity")
         try await press(activity)
         _ = try await control(.staticText, label: "Codex")
-        let working = L10n.pick("处理中", "Working")
-        _ = try await control(.staticText, label: working)
-        for (phase, label) in [(AgentPhase.thinking, L10n.pick("思考中", "Thinking")),
-                               (.tool, working), (.replying, working)] {
-            store.agentPhases[thread.id] = ["engine:claude": phase]
-            _ = try await control(.staticText, label: label)
-        }
-        try await press(activity)
-        try await waitForDismissal()
+        let running = L10n.pick("运行中", "Running")
+        let idle = L10n.pick("空闲中", "Idle")
+        _ = try await control(.staticText, label: running)
+        _ = try await control(.staticText, label: idle)
+        XCTAssertEqual(store.runningMemberIDs, ["engine:claude"])
         try await press(L10n.pick("暂停接力", "Pause relay"))
-        _ = try await control(.button, label: L10n.pick("继续接力", "Resume relay"))
+        for _ in 0..<50 where store.currentThreadRelay?.status == .running { try await Task.sleep(for: .milliseconds(30)) }
         XCTAssertEqual(store.currentThreadRelay?.status, .waitingUser)
+        XCTAssertTrue(store.runningMemberIDs.isEmpty)
+        _ = try await control(.staticText, label: idle)
+        try await press(activity)
         let other = ThreadRecord(projectID: project.id, title: "Other")
         store.threads.append(other)
         store.selectedThreadID = other.id
         store.typingAgentsByThread[other.id] = [.codex, .workbuddy]
         try await press(activity)
         _ = try await control(.staticText, label: "WorkBuddy")
-        let panel = try await control(.button, label: activity)
-        let panelValue: Any? = panel.accessibilityValue?() as Any?
-        let value = try XCTUnwrap(panelValue as? String)
-        XCTAssertTrue(value.contains(L10n.pick("并行回答", "Parallel replies")))
+        XCTAssertEqual(store.runningMemberIDs, ["engine:codex", "engine:workbuddy"])
+        _ = try await control(.staticText, label: running)
         try await press(activity)
-        try await waitForDismissal()
         store.selectedThreadID = thread.id
-        try await press(L10n.pick("结束接力", "End relay"))
+        XCTAssertTrue(store.runningMemberIDs.isEmpty)
+        await store.dismissCurrentRelay()
         for _ in 0..<50 where store.currentThreadRelay?.status != .aborted { try await Task.sleep(for: .milliseconds(30)) }
         XCTAssertEqual(store.currentThreadRelay?.status, .aborted)
         let saved = try await core.store.getLatestRelayRun(threadID: thread.id)
         XCTAssertEqual(saved?.canResume, false)
+
+        let catalog = (1...14).map { ["id": "project-very-long-model-name-with-release-number-2026-12-31-\($0)"] }
+        let data = try JSONSerialization.data(withJSONObject: ["configured_models": catalog])
+        store.engines.removeAll { $0.id == .codex }
+        store.engines.append(EngineRecord(id: .codex, displayName: "Codex", status: .ready, quotaMetadataJSON: String(decoding: data, as: UTF8.self)))
+        window.setContentSize(NSSize(width: 540, height: 510))
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(\.ritaScale, 1.5).environment(\.accessibilityEnabled, true))
+        try await press(L10n.pick("模型", "Model"))
+        try await press("Claude Code")
+        try await press("sonnet")
+        let back = L10n.pick("返回成员", "Back to members")
+        try await press(back)
+        try await press("Codex")
+        try await enter("test-group-model", in: L10n.pick("自定义模型 ID", "Custom model ID"))
+        try await press(back)
+        try await press(L10n.pick("保存", "Save"))
+        try await waitForDismissal()
+        XCTAssertEqual(store.modelOverride(threadID: thread.id, botID: "engine:claude"), "sonnet")
+        XCTAssertEqual(store.modelOverride(threadID: thread.id, botID: "engine:codex"), "test-group-model")
     }
 
     func testPluginDeveloperCreatesChecksAndPreviewsProjectSource() async throws {
