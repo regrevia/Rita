@@ -2927,7 +2927,7 @@ final class AppStore {
                     gitDiffStat: gitDiff
                 )
 
-                let permMode: BotPermissionMode = !discussion && participant.allowsEdits == true ? .acceptEdits : .ask
+                let permMode = currentRun.permissionMode(for: participant)
                 let workspaceStatus = self.workspaceStatus(threadID, runID: runRecordID, member: participant.participantKey)
                 let activeRunID = currentRun.id
                 let roundModel = self.model(threadID: threadID, botID: participant.participantKey, hint: participant.modelHint)

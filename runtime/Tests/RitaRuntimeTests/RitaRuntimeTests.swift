@@ -2100,6 +2100,49 @@ final class RitaRuntimeTests: XCTestCase {
         }
     }
 
+    func testWorkBuddyBreaksOnlyBetweenPublicBlocks() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("codebuddy")
+        let script = #"""
+        #!/bin/sh
+        cat <<'JSON'
+        {"type":"stream_event","event":{"delta":{"text":"Inspect"}}}
+        {"type":"stream_event","event":{"delta":{"text":"ing."}}}
+        {"type":"stream_event","event":{"content_block":{"type":"tool_use"}}}
+        {"type":"stream_event","event":{"delta":{"type":"thinking_delta","text":"private"}}}
+        {"type":"stream_event","event":{"type":"message_start"}}
+        {"type":"stream_event","event":{"delta":{"text":"Verified.\n"}}}
+        {"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}
+        {"type":"stream_event","event":{"delta":{"text":"\nDraft"}}}
+        {"type":"stream_event","event":{"content_block":{"type":"tool_use"}}}
+        {"type":"stream_event","event":{"delta":{"text":"Done."}}}
+        {"type":"result","result":"Done."}
+        JSON
+        """#
+        try script.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        let runner = CLIRunner(prober: EngineProber(environment: [EngineID.workbuddy.envOverrideKey: file.path]))
+        var text = ""
+        for try await event in runner.streamEvents(engine: .workbuddy, prompt: "test", workingDirectory: dir.path) {
+            if case .text(let chunk) = event { text += chunk }
+        }
+        XCTAssertEqual(text, "Inspecting.\n\nVerified.\n\nDraft\n\nDone.")
+    }
+
+    func testLegacyRelayAnswerDoesNotGrantEditAccess() {
+        var member = RelayParticipant(engineID: .workbuddy, role: "协同处理")
+        member.allowsEdits = nil
+        member.mode = nil
+        member.revisions = ["是"]
+        let run = RelayRunRecord(threadID: "t", projectID: "p", goal: "写一份提案", participants: [member])
+        XCTAssertEqual(run.permissionMode(for: member), .ask)
+        let prompt = RelayLifecycle.buildRelayPromptHarness(run: run, participant: member, deltaContext: "", gitDiffStat: nil)
+        XCTAssertTrue(prompt.contains("聊天交付正文"))
+        XCTAssertEqual(run.permissionMode(for: RelayParticipant(engineID: .workbuddy, role: "开发实现", allowsEdits: true)), .acceptEdits)
+        XCTAssertEqual(run.permissionMode(for: RelayParticipant(engineID: .workbuddy, role: "审阅", allowsEdits: true, isReadOnlyReviewer: true)), .ask)
+    }
+
     func testCLIRecoversBeforeOutputButDoesNotReplayWork() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -199,6 +199,8 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.currentThreadRelay?.activeParticipantKey, run.activeParticipantKey)
         let args = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
         XCTAssertTrue(args.contains("用户修订：" + prompt))
+        XCTAssertTrue(args.contains("此前提问：Which file?"))
+        XCTAssertFalse(args.contains("交接：Which file?"))
         let latest = try await core.latestRelay(threadID: thread.id)
         XCTAssertEqual(latest?.participants.first?.revisions?.last, prompt)
         await store.dismissCurrentRelay()

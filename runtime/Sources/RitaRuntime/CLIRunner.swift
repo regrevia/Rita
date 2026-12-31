@@ -197,6 +197,8 @@ public struct CLIRunner: Sendable {
                 var structuredErrors: [String] = []
                 var phase: AgentPhase?
                 var emittedText = false
+                var pendingParagraph = false
+                var trailingBreaks = 0
                 var observedActivity = false
                 var capturedSessionID: String?
                 var finished = false
@@ -212,6 +214,7 @@ public struct CLIRunner: Sendable {
                     engine: engine,
                     line: line,
                     alreadyEmittedText: state.emittedText,
+                    onBlockStart: { state.pendingParagraph = state.emittedText },
                     onActivity: { state.observedActivity = true }
                 )
                 for ev in events {
@@ -231,7 +234,19 @@ public struct CLIRunner: Sendable {
                             if !state.emittedText, let sid = state.capturedSessionID { output.yield(.sessionID(sid)) }
                             state.phase = .replying
                             state.emittedText = true
-                            output.yield(.text(txt))
+                            var chunk = txt
+                            if state.pendingParagraph {
+                                let leading = txt.prefix(2).prefix(while: \.isNewline).count
+                                chunk = String(repeating: "\n", count: max(0, 2 - state.trailingBreaks - leading)) + txt
+                                state.pendingParagraph = false
+                            }
+                            if chunk.last?.isNewline == true {
+                                state.trailingBreaks = chunk.count == 1 ? min(2, state.trailingBreaks + 1)
+                                    : chunk.suffix(2).reversed().prefix(while: \.isNewline).count
+                            } else {
+                                state.trailingBreaks = 0
+                            }
+                            output.yield(.text(chunk))
                         }
                     case .error(let msg):
                         if !msg.isEmpty && !state.structuredErrors.contains(msg) {
@@ -465,6 +480,7 @@ public struct CLIRunner: Sendable {
         engine: EngineID,
         line: String,
         alreadyEmittedText: Bool,
+        onBlockStart: () -> Void = {},
         onActivity: () -> Void = {}
     ) -> [CLIStreamEvent] {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -528,13 +544,18 @@ public struct CLIRunner: Sendable {
         if engine == .claude || engine == .antigravity || engine == .workbuddy {
             let event = obj["event"] as? [String: Any] ?? obj
             let block = event["content_block"] as? [String: Any] ?? event["delta"] as? [String: Any]
+            // Adjacent deltas are tokens. Separate only independent assistant blocks or tool turns.
+            if type == "stream_event", let eventType = event["type"] as? String,
+               eventType == "message_start" || eventType == "content_block_start" {
+                onBlockStart()
+            }
             let message = obj["message"] as? [String: Any]
             let last = (message?["content"] as? [[String: Any]])?.last
             let kind = block?["type"] as? String ?? last?["type"] as? String ?? type
             switch kind {
             case "thinking", "thinking_delta", "reasoning": events.append(.phase(.thinking))
-            case "tool_use", "tool_call", "input_json_delta": events.append(.phase(.tool))
-            case "tool_result": events.append(.phase(.waiting))
+            case "tool_use", "tool_call", "input_json_delta": onBlockStart(); events.append(.phase(.tool))
+            case "tool_result": onBlockStart(); events.append(.phase(.waiting))
             default: break
             }
             if type != "assistant", let kind,
@@ -587,7 +608,7 @@ public struct CLIRunner: Sendable {
                           let msg = obj["message"] as? [String: Any],
                           let content = msg["content"] as? [[String: Any]] {
                     let combined = content.filter { $0["type"] == nil || $0["type"] as? String == "text" }
-                        .compactMap { $0["text"] as? String }.joined()
+                        .compactMap { $0["text"] as? String }.joined(separator: "\n\n")
                     if !combined.isEmpty {
                         if case .phase = events.last {
                             events.insert(.text(combined), at: events.count - 1)

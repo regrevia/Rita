@@ -415,7 +415,12 @@ public actor RelayCoordinator {
             revisions.append(String(prompt.prefix(1200)))
             latest.participants[0].revisions = Array(revisions.suffix(4))
         }
-        if latest.hasEmptyReplyNotice { latest.lastHandoffReason = nil }
+        if latest.hasEmptyReplyNotice {
+            latest.lastHandoffReason = nil
+        } else if latest.stopReason == .needsUser, let question = latest.lastHandoffReason {
+            // Keep the referent of a short answer without treating the agent's question as an instruction.
+            latest.lastHandoffReason = "此前提问：" + String(question.prefix(320))
+        }
         let nextParticipant = RelayLifecycle.nextParticipantAfterHumanInterrupt(run: latest, target: target)
         latest.status = .running
         latest.stopReason = nil
