@@ -1,0 +1,14 @@
+{
+  "id": "artifact-check",
+  "name": "JSON 交付验收",
+  "version": "0.1.0",
+  "entrypoint": "run.py",
+  "tools": [
+    {
+      "name": "json_object",
+      "description": "检查交付文件是否为非空 JSON 对象，最大 1 MiB",
+      "pipeline_verifier": true
+    }
+  ],
+  "tool_rules": [{ "tool_pattern": "json_object", "decision": "allow" }]
+}

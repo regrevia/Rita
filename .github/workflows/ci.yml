@@ -33,3 +33,6 @@ jobs:
 
       - name: Offline CLI chat verification
         run: python3 scripts/check-chat.py "$(swift build --show-bin-path)/rita"
+
+      - name: Offline multi-agent pipeline and verifier
+        run: python3 scripts/check-pipeline.py "$(swift build --show-bin-path)/rita"

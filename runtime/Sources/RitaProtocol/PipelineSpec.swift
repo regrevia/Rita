@@ -59,6 +59,18 @@ public struct PipelineStep: Codable, Sendable, Equatable {
     }
 }
 
+public struct PipelineVerification: Codable, Sendable, Equatable {
+    public let plugin: String
+    public let tool: String
+    public let artifact: String
+
+    public init(plugin: String, tool: String, artifact: String) {
+        self.plugin = plugin
+        self.tool = tool
+        self.artifact = artifact
+    }
+}
+
 public struct PipelineConfig: Codable, Sendable, Equatable {
     public let name: String?
     public let workingDirectory: String?
@@ -66,6 +78,7 @@ public struct PipelineConfig: Codable, Sendable, Equatable {
     public let website: String?
     public let threadID: String?
     public let evaluator: PipelineStep?
+    public let verify: PipelineVerification?
     public let steps: [PipelineStep]
 
     public var effectiveIsolation: PipelineIsolation {
@@ -83,6 +96,7 @@ public struct PipelineConfig: Codable, Sendable, Equatable {
         website: String? = nil,
         threadID: String? = nil,
         evaluator: PipelineStep? = nil,
+        verify: PipelineVerification? = nil,
         steps: [PipelineStep]
     ) {
         self.name = name
@@ -91,6 +105,7 @@ public struct PipelineConfig: Codable, Sendable, Equatable {
         self.website = website
         self.threadID = threadID
         self.evaluator = evaluator
+        self.verify = verify
         self.steps = steps
     }
 
@@ -102,6 +117,7 @@ public struct PipelineConfig: Codable, Sendable, Equatable {
             website: website ?? self.website,
             threadID: threadID,
             evaluator: evaluator,
+            verify: verify,
             steps: steps
         )
     }
@@ -182,6 +198,7 @@ public struct PipelineRunRecord: Codable, Sendable, Identifiable, Equatable {
 public struct PipelineEvent: Codable, Sendable, Equatable {
     public let type: String
     public let runID: String?
+    public let threadID: String?
     public let step: String?
     public let engine: String?
     public let model: String?
@@ -192,6 +209,7 @@ public struct PipelineEvent: Codable, Sendable, Equatable {
     public init(
         type: String,
         runID: String? = nil,
+        threadID: String? = nil,
         step: String? = nil,
         engine: String? = nil,
         model: String? = nil,
@@ -201,6 +219,7 @@ public struct PipelineEvent: Codable, Sendable, Equatable {
     ) {
         self.type = type
         self.runID = runID
+        self.threadID = threadID
         self.step = step
         self.engine = engine
         self.model = model
@@ -212,6 +231,7 @@ public struct PipelineEvent: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case type, step, engine, model, text, unlimited, error
         case runID = "run_id"
+        case threadID = "thread_id"
     }
 }
 

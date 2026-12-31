@@ -187,18 +187,21 @@ public struct PluginToolManifest: Codable, Sendable, Equatable, Identifiable {
     public let name: String
     public let description: String
     public let inputSchema: JSONValue?
+    public let pipelineVerifier: Bool?
 
     public var id: String { name }
 
-    public init(name: String, description: String, inputSchema: JSONValue? = nil) {
+    public init(name: String, description: String, inputSchema: JSONValue? = nil, pipelineVerifier: Bool? = nil) {
         self.name = name
         self.description = description
         self.inputSchema = inputSchema
+        self.pipelineVerifier = pipelineVerifier
     }
 
     enum CodingKeys: String, CodingKey {
         case name, description
         case inputSchema = "input_schema"
+        case pipelineVerifier = "pipeline_verifier"
     }
 }
 

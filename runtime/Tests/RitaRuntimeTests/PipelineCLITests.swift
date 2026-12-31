@@ -118,6 +118,20 @@ final class PipelineCLITests: XCTestCase {
         XCTAssertTrue(try PipelineRunner.validate(cleanConfig).warnings.isEmpty)
     }
 
+    func testVerifierRejectsInvalidArtifactsAndSurvivesOverrides() throws {
+        for path in ["", "/tmp/result", ".git/config", "a/../result", "a//b", "a\nb", "out/result.json"] {
+            let check = PipelineVerification(plugin: "artifact-check", tool: "json_object", artifact: path)
+            let config = PipelineConfig(workingDirectory: "/tmp", verify: check,
+                                        steps: [PipelineStep(engine: .dsh, prompt: "create")])
+            if path == "out/result.json" {
+                XCTAssertNoThrow(try PipelineRunner.validate(config))
+                XCTAssertEqual(config.overriding(isolation: .inPlace).verify, check)
+            } else {
+                XCTAssertThrowsError(try PipelineRunner.validate(config))
+            }
+        }
+    }
+
     func testPipelineExecutionPassesPreviousOutputAndExplicitPermissions() async throws {
         let dir = try makeTempDir()
         let argsLog = dir.appendingPathComponent("claude-args.log")

@@ -288,6 +288,52 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertNil(first.engineID)
     }
 
+    func testPipelineVerificationSurvivesReloadOutsideModelHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let plugin = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("plugins/artifact-check")
+        let folder = root.appendingPathComponent("plugins")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: plugin, to: folder.appendingPathComponent("artifact-check"))
+        let engine = root.appendingPathComponent("writer")
+        try "#!/bin/sh\necho generated\n".write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let core = try RitaRuntimeCore(config: config, prober: EngineProber(environment: ["RITA_CLI_DSH_PATH": engine.path]))
+        _ = await core.discoverPlugins(projectRoot: root.path)
+        _ = try await core.setPluginEnabled(id: "artifact-check", enabled: true)
+        let spec = PipelineConfig(workingDirectory: root.path, isolation: .inPlace,
+            verify: PipelineVerification(plugin: "artifact-check", tool: "json_object", artifact: "result.json"),
+            steps: [PipelineStep(engine: .dsh, prompt: "write")])
+        let file = root.appendingPathComponent("result.json")
+        let outside = root.appendingPathComponent("other.json")
+        try Data(#"{"valid":true}"#.utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
+        do {
+            _ = try await PipelineRunner.executeWithRecord(core: core, config: spec) { _ in }
+            XCTFail("A symlink cannot be a deliverable")
+        } catch PipelineError.stepFailed { }
+        let runs = try await core.store.listPipelineRuns()
+        let pending = try XCTUnwrap(runs.first)
+        XCTAssertEqual(pending.status, .needsHuman)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: outside, to: file)
+        _ = try await PipelineRunner.resume(core: core, runID: pending.id) { _ in }
+        let store = AppStore(runtimeCore: core)
+        store.threads = try await core.listThreads()
+        await store.reloadThreadMessages(threadID: pending.threadID)
+        let messages = try XCTUnwrap(store.messagesByThread[pending.threadID])
+        XCTAssertEqual(messages.map(\.role), [.assistant, .system, .system])
+        XCTAssertEqual(messages.first?.engineID, .dsh)
+        XCTAssertTrue(messages.last?.content.contains("artifact-check.json_object") == true)
+        let history = try await core.store.chatHistory(threadID: pending.threadID)
+        XCTAssertEqual(history.map(\.role), [.assistant])
+    }
+
     func testBalanceRefreshUsesCacheUnlessExplicitlyRefreshed() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("rita-refresh-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import RitaProtocol
 
 public enum PluginHostError: Error, LocalizedError, Sendable, Equatable {
@@ -103,12 +104,20 @@ public actor PluginHost {
         guard let existing = pluginsByID[id] else {
             throw PluginHostError.pluginNotFound(id)
         }
-        let existingState = try? await store.getPluginState(pluginID: id)
+        let existingState = try await store.getPluginState(pluginID: id)
+        var state = existingState?.stateJSON ?? "{}"
+        if enabled, existing.manifest.tools.contains(where: { $0.pipelineVerifier == true }) {
+            guard case .object(var fields) = try RitaJSON.makeDecoder().decode(JSONValue.self, from: Data(state.utf8)) else {
+                throw PluginHostError.rpcFailed("插件状态格式无效")
+            }
+            fields["rita_verifier"] = .string(try Self.verifierIdentity(existing))
+            state = String(decoding: try RitaJSON.makeEncoder().encode(JSONValue.object(fields)), as: UTF8.self)
+        }
         try await store.upsertPluginState(
             PluginStateRecord(
                 pluginID: id,
                 enabled: enabled,
-                stateJSON: existingState?.stateJSON ?? "{}"
+                stateJSON: state
             )
         )
         let updated = DiscoveredPlugin(
@@ -120,6 +129,31 @@ public actor PluginHost {
         consecutiveFailures.removeValue(forKey: id)
         quarantineUntil.removeValue(forKey: id)
         return updated
+    }
+
+    // An enabled name alone must not authorize code from another checkout.
+    private static func verifierIdentity(_ plugin: DiscoveredPlugin) throws -> String {
+        let path = try resolveSafeEntrypoint(pluginDir: plugin.directoryPath, entrypoint: plugin.manifest.entrypoint)
+        var digest = SHA256()
+        digest.update(data: Data(path.utf8))
+        digest.update(data: try RitaJSON.makeEncoder().encode(plugin.manifest))
+        digest.update(data: try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe))
+        return Data(digest.finalize()).base64EncodedString()
+    }
+
+    func checkVerifier(_ check: PipelineVerification) async throws {
+        guard let plugin = pluginsByID[check.plugin], plugin.enabled,
+              let saved = try await store.getPluginState(pluginID: check.plugin), saved.enabled,
+              case .object(let fields) = try RitaJSON.makeDecoder().decode(JSONValue.self, from: Data(saved.stateJSON.utf8)),
+              fields["rita_verifier"] == .string(try Self.verifierIdentity(plugin)) else {
+            throw PipelineError.validation("请核对插件目录与代码并显式启用 \(check.plugin)")
+        }
+        let tools = plugin.manifest.tools.filter { $0.name == check.tool }
+        guard tools.count == 1, tools.first?.pipelineVerifier == true,
+              ToolGuardEvaluator.evaluate(toolName: check.tool, rules: plugin.manifest.toolRules) == .allow,
+              evaluateToolCall(toolName: check.tool) == .allow else {
+            throw PipelineError.validation("未授权的验收工具 \(check.plugin).\(check.tool)")
+        }
     }
 
     public func inspectorPanelDeclarations() -> [(pluginID: String, panel: PluginInspectorPanelManifest)] {
@@ -205,6 +239,7 @@ public actor PluginHost {
                 entrypointPath: entryPath,
                 workingDirectory: plugin.directoryPath,
                 stdinData: payloadWithNewline,
+                verifyResponse: plugin.manifest.tools.contains { $0.pipelineVerifier == true && method == "tool/" + $0.name },
                 timeoutSeconds: timeoutSeconds
             )
             consecutiveFailures[pluginID] = 0
@@ -266,6 +301,7 @@ public actor PluginHost {
         entrypointPath: String,
         workingDirectory: String,
         stdinData: Data,
+        verifyResponse: Bool,
         timeoutSeconds: TimeInterval
     ) async throws -> JSONValue {
         try await withCheckedThrowingContinuation { continuation in
@@ -317,18 +353,29 @@ public actor PluginHost {
                 final class OutputBox: @unchecked Sendable {
                     var stdout = Data()
                     var stderr = Data()
+
+                    // Drain excess bytes without retaining unbounded verifier output.
+                    func read(_ handle: FileHandle, limited: Bool) -> Data {
+                        guard limited else { return handle.readDataToEndOfFile() }
+                        var data = Data()
+                        while true {
+                            let chunk = handle.readData(ofLength: 8192)
+                            if chunk.isEmpty { return data }
+                            data.append(chunk.prefix(65_537 - data.count))
+                        }
+                    }
                 }
                 let box = OutputBox()
 
                 ioGroup.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    box.stdout = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    box.stdout = box.read(outPipe.fileHandleForReading, limited: verifyResponse)
                     ioGroup.leave()
                 }
 
                 ioGroup.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    box.stderr = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    box.stderr = box.read(errPipe.fileHandleForReading, limited: verifyResponse)
                     ioGroup.leave()
                 }
 
@@ -348,8 +395,15 @@ public actor PluginHost {
                     return
                 }
 
-                _ = ioGroup.wait(timeout: .now() + 2.0)
+                guard ioGroup.wait(timeout: .now() + 2.0) == .success else {
+                    continuation.resume(throwing: PluginHostError.timedOut(pluginID))
+                    return
+                }
 
+                if verifyResponse && box.stdout.count > 65_536 {
+                    continuation.resume(throwing: PluginHostError.rpcFailed("验收响应超出 64 KiB"))
+                    return
+                }
                 guard process.terminationStatus == 0 else {
                     let errStr = String(data: box.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     continuation.resume(throwing: PluginHostError.rpcFailed(
@@ -360,6 +414,9 @@ public actor PluginHost {
 
                 do {
                     let resp = try RitaJSON.makeDecoder().decode(JSONRPCResponse.self, from: box.stdout)
+                    if verifyResponse && (resp.jsonrpc != "2.0" || resp.id != 1) {
+                        throw PluginHostError.rpcFailed("invalid JSON-RPC response")
+                    }
                     if let err = resp.error {
                         continuation.resume(throwing: PluginHostError.rpcFailed(err.message))
                     } else {

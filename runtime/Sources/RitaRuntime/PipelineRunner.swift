@@ -74,6 +74,17 @@ public enum PipelineRunner {
         guard all.count <= maxSteps else {
             throw PipelineError.validation("步骤最多 \(maxSteps) 个")
         }
+        if let check = config.verify {
+            guard let root = config.workingDirectory, root.hasPrefix("/"),
+                  PluginInstaller.isValidPluginID(check.plugin),
+                  check.tool.range(of: #"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\z"#, options: .regularExpression) != nil,
+                  !check.artifact.isEmpty, check.artifact.utf8.count <= 1024,
+                  !check.artifact.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                  check.artifact.split(separator: "/", omittingEmptySubsequences: false)
+                    .allSatisfy({ !["", ".", "..", ".git"].contains($0.lowercased()) }) else {
+                throw PipelineError.validation("verify 需要绝对 workingDirectory、插件名、工具名及工作区内相对文件路径")
+            }
+        }
         if let site = config.website {
             guard let url = URL(string: site),
                   let scheme = url.scheme?.lowercased(),
@@ -101,6 +112,45 @@ public enum PipelineRunner {
             }
         }
         return PipelineValidationResult(warnings: warnings)
+    }
+
+    public static func validateVerifier(core: RitaRuntimeCore, config: PipelineConfig) async throws {
+        guard let check = config.verify else { return }
+        var isDirectory: ObjCBool = false
+        guard let dir = config.workingDirectory, FileManager.default.fileExists(atPath: dir, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw PipelineError.validation("验收工作目录不可用")
+        }
+        if config.effectiveIsolation == .worktree, resolveGitRoot(dir) == nil {
+            throw PipelineError.validation("验收流程需要 Git 工作树，直接在原目录执行请指定 --in-place")
+        }
+        let host = PluginHost(store: core.store)
+        await host.discover(projectRoot: config.workingDirectory)
+        try await host.checkVerifier(check)
+    }
+
+    private static func verifyArtifact(_ check: PipelineVerification, core: RitaRuntimeCore,
+                                       config: PipelineConfig, directory: String) async throws {
+        let root = URL(fileURLWithPath: directory).standardizedFileURL.resolvingSymlinksInPath()
+        let artifact = root.appendingPathComponent(check.artifact)
+        guard artifact.path.hasPrefix(root.path + "/"), artifact.resolvingSymlinksInPath().path == artifact.path,
+              (try? artifact.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            throw PipelineError.validation("验收文件不存在或不是工作区内的普通文件")
+        }
+        let host = PluginHost(store: core.store)
+        await host.discover(projectRoot: config.workingDirectory)
+        try await host.checkVerifier(check)
+        let result: JSONValue
+        do {
+            result = try await host.invokeRPC(pluginID: check.plugin, method: "tool/" + check.tool,
+                                              params: .object(["artifact": .string(artifact.path)]))
+        } catch {
+            // Do not persist arbitrary plugin stderr or RPC payloads in chat history.
+            throw PipelineError.validation("验收插件执行失败，请检查插件和权限")
+        }
+        guard case .object(let fields) = result, fields["passed"] == .bool(true) else {
+            throw PipelineError.validation("交付物未通过验收")
+        }
     }
 
     public static func renderPrompt(_ prompt: String, website: String?, previous: String) -> String {
@@ -140,6 +190,7 @@ public enum PipelineRunner {
         onEvent: @escaping @Sendable (PipelineEvent) -> Void
     ) async throws -> PipelineExecutionOutcome {
         _ = try validate(config)
+        try await validateVerifier(core: core, config: config)
 
         let threadID = try await ensureThread(core: core, config: config)
         let runID = UUID().uuidString
@@ -155,7 +206,7 @@ public enum PipelineRunner {
             let short = String(runID.prefix(8)).lowercased()
             let wt = try core.worktreeManager.createWorktree(
                 repoPath: repoRoot,
-                threadID: threadID,
+                threadID: runID,
                 branchName: "rita/pipeline-\(short)"
             )
             worktreePath = wt.path
@@ -169,7 +220,7 @@ public enum PipelineRunner {
             name: config.name ?? "Rita pipeline",
             status: .running,
             currentStepIndex: 0,
-            totalSteps: allSteps.count,
+            totalSteps: allSteps.count + (config.verify == nil ? 0 : 1),
             currentStepID: allSteps.first?.id ?? "step-1",
             worktreePath: worktreePath,
             branchName: branchName,
@@ -216,6 +267,8 @@ public enum PipelineRunner {
             throw PipelineError.validation("无法解析保存的管线配置")
         }
         let config = try RitaJSON.makeDecoder().decode(PipelineConfig.self, from: specData)
+        _ = try validate(config)
+        try await validateVerifier(core: core, config: config)
         record.status = .running
         record.errorMessage = nil
         record.updatedAt = Date()
@@ -254,11 +307,20 @@ public enum PipelineRunner {
               let branchName = record.branchName else {
             throw PipelineError.validation("该管线没有可合回的隔离工作树")
         }
+        let config = try RitaJSON.makeDecoder().decode(PipelineConfig.self, from: Data(record.specJSON.utf8))
+        _ = try validate(config)
+        var verified: (head: String, artifact: String)?
+        if let check = config.verify {
+            let head = try core.worktreeManager.cleanHead(in: worktreePath, branch: branchName, artifact: check.artifact)
+            verified = (head, check.artifact)
+            try await verifyArtifact(check, core: core, config: config, directory: worktreePath)
+            try Task.checkCancellation()
+        }
         let result = try core.worktreeManager.mergeWorktree(
             repoPath: repoPath,
             worktreePath: worktreePath,
             branchName: branchName,
-            removeAfterMerge: true
+            removeAfterMerge: true, verified: verified
         )
         if result.merged {
             record.worktreePath = nil
@@ -287,7 +349,7 @@ public enum PipelineRunner {
         let execDir = record.worktreePath ?? config.workingDirectory
 
         // Hold a single WorkspaceLease across the entire run so no external writer can interleave between steps.
-        let needsWriteLease = allSteps.dropFirst(startIndex).contains { $0.effectivePermission != .read }
+        let needsWriteLease = config.verify != nil || allSteps.dropFirst(startIndex).contains { $0.effectivePermission != .read }
         let runLease: WorkspaceLease?
         if needsWriteLease, let execDir {
             do {
@@ -387,13 +449,14 @@ public enum PipelineRunner {
                 // Persist step output linked to RunRecord so Desktop & Web restore true authorKey.
                 if !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let msg = MessageRecord(
+                        id: record.id + String(format: "-%03d-", index) + stepRunID,
                         threadID: record.threadID,
                         role: .assistant,
                         content: previous,
                         runID: stepRunID,
                         authorKey: "engine:\(step.engine.rawValue)"
                     )
-                    _ = try? await core.insertMessage(msg)
+                    _ = try await core.insertMessage(msg)
                 }
             } catch {
                 let isCancel = error is CancellationError || (error as? PipelineError) == .cancelled
@@ -410,7 +473,7 @@ public enum PipelineRunner {
                 await publishEvent(core: core, record: record)
                 onEvent(PipelineEvent(
                     type: "error",
-                    runID: record.id,
+                    runID: record.id, threadID: record.threadID,
                     step: label,
                     engine: step.engine.rawValue,
                     model: step.model,
@@ -431,12 +494,44 @@ public enum PipelineRunner {
             ))
         }
 
+        if let check = config.verify {
+            let tool = "\(check.plugin).\(check.tool)"
+            record.currentStepID = tool
+            record.updatedAt = Date()
+            try await core.store.updatePipelineRun(record, whileRunning: true)
+            onEvent(PipelineEvent(type: "verify", runID: record.id, step: tool, text: check.artifact))
+            do {
+                try Task.checkCancellation()
+                guard let execDir else { throw PipelineError.validation("缺少工作目录") }
+                try await verifyArtifact(check, core: core, config: config, directory: execDir)
+                try Task.checkCancellation()
+            } catch {
+                let cancelled = error is CancellationError || Task.isCancelled
+                record.status = cancelled ? .cancelled : .needsHuman
+                record.errorMessage = cancelled ? "已取消验收" : error.localizedDescription
+                record.updatedAt = Date()
+                let message = "\(tool) 未通过验收（\(check.artifact)）"
+                if cancelled {
+                    try await core.store.updatePipelineRun(record, whileRunning: true)
+                } else {
+                    try await core.store.saveVerification(record, message: message)
+                }
+                await publishEvent(core: core, record: record)
+                onEvent(PipelineEvent(type: "error", runID: record.id, threadID: record.threadID, step: tool, error: record.errorMessage))
+                throw cancelled ? PipelineError.cancelled : PipelineError.stepFailed(step: tool, message: error.localizedDescription)
+            }
+        }
         record.status = .completed
-        record.currentStepIndex = allSteps.count
+        record.currentStepIndex = record.totalSteps
         record.updatedAt = Date()
-        try await core.store.updatePipelineRun(record, whileRunning: true)
+        if let check = config.verify {
+            let message = "\(check.plugin).\(check.tool) 已通过验收（\(check.artifact)）"
+            try await core.store.saveVerification(record, message: message)
+            onEvent(PipelineEvent(type: "verified", runID: record.id, step: record.currentStepID, text: message))
+        } else {
+            try await core.store.updatePipelineRun(record, whileRunning: true)
+        }
         await publishEvent(core: core, record: record)
-
         if let branch = record.branchName, let wt = record.worktreePath {
             onEvent(PipelineEvent(
                 type: "merge_ready",
@@ -445,7 +540,7 @@ public enum PipelineRunner {
                 unlimited: unlimited
             ))
         }
-        onEvent(PipelineEvent(type: "done", runID: record.id, unlimited: unlimited))
+        onEvent(PipelineEvent(type: "done", runID: record.id, threadID: record.threadID, unlimited: unlimited))
         return PipelineExecutionOutcome(record: record, finalOutput: previous)
     }
 
@@ -528,12 +623,14 @@ public enum PipelineRunner {
     }
 
     private static func ensureThread(core: RitaRuntimeCore, config: PipelineConfig) async throws -> String {
-        if let requested = config.threadID,
-           try await core.listThreads().contains(where: { $0.id == requested }) {
-            return requested
-        }
         let dir = config.workingDirectory ?? FileManager.default.currentDirectoryPath
         let projects = try await core.listProjects()
+        if let requested = config.threadID, let thread = try await core.store.listThreads(threadID: requested).first {
+            guard config.workingDirectory == nil || projects.contains(where: { $0.id == thread.projectID && $0.rootPath == dir }) else {
+                throw PipelineError.validation("会话不属于当前工作区")
+            }
+            return requested
+        }
         let project: ProjectRecord
         if let existing = projects.first(where: { $0.rootPath == dir }) {
             project = existing

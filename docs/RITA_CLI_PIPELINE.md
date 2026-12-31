@@ -86,3 +86,51 @@ rita run --config pipeline.json --unlimited --json
 - 网站内容只作为步骤上下文传入，不会被自动当作可信指令。需要外部评测时，使用独立的 `evaluator` 步骤。
 
 `rita chat` 仍用于单次交互和可恢复会话。需要编排多个 Agent 时，统一使用 `rita run`，这样调用方只需要实现一个 CLI 适配器。
+
+## 插件验收
+
+在管线顶层添加可选的 `verify`。它在所有 Agent 步骤和可选的 `evaluator` 结束后运行，不调用额外模型。未配置时沿用原流程。
+
+例如，让 Codex 制作分镜清单，Claude Code 审阅，再让 [artifact-check](../plugins/artifact-check) 检查 JSON 文件。示例只验证文件是 1 MiB 以内的非空 JSON 对象，内容质量仍由审阅者判断。
+
+```json
+{
+  "workingDirectory": "/absolute/path/to/project",
+  "steps": [
+    {"id":"write","engine":"codex","permission":"edit","prompt":"把三镜头的产品介绍写进 storyboard.json，顶层用对象。提交该文件，简述结果。"},
+    {"id":"review","engine":"claude","prompt":"阅读 storyboard.json，检查镜头衔接。上一步反馈为 ${previous}"}
+  ],
+  "verify": {"plugin":"artifact-check","tool":"json_object","artifact":"storyboard.json"}
+}
+```
+
+把 `workingDirectory` 换成目标 Git 仓库根目录的绝对路径。将示例插件目录复制进目标项目的 `plugins/` 并提交，或安装到用户插件目录。先审阅插件代码，再在目标项目执行以下命令。
+
+```bash
+rita plugins list
+rita plugins enable artifact-check
+rita run validate --config pipeline.json
+rita run --config pipeline.json --json
+```
+
+- `validate` 检查配置、插件身份与工具授权，不启动模型或插件。使用原目录执行需显式选择 `--in-place`。文件路径相对于执行目录，拒绝绝对路径、父目录跳转和符号链接。
+- 看到 `verify` 表示验收开始，`verified` 表示通过。失败时返回 `error`，运行进入 `needs_human`。用 `rita run status <run_id>` 找到工作树，在其中修正并提交文件，执行 `rita run resume <run_id> --json`。已完成的模型步骤不会重跑。桌面会话保留验收记录，模型续聊不回放该记录。
+- `rita run merge <run_id>` 要求验收文件已跟踪、工作树干净，还会重新调用插件检查待合回的分支提交。验收针对该提交，不覆盖与主分支合并后产生的新内容。
+
+### 编写验收工具
+
+在 `plugin.json` 的 `tools` 中声明 `pipeline_verifier: true`，在 `tool_rules` 中明确允许该工具。`ask` 和 `deny` 都会阻止自动执行。显式启用绑定入口路径、入口文件内容和清单，变更后需复核并重新启用。插件以本机用户身份运行，独立进程没有文件系统沙箱，依赖文件也不在上述绑定范围内。只启用可信的只读、可重复执行工具。
+
+Rita 通过标准输入发送 JSON-RPC 2.0 请求。参数只包含交付文件的绝对路径。标准输出在 5 秒内返回一条不超过 64 KiB 的响应，回传请求 ID，只有布尔值 `true` 通过。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tool/json_object","params":{"artifact":"/workspace/storyboard.json"}}
+{"jsonrpc":"2.0","id":1,"result":{"passed":true}}
+```
+
+在 Rita 源码根目录运行离线验收，使用临时 Git 仓库、模拟引擎与真实示例插件。
+
+```bash
+swift build --product rita
+python3 scripts/check-pipeline.py "$(swift build --show-bin-path)/rita"
+```

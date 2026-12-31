@@ -245,6 +245,13 @@ struct RitaCLIMain {
 
     private static func cmdPipeline(core: RitaRuntimeCore, args: [String]) async throws {
         let command = try PipelineCLICommand.parse(arguments: args)
+        let runtime = await core.config
+        @Sendable func report(_ event: PipelineEvent, json: Bool) {
+            emitPipeline(event, json: json)
+            if let threadID = event.threadID {
+                notifyRunningRuntimeIfPresent(config: runtime, threadID: threadID)
+            }
+        }
         switch command {
         case .initSample(let outputPath):
             let url = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
@@ -276,6 +283,11 @@ struct RitaCLIMain {
                 for r in runs {
                     let branch = r.branchName.map { " [\($0)]" } ?? ""
                     print("\(r.id)  \(r.status.rawValue.padding(toLength: 10, withPad: " ", startingAt: 0))  \(r.currentStepIndex)/\(r.totalSteps)  \(r.name)\(branch)")
+                    if r.status == .needsHuman {
+                        print("  \(r.currentStepID ?? "")  \(r.errorMessage ?? "")")
+                        if let path = r.worktreePath { print("  \(path)") }
+                        print("  rita run resume \(r.id)")
+                    }
                 }
             }
 
@@ -301,6 +313,7 @@ struct RitaCLIMain {
                 isolation: inPlaceOverride ? .inPlace : nil
             )
             let validation = try PipelineRunner.validate(config)
+            try await PipelineRunner.validateVerifier(core: core, config: config)
             for warning in validation.warnings {
                 fputs("[warn] \(warning)\n", stderr)
             }
@@ -319,28 +332,26 @@ struct RitaCLIMain {
             for warning in validation.warnings {
                 fputs("[warn] \(warning)\n", stderr)
             }
-            let outcome = try await runWithSignalCancellation {
+            _ = try await runWithSignalCancellation {
                 try await PipelineRunner.executeWithRecord(
                     core: core,
                     config: finalConfig,
                     unlimited: unlimited
                 ) { event in
-                    emitPipeline(event, json: json)
+                    report(event, json: json)
                 }
             }
-            notifyRunningRuntimeIfPresent(config: await core.config, threadID: outcome.record.threadID)
 
         case .resume(let runID, let unlimited, let json):
-            let outcome = try await runWithSignalCancellation {
+            _ = try await runWithSignalCancellation {
                 try await PipelineRunner.resume(
                     core: core,
                     runID: runID,
                     unlimited: unlimited
                 ) { event in
-                    emitPipeline(event, json: json)
+                    report(event, json: json)
                 }
             }
-            notifyRunningRuntimeIfPresent(config: await core.config, threadID: outcome.record.threadID)
         }
     }
 
@@ -466,6 +477,9 @@ struct RitaCLIMain {
                     p.manifest.hooks.isEmpty ? nil : "hooks(\(p.manifest.hooks.count))"
                 ].compactMap { $0 }.joined(separator: ", ")
                 print("[\(status)] \(p.manifest.id) (\(p.manifest.name) v\(p.manifest.version))\(slots.isEmpty ? "" : "  [\(slots)]")")
+                for tool in p.manifest.tools where tool.pipelineVerifier == true {
+                    print("  verify  \(p.manifest.id).\(tool.name)  \(tool.description)")
+                }
             }
             if !conflicts.isEmpty {
                 print("\n冲突与兼容性提示（\(conflicts.count)）：")

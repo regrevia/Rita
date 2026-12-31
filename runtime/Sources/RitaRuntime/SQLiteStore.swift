@@ -3066,6 +3066,15 @@ public actor SQLiteStore {
         }
     }
 
+    func saveVerification(_ run: PipelineRunRecord, message: String) throws {
+        try withDirectWriteTransaction { _, _ in
+            try updatePipelineRun(run, whileRunning: true)
+            // History breaks millisecond ties by message ID. Receipts follow numbered pipeline replies.
+            let id = "\(run.id)-verify-\(run.status == .completed ? 1 : 0)-\(UUID().uuidString)"
+            _ = try insertMessage(MessageRecord(id: id, threadID: run.threadID, role: .system, content: message))
+        }
+    }
+
     public func updatePipelineRun(_ run: PipelineRunRecord, whileRunning: Bool = false) throws {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """

@@ -208,6 +208,17 @@ public struct WorktreeManager: Sendable {
         _ = try runGit(args: ["checkout", checkpoint, "--", "."], in: repoPath)
     }
 
+    func cleanHead(in directory: String, branch: String, artifact: String) throws -> String {
+        guard isWorkingTreeClean(in: directory),
+              try runGit(args: ["branch", "--show-current"], in: directory).trimmingCharacters(in: .newlines) == branch else {
+            throw PipelineError.validation("请先在对应工作树提交验收改动")
+        }
+        guard runGitRaw(args: ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", artifact], in: directory).status == 0 else {
+            throw PipelineError.validation("验收文件未纳入 Git，无法合回")
+        }
+        return try runGit(args: ["rev-parse", "HEAD"], in: directory).trimmingCharacters(in: .newlines)
+    }
+
     /// Non-destructive 3-way merge preflight (`git merge-tree --write-tree`) + dirty main-tree refusal
     /// + automatic `git merge --abort` rollback on merge failure so the main repository is never left
     /// in a half-merged state.
@@ -215,10 +226,15 @@ public struct WorktreeManager: Sendable {
         repoPath: String,
         worktreePath: String,
         branchName: String,
-        removeAfterMerge: Bool = true
+        removeAfterMerge: Bool = true,
+        verified: (head: String, artifact: String)? = nil
     ) throws -> WorktreeMergeResult {
         let leases = try [repoPath, worktreePath].map(WorkspaceLease.requireIdle)
         defer { withExtendedLifetime(leases) {} }
+        if let verified, try cleanHead(in: worktreePath, branch: branchName, artifact: verified.artifact) != verified.head {
+            throw PipelineError.validation("验收期间工作树已变更，请重新合回")
+        }
+        let source = verified?.head ?? branchName
         let targetBranch = (try? runGit(args: ["rev-parse", "--abbrev-ref", "HEAD"], in: repoPath))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "HEAD"
 
@@ -236,7 +252,7 @@ public struct WorktreeManager: Sendable {
         }
 
         // 1. Non-destructive conflict preflight (leaves main working tree 100% untouched on conflict)
-        let preflight = runGitRaw(args: ["merge-tree", "--write-tree", "HEAD", branchName], in: repoPath)
+        let preflight = runGitRaw(args: ["merge-tree", "--write-tree", "HEAD", source], in: repoPath)
         if preflight.status != 0 {
             let detail = preflight.stdout.isEmpty ? preflight.stderr : preflight.stdout
             let summary = detail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -251,7 +267,7 @@ public struct WorktreeManager: Sendable {
 
         // 2. Clean merge into current main branch with automatic `git merge --abort` recovery (R14)
         let mergeRun = runGitRaw(
-            args: ["merge", "--no-ff", branchName, "-m", "Merge worker branch \(branchName)"],
+            args: ["merge", "--no-ff", source, "-m", "Merge worker branch \(branchName)"],
             in: repoPath
         )
         if mergeRun.status != 0 {

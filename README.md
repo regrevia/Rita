@@ -5,8 +5,8 @@
 <h1 align="center">Rita</h1>
 
 <p align="center">
-  <strong>你能使用到的最简单的多 Agent 版 DeepSeek Harness。</strong><br/>
-  <strong>The simplest multi-agent DeepSeek Harness you can actually use.</strong>
+  <strong>让不同 Agent 在同一项目里分工、交接，由插件验收交付物。</strong><br/>
+  <strong>Coordinate agents across providers and verify their work with plugins.</strong>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
 
 ## 简体中文
 
-**极简、快捷、可随意魔改的多 Agent 版 DeepSeek Harness。**
+**在 Mac 上用群聊分工，用 CLI 复用流程，用插件检查交付文件。**
 
 基于单进程 **Swift 6 运行时 + SQLite WAL（16 张核心表）**，Rita 把 **Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness**、**WorkBuddy** 与自定义 API Agent 收拢进一个原生 **macOS 15+ SwiftUI 工作台**（macOS 26/27 自动启用 Liquid Glass），同时提供统一 CLI 管线（`rita run`）与零依赖本地 Web 端（`rita web`）。
 
@@ -44,6 +44,8 @@
    - 工作区元数据集中存于 `workspace_state`（乐观锁 + `rita state undo` + 审计日志）。**撤销边界**：`rita state undo` 仅撤销工作区元数据；源码回退依赖 Git 检查点（仅恢复已跟踪路径）。
 4. **内置可选插件市场（默认关闭，零打扰）**
    - 默认保持极简界面；在设置（`⌘,`）开启**内置插件市场**后，可从 [regrevia/rita-market](https://github.com/regrevia/rita-market) 浏览、安装、一键开关进程外 JSON-RPC 2.0 插件（支持 Python / Node.js / 原生二进制，具备并发钩子与连续异常自动隔离）。
+
+   - CLI 支持[插件验收](docs/RITA_CLI_PIPELINE.md#插件验收)。修正交付文件后可单独重跑验收，保留前面各步的模型输出。
 
 ### 快速开始（macOS 15+，Apple Silicon）
 
@@ -77,7 +79,7 @@ rita web --port 4789                      # 启动零依赖本地 Web 端
 
 ## English
 
-**The simplest multi-agent DeepSeek Harness you can actually use.**
+**Coordinate agents across providers and verify their work with plugins.**
 
 Built on a single-process **Swift 6 runtime + SQLite WAL (16 core tables)**, Rita brings **Claude Code**, **Codex**, **Antigravity**, **DeepSeek Harness**, **WorkBuddy**, and custom API agents into a calm **native macOS 15+ SwiftUI workbench** (with Liquid Glass on macOS 26/27), paired with a unified CLI pipeline (`rita run`) and a zero-dependency local Web UI (`rita web`).
 
@@ -93,6 +95,7 @@ Built on a single-process **Swift 6 runtime + SQLite WAL (16 core tables)**, Rit
    - Coding tasks run inside isolated Git worktrees with dirty main-tree refusal, `git merge-tree --write-tree` conflict preflight, and automatic `git merge --abort` rollback.
    - **Undo scope**: `rita state undo` reverses workspace metadata only; source rollback uses Git checkpoints (tracked paths).
 4. **Opt-In Built-In Plugin Market (Off by Default)**
+   - Use a [verification plugin](docs/RITA_CLI_PIPELINE.md#插件验收) to check a pipeline artifact. Fix the file and resume without rerunning completed agents.
    - Clean by default. Enable **Plugin Market** in Settings (`⌘,`) to browse, install, and toggle out-of-process JSON-RPC 2.0 plugins from [regrevia/rita-market](https://github.com/regrevia/rita-market) (Python, Node.js, or native binaries with parallel hooks and 3-strike quarantine).
 
 ### Enforced vs. Delegated Boundaries
