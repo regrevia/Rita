@@ -7,7 +7,7 @@ import RitaRuntime
 
 @MainActor
 final class ConversationInteractionTests: XCTestCase {
-    func testCustomModelCancelSaveAndSend() async throws {
+    func testModelSelectionAppliesImmediatelyToNextRequest() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -51,15 +51,9 @@ final class ConversationInteractionTests: XCTestCase {
         let modelField = L10n.pick("自定义模型 ID", "Custom model ID")
         try await press(modelField)
         try await enter("discarded", in: modelField)
-        let save = L10n.pick("保存", "Save")
-        _ = try await control(.button, label: save)
-        try await press(L10n.pick("取消", "Cancel"))
-        try await waitForDismissal()
+        try await press(L10n.pick("自定义模型 ID", "Custom model ID"))
         XCTAssertNil(store.modelOverride(threadID: id, botID: bot.id))
-
-        try await press(model)
         try await press("configured-a")
-        try await press(save)
         try await waitForDismissal()
         XCTAssertEqual(store.modelOverride(threadID: id, botID: bot.id), "configured-a")
         try await press(L10n.pick("发送", "Send"))
@@ -74,7 +68,6 @@ final class ConversationInteractionTests: XCTestCase {
 
         try await press(model)
         try await press("configured-b")
-        try await press(save)
         try await waitForDismissal()
         store.composerText = "next request"
         try await press(L10n.pick("发送", "Send"))
@@ -223,16 +216,26 @@ final class ConversationInteractionTests: XCTestCase {
         try await press(L10n.pick("模型", "Model"))
         try await press("Claude Code")
         try await press("sonnet")
-        let back = L10n.pick("返回成员", "Back to members")
-        try await press(back)
+        _ = try await control(.staticText, label: L10n.pick("会话模型", "Chat models"))
         try await press("Codex")
-        try await press(L10n.pick("自定义模型 ID", "Custom model ID"))
-        try await enter("test-group-model", in: L10n.pick("自定义模型 ID", "Custom model ID"))
-        try await press(back)
-        try await press(L10n.pick("保存", "Save"))
-        try await waitForDismissal()
         XCTAssertEqual(store.modelOverride(threadID: thread.id, botID: "engine:claude"), "sonnet")
-        XCTAssertEqual(store.modelOverride(threadID: thread.id, botID: "engine:codex"), "test-group-model")
+        _ = try await control(.button, label: L10n.pick("返回成员", "Back to members"))
+        // The scroll view's children aren't always exposed by AppKit. Click the first configured row.
+        let popover = try XCTUnwrap(NSApp.windows.first { $0.isVisible && $0 != window && $0.accessibilityRole() == .popover })
+        let bounds = try XCTUnwrap(popover.contentView?.bounds)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let click = try XCTUnwrap(NSEvent.mouseEvent(with: type,
+                location: NSPoint(x: bounds.midX, y: bounds.maxY - 145), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: popover.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            popover.sendEvent(click)
+        }
+        try await press("Claude Code")
+        XCTAssertEqual(store.modelOverride(threadID: thread.id, botID: "engine:codex"), catalog[0]["id"])
+        try await press(L10n.pick("默认模型", "Default model"))
+        _ = try await control(.button, label: "Codex")
+        XCTAssertNil(store.modelOverride(threadID: thread.id, botID: "engine:claude"))
+        XCTAssertEqual(store.modelOverride(threadID: thread.id, botID: "engine:codex"), catalog[0]["id"])
     }
 
     func testPluginDeveloperCreatesChecksAndPreviewsProjectSource() async throws {
@@ -325,7 +328,7 @@ final class ConversationInteractionTests: XCTestCase {
             let value: Any? = node.accessibilityValue?() as Any?
             if node.accessibilityRole?() == role, node.isAccessibilityEnabled?() != false,
                label == nil || node.accessibilityPlaceholderValue?() == label || node.accessibilityLabel?() == label
-                || node.accessibilityTitle?() == label || value as? String == label {
+                || node.accessibilityTitle?() == label || (node.accessibilityLabel?() == nil && value as? String == label) {
                 return node
             }
             for child in node.accessibilityChildren?() ?? [] {

@@ -175,7 +175,7 @@ struct MainWorkspaceView: View {
             .id("\(store.uiGeneration)-\(selectedLanguage)")
         }
         .navigationTitle(navigationTitleText)
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {

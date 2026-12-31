@@ -150,6 +150,7 @@ struct ConversationView: View {
                     .padding(.top, 20)
                     .frame(maxWidth: .infinity)
                 }
+                .clipped()
                 .defaultScrollAnchor(.bottom)
                 .ritaSoftScrollEdge()
                 .task(id: store.searchTargetID) {
@@ -831,7 +832,7 @@ private struct ThreadModelPicker: View {
     @State private var choices: [String] = []
     @State private var editingCustom = false
     @State private var loading = false
-    @State private var drafts: [String: String] = [:]
+    @State private var customID = ""
     @State private var saving = false
     @State private var failed = false
 
@@ -844,12 +845,21 @@ private struct ThreadModelPicker: View {
     }
 
     private func value(for bot: RitaBotProfile) -> String {
-        drafts[bot.id] ?? store.modelOverride(threadID: threadID, botID: bot.id) ?? ""
+        store.modelOverride(threadID: threadID, botID: bot.id) ?? ""
     }
 
     private func choose(_ model: String, for bot: RitaBotProfile) {
+        guard !saving else { return }
+        saving = true
         failed = false
-        drafts[bot.id] = model == (store.modelOverride(threadID: threadID, botID: bot.id) ?? "") ? nil : model
+        Task {
+            if model != value(for: bot) {
+                failed = !(await store.setModels([bot.id: model], threadID: threadID))
+            }
+            saving = false
+            guard !failed, store.selectedThreadID == threadID else { return }
+            if isGroup { selectedID = "" } else { dismiss() }
+        }
     }
 
     private func row(_ key: String, selected: Bool = false, action: @escaping () -> Void,
@@ -911,9 +921,6 @@ private struct ThreadModelPicker: View {
             Spacer(minLength: 0)
             Text(model).font(.system(size: 11 * scale)).foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle).monospacedDigit()
-            if drafts[bot.id] != nil {
-                Circle().fill(.secondary).frame(width: 5, height: 5)
-            }
             Image(systemName: "chevron.right").font(.system(size: 10 * scale)).foregroundStyle(.tertiary)
         }
         .accessibilityLabel(bot.name)
@@ -936,10 +943,12 @@ private struct ThreadModelPicker: View {
                     Text(L10n.pick("会话模型", "Chat models"))
                 }
                 Spacer()
-                if loading { ProgressView().controlSize(.small) }
+                if loading || saving { ProgressView().controlSize(.small) }
                 if let bot = selectedBot, bot.engineID != .dsh {
                     RitaIconButton(editingCustom ? "chevron.up" : "pencil",
                                    help: L10n.pick("自定义模型 ID", "Custom model ID")) {
+                        customID = value(for: bot)
+                        failed = false
                         editingCustom.toggle()
                     }
                 }
@@ -963,10 +972,8 @@ private struct ThreadModelPicker: View {
                     }
                     .id(bot.id)
                     if editingCustom {
-                        TextField(L10n.pick("自定义模型 ID", "Custom model ID"), text: Binding(
-                            get: { value(for: bot) },
-                            set: { choose($0, for: bot) }
-                        ))
+                        TextField(L10n.pick("自定义模型 ID", "Custom model ID"), text: $customID)
+                        .onSubmit { choose(customID.trimmingCharacters(in: .whitespacesAndNewlines), for: bot) }
                         .textFieldStyle(.plain)
                         .padding(.horizontal, 10)
                         .frame(height: 32 * scale)
@@ -978,24 +985,6 @@ private struct ThreadModelPicker: View {
                     ForEach(targets) { memberRow($0) }
                 }
             }
-            Divider().opacity(0.55)
-            HStack {
-                Button(L10n.pick("取消", "Cancel")) { dismiss() }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(L10n.pick("保存", "Save")) {
-                    saving = true
-                    Task {
-                        failed = !(await store.setModels(drafts, threadID: threadID))
-                        saving = false
-                        if !failed { dismiss() }
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(saving || drafts.isEmpty)
-            }
-            .padding(.horizontal, 8)
             if failed {
                 Text(L10n.pick("保存失败，请检查模型 ID 和写入权限", "Check the model ID and write access"))
                     .font(.system(size: 11 * scale)).foregroundStyle(RitaPalette.statusError)
@@ -1007,6 +996,7 @@ private struct ThreadModelPicker: View {
         .padding(10)
         .task(id: selectedBot?.id) {
             hovered = nil
+            failed = false
             editingCustom = false
             choices = []
             loading = false
