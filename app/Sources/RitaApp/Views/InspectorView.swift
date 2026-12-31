@@ -2,7 +2,6 @@ import SwiftUI
 import AppKit
 import WebKit
 import Quartz
-import UniformTypeIdentifiers
 import RitaProtocol
 
 /// DSH-inspired plugin-extensible right Inspector:
@@ -341,7 +340,7 @@ struct InspectorView: View {
 
                     if usesQuickLook(url) {
                         FileQuickLook(url: url).id(url)
-                    } else if ["md", "markdown"].contains(url.pathExtension.lowercased()) {
+                    } else if AttachmentKind.detect(url) == .markdown {
                         ScrollView {
                             RitaMarkdownView(markdown: filePreviewContent, onQuoteFile: { store.attachFile(path: $0) })
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -636,10 +635,8 @@ struct InspectorView: View {
     }
 
     private func usesQuickLook(_ url: URL) -> Bool {
-        let ext = url.pathExtension.lowercased()
-        if ["doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "rtf"].contains(ext) { return true }
-        guard let type = UTType(filenameExtension: ext) else { return false }
-        return [UTType.image, .pdf, .movie, .audio].contains { type.conforms(to: $0) }
+        let kind = AttachmentKind.detect(url)
+        return kind.large || kind == .audio
     }
 
     private func loadPreview(for url: URL?) {

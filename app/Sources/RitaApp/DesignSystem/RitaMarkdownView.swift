@@ -3,8 +3,6 @@ import AppKit
 import ImageIO
 import QuickLookThumbnailing
 
-import UniformTypeIdentifiers
-
 struct CustomFileOpener: Identifiable, Codable, Equatable {
     var id: String { appPath }
     let name: String
@@ -134,7 +132,7 @@ private actor FileArtwork {
         let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         let key = "\(thumbnail):\(modified?.timeIntervalSince1970 ?? 0):\(path)" as NSString
         if let cached = images.object(forKey: key) { return cached }
-        let image: CGImage?
+        var image: CGImage?
         if thumbnail, let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
             image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -142,12 +140,15 @@ private actor FileArtwork {
                 kCGImageSourceThumbnailMaxPixelSize: 360,
                 kCGImageSourceShouldCacheImmediately: true
             ] as CFDictionary)
-        } else if thumbnail {
+        }
+        if thumbnail && image == nil {
             let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 174, height: 138),
                                                        scale: 2, representationTypes: .thumbnail)
             image = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).cgImage
-        } else {
-            var rect = CGRect(x: 0, y: 0, width: 28, height: 28)
+        }
+        if image == nil {
+            let side: CGFloat = thumbnail ? 160 : 32
+            var rect = CGRect(x: 0, y: 0, width: side, height: side)
             image = NSWorkspace.shared.icon(forFile: path).cgImage(forProposedRect: &rect, context: nil, hints: nil)
         }
         if let image { images.setObject(image, forKey: key, cost: image.bytesPerRow * image.height) }
@@ -163,7 +164,7 @@ private struct FileArtworkView: View {
     var body: some View {
         Group {
             if let image { Image(decorative: image, scale: 2).resizable() }
-            else { Image(systemName: thumbnail ? "questionmark" : "doc").foregroundStyle(.secondary) }
+            else { Image(systemName: "doc").foregroundStyle(.secondary) }
         }
         .task(id: path) {
             image = nil
@@ -249,8 +250,64 @@ struct RitaFileLinkChip: View {
     }
 }
 
-/// Antigravity-style rounded square image attachment thumbnail (60×60pt)
-/// with native `dsh-chat-link-actions` right-click & click-to-open.
+private extension AttachmentKind {
+    var symbol: (name: String, color: Color) {
+        switch self {
+        case .markdown: ("doc.richtext", .blue)
+        case .code: ("chevron.left.forwardslash.chevron.right", .indigo)
+        case .text: ("doc.plaintext", .secondary)
+        case .image: ("photo", .blue)
+        case .pdf: ("doc.text", .red)
+        case .document: ("doc.richtext", .blue)
+        case .sheet: ("tablecells", .green)
+        case .slides: ("rectangle.on.rectangle", .orange)
+        case .movie: ("film", .purple)
+        case .audio: ("waveform", .pink)
+        case .archive: ("doc.zipper", .brown)
+        case .folder: ("folder.fill", .blue)
+        case .system: ("doc", .secondary)
+        case .unknown: ("questionmark", .secondary)
+        }
+    }
+}
+
+struct AttachmentStrip: View {
+    @Environment(\.ritaScale) private var scale
+    let items: [MessageAttachment]
+    let quote: (String) -> Void
+    var remove: ((String) -> Void)? = nil
+
+    // Preserve attachment order. Three compact rows fit beside one large preview.
+    static func columns(_ items: [MessageAttachment]) -> [[MessageAttachment]] {
+        var columns: [[MessageAttachment]] = []
+        for item in items {
+            if !item.kind.large, let last = columns.last, last.count < 3, last.first?.kind.large == false {
+                columns[columns.count - 1].append(item)
+            } else {
+                columns.append([item])
+            }
+        }
+        return columns
+    }
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(Self.columns(items), id: \.first?.id) { column in
+                    VStack(alignment: .leading, spacing: 7 * scale) {
+                        ForEach(column) { item in
+                            RitaAttachmentThumbnail(attachment: item, onQuoteToComposer: quote,
+                                                    onRemove: remove.map { action in { action(item.id) } })
+                        }
+                    }
+                }
+            }
+            .padding(2)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct RitaAttachmentThumbnail: View {
     @Environment(AppStore.self) private var store
     @Environment(\.ritaScale) private var scale
@@ -272,42 +329,44 @@ struct RitaAttachmentThumbnail: View {
 
     var body: some View {
         let url = URL(fileURLWithPath: attachment.path)
-        let known = attachment.isDirectory || UTType(filenameExtension: url.pathExtension)?.isDeclared == true
+        let kind = attachment.kind
+        let shape = RoundedRectangle(cornerRadius: 10 * scale, style: .continuous)
         Button {
             store.previewFile(url)
         } label: {
             VStack(alignment: .leading, spacing: 6 * scale) {
-                Group {
-                    if known {
-                        FileArtworkView(path: attachment.path, thumbnail: !attachment.isDirectory)
-                            .scaledToFit()
-                    } else {
-                        Image(systemName: "questionmark").foregroundStyle(.secondary)
-                    }
+                if kind.large {
+                    FileArtworkView(path: attachment.path, thumbnail: true)
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 5 * scale))
                 }
-                .font(.system(size: 26 * scale))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                HStack(spacing: 5 * scale) {
-                    if known {
+                HStack(spacing: 6 * scale) {
+                    if kind == .system {
                         FileArtworkView(path: attachment.path, thumbnail: false)
-                            .frame(width: 14 * scale, height: 14 * scale)
+                            .frame(width: 16 * scale, height: 16 * scale)
                     } else {
-                        Image(systemName: "questionmark").foregroundStyle(.secondary)
+                        Image(systemName: kind.symbol.name)
+                            .foregroundStyle(kind.symbol.color)
+                            .frame(width: 16 * scale)
                     }
                     Text(attachment.displayName)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .truncationMode(.middle)
                 }
-                .font(.system(size: 12 * scale))
+                .font(.system(size: (kind.large ? 12 : 13) * scale))
+                .padding(.trailing, !kind.large && onRemove != nil ? 18 * scale : 0)
             }
-            .padding(9 * scale)
-            .frame(width: 122 * scale, height: 122 * scale)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 9 * scale)
+            .padding(.vertical, kind.large ? 9 * scale : 0)
+            .frame(width: (kind.large ? 122 : 212) * scale, height: (kind.large ? 122 : 36) * scale, alignment: .leading)
+            .background(Color.primary.opacity(isHovered ? 0.055 : 0.015), in: shape)
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(attachment.displayName)
         .overlay {
-            RoundedRectangle(cornerRadius: 10 * scale)
-                .strokeBorder(Color.primary.opacity(isHovered ? 0.24 : 0.09))
+            shape.strokeBorder(Color.primary.opacity(isHovered ? 0.24 : 0.09))
         }
         .overlay(alignment: .topTrailing) {
             if let onRemove, isHovered {

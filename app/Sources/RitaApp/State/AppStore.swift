@@ -15,25 +15,66 @@ struct TurnDiffInfo: Equatable {
     var rolledBack: Bool = false
 }
 
+enum AttachmentKind {
+    case markdown, code, text, image, pdf, document, sheet, slides, movie, audio, archive, folder, system, unknown
+
+    static func detect(_ url: URL, directory: Bool = false) -> Self {
+        if directory { return .folder }
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "md", "markdown", "mdown", "mkd", "mkdn", "mdx", "rmd", "qmd": return .markdown
+        case "pdf": return .pdf
+        case "doc", "docx", "docm", "pages", "rtf", "rtfd", "odt", "epub": return .document
+        case "xls", "xlsx", "xlsm", "numbers", "ods": return .sheet
+        case "ppt", "pptx", "pptm", "key", "odp": return .slides
+        case "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "svg", "ico", "psd": return .image
+        case "mp4", "mov", "webm", "mkv", "avi", "m4v": return .movie
+        case "mp3", "wav", "flac", "ogg", "opus", "m4a": return .audio
+        case "zip", "gz", "tgz", "tar", "bz2", "xz", "7z", "rar", "zst": return .archive
+        case "ts", "tsx", "jsx", "vue", "svelte", "rs", "go", "kt", "dart", "lua", "py", "rb", "sql",
+             "sh", "zsh", "js", "mjs", "cjs", "css", "scss", "html", "xml", "json", "jsonl", "jsonc",
+             "yaml", "yml", "toml", "ini", "conf", "env", "plist", "diff", "patch": return .code
+        case "csv", "tsv", "log", "txt", "tex", "rst": return .text
+        default: break
+        }
+        if ["makefile", "dockerfile", ".gitignore", ".env", "cmakelists.txt"].contains(url.lastPathComponent.lowercased()) { return .code }
+        if ["readme", "license", "changelog"].contains(url.lastPathComponent.lowercased()) { return .text }
+        guard let type = UTType(filenameExtension: ext), type.isDeclared else { return .unknown }
+        if type.conforms(to: .image) { return .image }
+        if type.conforms(to: .movie) { return .movie }
+        if type.conforms(to: .audio) { return .audio }
+        if type.conforms(to: .archive) { return .archive }
+        if type.conforms(to: .sourceCode) { return .code }
+        if type.conforms(to: .text) { return .text }
+        return .system
+    }
+
+    var large: Bool {
+        switch self {
+        case .image, .movie, .pdf, .document, .sheet, .slides: true
+        default: false
+        }
+    }
+}
+
 struct MessageAttachment: Identifiable, Equatable {
     let id: String
     let path: String
     let displayName: String
-    let isImage: Bool
-    let isDirectory: Bool
+    let kind: AttachmentKind
+    var isImage: Bool { kind == .image }
+    var isDirectory: Bool { kind == .folder }
 
     static func from(path: String) -> MessageAttachment {
         let url = URL(fileURLWithPath: path)
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
-        let ext = url.pathExtension.lowercased()
         let name = url.lastPathComponent.isEmpty ? path : url.lastPathComponent
         return MessageAttachment(
             id: UUID().uuidString,
             path: path,
             displayName: isDir.boolValue ? "\(name)/" : name,
-            isImage: !isDir.boolValue && UTType(filenameExtension: ext)?.conforms(to: .image) == true,
-            isDirectory: isDir.boolValue
+            kind: .detect(url, directory: isDir.boolValue)
         )
     }
 }

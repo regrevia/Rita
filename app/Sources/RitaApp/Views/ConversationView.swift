@@ -587,20 +587,8 @@ struct ConversationView: View {
                     .padding(.horizontal, 4)
                 }
                 if !store.pendingAttachments.isEmpty {
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 8) {
-                            ForEach(store.pendingAttachments) { item in
-                                RitaAttachmentThumbnail(
-                                    attachment: item,
-                                    onQuoteToComposer: { store.attachFile(path: $0) },
-                                    onRemove: { store.removePendingAttachment(id: item.id) }
-                                )
-                            }
-                        }
-                        .padding(.horizontal, 2)
-                        .padding(.top, 2)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
+                    AttachmentStrip(items: store.pendingAttachments, quote: { store.attachFile(path: $0) },
+                                    remove: { store.removePendingAttachment(id: $0) })
                 }
                 HStack(alignment: .bottom, spacing: 10) {
                     MentionComposerTextView(
@@ -1413,15 +1401,8 @@ private struct MessageRowView: View, Equatable {
             Spacer(minLength: 120)
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.attachments.isEmpty {
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 8) {
-                            ForEach(message.attachments) { item in
-                                RitaAttachmentThumbnail(attachment: item, onQuoteToComposer: onQuoteFile)
-                            }
-                        }
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .defaultScrollAnchor(.trailing)
+                    AttachmentStrip(items: message.attachments, quote: onQuoteFile)
+                        .defaultScrollAnchor(.trailing)
                 }
 
                 if let replyPreview = message.replyPreview, !replyPreview.isEmpty {

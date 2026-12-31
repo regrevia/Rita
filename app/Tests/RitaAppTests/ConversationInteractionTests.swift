@@ -82,6 +82,45 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(NSApp.windows.filter(\.isVisible).compactMap(\.contentView).contains { containsOffice($0) })
     }
 
+    func testAttachmentKindsAndPreview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("回复全文.md")
+        try "# 标题".write(to: url, atomically: true, encoding: .utf8)
+        let icon = try XCTUnwrap(NSImage(systemSymbolName: "photo", accessibilityDescription: nil))
+        try XCTUnwrap(icon.tiffRepresentation).write(to: root.appendingPathComponent("cover.tiff"))
+        let files = ["回复全文.md", "main.swift", "data.zip", "cover.tiff", "guide.MARKDOWN", "x.ritaundefined"]
+            .map { MessageAttachment.from(path: root.appendingPathComponent($0).path) }
+        XCTAssertEqual(files.map(\.kind), [.markdown, .code, .archive, .image, .markdown, .unknown])
+        XCTAssertEqual(AttachmentStrip.columns(files).map(\.count), [3, 1, 2])
+        XCTAssertEqual(MessageAttachment.from(path: root.path).kind, .folder)
+        for ext in ["pdf", "pptx", "docx", "xlsx", "webp", "mov"] {
+            XCTAssertTrue(AttachmentKind.detect(root.appendingPathComponent("test." + ext)).large, ext)
+        }
+        _ = NSApplication.shared
+        let store = AppStore()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 170),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: AttachmentStrip(items: files, quote: { _ in })
+            .environment(store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(150))
+        let view = try XCTUnwrap(window.contentView)
+        let point = view.convert(NSPoint(x: 70, y: view.isFlipped ? 20 : view.bounds.height - 20), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let click = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            window.sendEvent(click)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.previewFileURL, url)
+        XCTAssertEqual(store.inspectorTab, .files)
+    }
+
     func testReplyFilePreservesMarkdown() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
