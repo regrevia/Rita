@@ -48,10 +48,14 @@ public actor PluginHost {
         self.homeDirectory = homeDirectory
     }
 
+    private var discoveryGeneration = 0
+
     // MARK: - Discovery & Trust Boundary
 
     @discardableResult
     public func discover(projectRoot: String? = nil, extraSearchDirs: [String] = []) async -> [DiscoveredPlugin] {
+        discoveryGeneration &+= 1
+        let generation = discoveryGeneration
         // (directoryPath, defaultEnabledIfUnseen)
         var searchSpecs: [(dir: String, defaultEnabled: Bool)] = [
             ((homeDirectory as NSString).appendingPathComponent(".config/rita/plugins"), true)
@@ -71,7 +75,7 @@ public actor PluginHost {
 
         for spec in searchSpecs {
             guard let entries = try? fm.contentsOfDirectory(atPath: spec.dir) else { continue }
-            for entry in entries.sorted() {
+            for entry in entries.sorted() where !entry.hasPrefix(".") {
                 let pluginDir = (spec.dir as NSString).appendingPathComponent(entry)
                 let manifestPath = (pluginDir as NSString).appendingPathComponent("plugin.json")
                 guard fm.fileExists(atPath: manifestPath),
@@ -81,7 +85,13 @@ public actor PluginHost {
                 }
 
                 let saved = try? await store.getPluginState(pluginID: manifest.id)
-                let isEnabled = saved?.enabled ?? spec.defaultEnabled
+                let isEnabled: Bool
+                let state = saved.flatMap { try? JSONDecoder().decode([String: JSONValue].self, from: Data($0.stateJSON.utf8)) }
+                if let source = state?["rita_source"] {
+                    isEnabled = saved?.enabled == true && source == .string(Self.canonicalPath(pluginDir))
+                } else {
+                    isEnabled = spec.defaultEnabled && (saved?.enabled ?? true)
+                }
                 discovered[manifest.id] = DiscoveredPlugin(
                     manifest: manifest,
                     directoryPath: pluginDir,
@@ -90,6 +100,7 @@ public actor PluginHost {
             }
         }
 
+        guard generation == discoveryGeneration else { return listPlugins() }
         self.pluginsByID = discovered
         self.consecutiveFailures.removeAll()
         self.quarantineUntil.removeAll()
@@ -100,17 +111,33 @@ public actor PluginHost {
         pluginsByID.values.sorted { $0.manifest.id < $1.manifest.id }
     }
 
+    private static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    func disableForInstallation(id: String) async throws {
+        let saved = try await store.getPluginState(pluginID: id)
+        try await store.upsertPluginState(PluginStateRecord(pluginID: id, enabled: false, stateJSON: saved?.stateJSON ?? "{}"))
+    }
+
     public func setPluginEnabled(id: String, enabled: Bool) async throws -> DiscoveredPlugin {
         guard let existing = pluginsByID[id] else {
             throw PluginHostError.pluginNotFound(id)
         }
         let existingState = try await store.getPluginState(pluginID: id)
         var state = existingState?.stateJSON ?? "{}"
-        if enabled, existing.manifest.tools.contains(where: { $0.pipelineVerifier == true }) {
+        if enabled {
+            let report = preflightCheck(manifest: existing.manifest, directoryPath: existing.directoryPath)
+            if let problem = report.conflicts.first(where: { $0.severity == "error" }) {
+                throw PluginInstallerError.blocked(problem.message)
+            }
             guard case .object(var fields) = try RitaJSON.makeDecoder().decode(JSONValue.self, from: Data(state.utf8)) else {
                 throw PluginHostError.rpcFailed("插件状态格式无效")
             }
-            fields["rita_verifier"] = .string(try Self.verifierIdentity(existing))
+            fields["rita_source"] = .string(Self.canonicalPath(existing.directoryPath))
+            if existing.manifest.tools.contains(where: { $0.pipelineVerifier == true }) {
+                fields["rita_verifier"] = .string(try Self.verifierIdentity(existing))
+            }
             state = String(decoding: try RitaJSON.makeEncoder().encode(JSONValue.object(fields)), as: UTF8.self)
         }
         try await store.upsertPluginState(
@@ -483,7 +510,7 @@ public actor PluginHost {
                 message: "安全拦截：入口文件越界（\(candidate.entrypoint)）",
                 resolution: "入口文件必须位于插件目录内部，已禁止启用。"
             ))
-        } else if !FileManager.default.fileExists(atPath: entryURL.path) {
+        } else if (try? entryURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) != true {
             conflicts.append(PluginConflict(
                 kind: .entrypointInvalid,
                 severity: "error",

@@ -43,8 +43,8 @@ final class ConversationInteractionTests: XCTestCase {
 
         let model = L10n.pick("模型", "Model")
         try await press(model)
-        let draft = try await control(.textField)
-        draft.setAccessibilityValue?("discarded")
+        let modelField = L10n.pick("自定义模型 ID", "Custom model ID")
+        try await enter("discarded", in: modelField)
         let save = L10n.pick("保存", "Save")
         _ = try await control(.button, label: save)
         try await press(L10n.pick("取消", "Cancel"))
@@ -52,9 +52,7 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertNil(store.modelOverride(threadID: id, botID: bot.id))
 
         try await press(model)
-        let field = try await control(.textField)
-        XCTAssertEqual((field as? NSAccessibilityProtocol)?.accessibilityValue() as? String, "")
-        field.setAccessibilityValue?("sonnet")
+        try await enter("sonnet", in: modelField)
         try await press(save)
         try await waitForDismissal()
         XCTAssertEqual(store.modelOverride(threadID: id, botID: bot.id), "sonnet")
@@ -69,12 +67,65 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(args.contains("--model\nsonnet\n"))
     }
 
+    func testPluginDeveloperCreatesChecksAndPreviewsProjectSource() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let core = try RitaRuntimeCore(config: config)
+        let project = try await core.createProject(CreateProjectRequest(name: "Workspace", rootPath: root.path))
+        let store = AppStore(runtimeCore: core)
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "rita.plugins.developer")
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 490),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = NSHostingView(rootView: PluginMarketplaceView(store: store)
+            .defaultAppStorage(defaults).environment(\.accessibilityEnabled, true))
+        window.contentView = view
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        try await press(L10n.pick("新建插件", "New Plugin"))
+        try await enter("fixture-panel", in: "my-plugin")
+        try await press(L10n.pick("创建", "Create"))
+        let reload = L10n.pick("重新检查并加载", "Check and reload")
+        window.setContentSize(NSSize(width: 390, height: 490))
+        try await press(reload)
+        let plugin = try XCTUnwrap(store.discoveredPlugins.first { $0.id == "fixture-panel" })
+        XCTAssertFalse(plugin.enabled)
+        let toggle = try await control(.checkBox, label: plugin.manifest.name)
+        XCTAssertTrue(toggle.accessibilityPerformPress?() == true)
+        let preview = L10n.pick("预览面板", "Preview panel")
+        _ = try await control(.button, label: preview)
+        XCTAssertTrue(store.discoveredPlugins.contains { $0.id == plugin.id && $0.enabled })
+        try await press(preview)
+        _ = try await control(.staticText, label: "Hello from fixture-panel")
+        try await press(L10n.pick("完成", "Done"))
+    }
+
     private func waitForDismissal() async throws {
         for _ in 0..<80 {
             try await Task.sleep(for: .milliseconds(40))
             if !NSApp.windows.contains(where: { $0.isVisible && $0.accessibilityRole() == .popover }) { return }
         }
         XCTFail("Model popover did not close")
+    }
+
+    private func enter(_ text: String, in placeholder: String) async throws {
+        let field = try await control(.textField, label: placeholder)
+        let input = try XCTUnwrap(field as? NSTextField ?? (field as? NSTextFieldCell)?.controlView as? NSTextField)
+        XCTAssertEqual(input.stringValue, "")
+        let window = try XCTUnwrap(input.window)
+        XCTAssertTrue(window.makeFirstResponder(input))
+        let editor = try XCTUnwrap(input.currentEditor())
+        editor.insertText(text)
     }
 
     private func press(_ label: String) async throws {
@@ -85,8 +136,10 @@ final class ConversationInteractionTests: XCTestCase {
     private func control(_ role: NSAccessibility.Role, label: String? = nil) async throws -> AnyObject {
         // SwiftUI controls expose AppKit accessibility selectors without always conforming to NSAccessibilityProtocol.
         func find(_ node: AnyObject) -> AnyObject? {
+            let value: Any? = node.accessibilityValue?() as Any?
             if node.accessibilityRole?() == role, node.isAccessibilityEnabled?() != false,
-               label == nil || node.accessibilityLabel?() == label || node.accessibilityTitle?() == label {
+               label == nil || node.accessibilityPlaceholderValue?() == label || node.accessibilityLabel?() == label
+                || node.accessibilityTitle?() == label || value as? String == label {
                 return node
             }
             for child in node.accessibilityChildren?() ?? [] {

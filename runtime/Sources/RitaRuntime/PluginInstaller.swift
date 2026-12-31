@@ -3,6 +3,8 @@ import RitaProtocol
 
 public enum PluginInstallerError: Error, LocalizedError, Sendable, Equatable {
     case invalidSource(String)
+    case blocked(String)
+    case alreadyExists(String)
     case invalidPluginID(String)
     case manifestMissing(String)
     case gitCloneFailed(String)
@@ -10,6 +12,8 @@ public enum PluginInstallerError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
+        case .blocked(let reason): return reason
+        case .alreadyExists(let path): return "目录已存在，未覆盖文件：\(path)"
         case .invalidSource(let s): return "无效的插件来源：\(s)"
         case .invalidPluginID(let id): return "非法插件 ID（仅允许小写字母、数字、._-，禁止路径穿越）：\(id)"
         case .manifestMissing(let s): return "目录中缺少 plugin.json：\(s)"
@@ -124,6 +128,42 @@ public actor PluginInstaller {
         return Self.defaultRegistryEntries
     }
 
+    /// Create editable project source. Never replace an existing directory or execute its contents.
+    public static func createProjectPlugin(id: String, projectRoot: String) throws -> URL {
+        guard isValidPluginID(id) else { throw PluginInstallerError.invalidPluginID(id) }
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: projectRoot).standardizedFileURL.resolvingSymlinksInPath()
+        let parent = root.appendingPathComponent("plugins", isDirectory: true)
+        guard fm.fileExists(atPath: root.path), parent.resolvingSymlinksInPath() == parent else {
+            throw PluginInstallerError.invalidSource(projectRoot)
+        }
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let folder = parent.appendingPathComponent(id, isDirectory: true)
+        guard !fm.fileExists(atPath: folder.path) else { throw PluginInstallerError.alreadyExists(folder.path) }
+        let manifest = PluginManifest(id: id, name: id, version: "0.1.0", entrypoint: "run.py",
+                                      inspectorPanels: [PluginInspectorPanelManifest(id: "preview", title: id)])
+        let script = """
+        import json
+        import sys
+
+        request = json.loads(sys.stdin.readline())
+        response = {"jsonrpc": "2.0", "id": request["id"]}
+        if request["method"] == "ui/renderPanel":
+            response["result"] = {"label": {"text": "Hello from \(id)", "tone": "neutral"}}
+        else:
+            response["error"] = {"code": -32601, "message": "Unknown method"}
+        print(json.dumps(response))
+
+        """
+        let staging = parent.appendingPathComponent(".rita-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: staging) }
+        try Data(script.utf8).write(to: staging.appendingPathComponent("run.py"))
+        try RitaJSON.makeEncoder(prettyPrinted: true).encode(manifest).write(to: staging.appendingPathComponent("plugin.json"))
+        try fm.moveItem(at: staging, to: folder)
+        return folder
+    }
+
     // MARK: - Static Preflight Check (Zero Execution)
 
     public func checkLocal(path: String) async throws -> PluginPreflightReport {
@@ -135,6 +175,7 @@ public actor PluginInstaller {
             throw PluginInstallerError.manifestMissing(expanded)
         }
         let manifest = try RitaJSON.makeDecoder().decode(PluginManifest.self, from: data)
+        guard Self.isValidPluginID(manifest.id) else { throw PluginInstallerError.invalidPluginID(manifest.id) }
         return await pluginHost.preflightCheck(manifest: manifest, directoryPath: dirURL.path)
     }
 
@@ -146,7 +187,7 @@ public actor PluginInstaller {
             return false
         }
         let range = NSRange(id.startIndex..<id.endIndex, in: id)
-        return regex.firstMatch(in: id, range: range) != nil
+        return regex.firstMatch(in: id, range: range)?.range == range
     }
 
     private func validatedDestinationDir(for pluginID: String) throws -> URL {
@@ -155,7 +196,7 @@ public actor PluginInstaller {
         }
         let baseCanonical = userPluginsDir.resolvingSymlinksInPath()
         let dest = baseCanonical.appendingPathComponent(pluginID, isDirectory: true).resolvingSymlinksInPath()
-        guard dest.deletingLastPathComponent().path == baseCanonical.path else {
+        guard dest.deletingLastPathComponent().path == baseCanonical.path, dest.lastPathComponent == pluginID else {
             throw PluginInstallerError.invalidPluginID(pluginID)
         }
         return dest
@@ -213,15 +254,27 @@ public actor PluginInstaller {
         let destDir = try validatedDestinationDir(for: manifest.id)
 
         let report = await pluginHost.preflightCheck(manifest: manifest, directoryPath: sourceDir.path)
-
-        if fm.fileExists(atPath: destDir.path) {
-            try fm.removeItem(at: destDir)
+        if let problem = report.conflicts.first(where: { $0.severity == "error" }) {
+            throw PluginInstallerError.blocked(problem.message)
         }
+        let source = sourceDir.standardizedFileURL.resolvingSymlinksInPath().path
+        guard source != destDir.path, !source.hasPrefix(destDir.path + "/"), !destDir.path.hasPrefix(source + "/") else {
+            throw PluginInstallerError.invalidSource(source)
+        }
+        let staging = userPluginsDir.appendingPathComponent(".install-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: staging) }
         do {
-            try fm.copyItem(at: sourceDir, to: destDir)
-            let gitDir = destDir.appendingPathComponent(".git")
+            try fm.copyItem(at: sourceDir, to: staging)
+            let gitDir = staging.appendingPathComponent(".git")
             if fm.fileExists(atPath: gitDir.path) {
-                try? fm.removeItem(at: gitDir)
+                try fm.removeItem(at: gitDir)
+            }
+            _ = try PluginHost.resolveSafeEntrypoint(pluginDir: staging.path, entrypoint: manifest.entrypoint)
+            try await pluginHost.disableForInstallation(id: manifest.id)
+            if fm.fileExists(atPath: destDir.path) {
+                _ = try fm.replaceItemAt(destDir, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: destDir)
             }
         } catch {
             throw PluginInstallerError.copyFailed(error.localizedDescription)
@@ -229,9 +282,7 @@ public actor PluginInstaller {
 
         // Security P0: newly installed plugins NEVER auto-enable; explicit user opt-in is required.
         _ = await pluginHost.discover(projectRoot: projectRoot)
-        _ = try? await pluginHost.setPluginEnabled(id: manifest.id, enabled: false)
-        let discovered = await pluginHost.listPlugins().first(where: { $0.id == manifest.id })
-            ?? DiscoveredPlugin(manifest: manifest, directoryPath: destDir.path, enabled: false)
+        let discovered = DiscoveredPlugin(manifest: manifest, directoryPath: destDir.path, enabled: false)
 
         return PluginInstallResult(plugin: discovered, report: report, installedPath: destDir.path)
     }
@@ -239,9 +290,8 @@ public actor PluginInstaller {
     public func uninstall(id: String, projectRoot: String? = nil) async throws {
         try FileManager.default.createDirectory(at: userPluginsDir, withIntermediateDirectories: true)
         let destDir = try validatedDestinationDir(for: id)
-        if FileManager.default.fileExists(atPath: destDir.path) {
-            try FileManager.default.removeItem(at: destDir)
-        }
+        guard FileManager.default.fileExists(atPath: destDir.path) else { throw PluginHostError.pluginNotFound(id) }
+        try FileManager.default.removeItem(at: destDir)
         _ = await pluginHost.discover(projectRoot: projectRoot)
     }
 

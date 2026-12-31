@@ -511,6 +511,50 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(redacted, "Request failed for sk-***9988")
     }
 
+    func testPluginDevelopmentSeparatesProjectAndInstalledCopies() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let other = root.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let store = try SQLiteStore(path: root.appendingPathComponent("test.db").path)
+        let host = PluginHost(store: store, homeDirectory: root.path)
+        let installer = PluginInstaller(pluginHost: host, homeDirectory: root.path)
+        let id = "my-panel"
+        let source = try PluginInstaller.createProjectPlugin(id: id, projectRoot: root.path)
+        _ = try PluginInstaller.createProjectPlugin(id: id, projectRoot: other.path)
+        XCTAssertThrowsError(try PluginInstaller.createProjectPlugin(id: id, projectRoot: root.path))
+        XCTAssertThrowsError(try PluginInstaller.createProjectPlugin(id: "../demo", projectRoot: root.path))
+        let report = try await installer.checkLocal(path: source.path)
+        XCTAssertTrue(report.isSafeToEnable)
+        _ = await host.discover(projectRoot: root.path)
+        _ = try await host.setPluginEnabled(id: id, enabled: true)
+        let second = await host.discover(projectRoot: other.path)
+        XCTAssertEqual(second.first?.enabled, false)
+        let first = await host.discover(projectRoot: root.path)
+        XCTAssertEqual(first.first?.enabled, true)
+
+        let installed = try await installer.install(source: source.path)
+        let copy = URL(fileURLWithPath: installed.installedPath).appendingPathComponent("run.py")
+        let original = try Data(contentsOf: copy)
+        do {
+            _ = try await installer.install(source: installed.installedPath)
+            XCTFail("A plugin must not replace itself")
+        } catch PluginInstallerError.invalidSource { }
+        let entry = source.appendingPathComponent("run.py")
+        try FileManager.default.removeItem(at: entry)
+        do {
+            _ = try await installer.install(source: source.path)
+            XCTFail("Missing entrypoint should fail before replacement")
+        } catch PluginInstallerError.blocked { }
+        XCTAssertEqual(try Data(contentsOf: copy), original)
+        try Data("print('updated')".utf8).write(to: entry)
+        let update = try await installer.install(source: source.path)
+        XCTAssertFalse(update.plugin.enabled)
+        XCTAssertEqual(try Data(contentsOf: copy), try Data(contentsOf: entry))
+        try await installer.uninstall(id: id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: entry.path))
+    }
+
     func testPluginHostDiscoveryAndJSONRPCRenderPanel() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

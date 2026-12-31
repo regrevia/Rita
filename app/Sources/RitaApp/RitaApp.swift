@@ -29,6 +29,9 @@ struct RitaDesktopApp: App {
                 .task {
                     await store.bootstrap()
                 }
+                .onChange(of: store.selectedProject?.rootPath) { _, _ in
+                    Task { await store.loadPlugins() }
+                }
                 .onAppear {
                     installZoomScrollMonitor()
                 }

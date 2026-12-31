@@ -1590,11 +1590,29 @@ final class AppStore {
         }
     }
 
+    func createPlugin(id: String) async throws -> URL {
+        guard let root = selectedProject?.rootPath else { throw PluginInstallerError.blocked(L10n.pick("请先选择项目", "Select a project first")) }
+        guard !discoveredPlugins.contains(where: { $0.id == id }) else { throw PluginInstallerError.alreadyExists(id) }
+        let folder = try await Task.detached {
+            try PluginInstaller.createProjectPlugin(id: id, projectRoot: root)
+        }.value
+        await loadPlugins()
+        return folder
+    }
+
+    func checkPlugin(path: String) async throws -> PluginPreflightReport {
+        guard let core = runtimeCore else { throw PluginInstallerError.blocked(L10n.pick("运行时未就绪", "Runtime unavailable")) }
+        return try await core.pluginInstaller.checkLocal(path: path)
+    }
+
     func loadPlugins() async {
         guard let core = runtimeCore else { return }
-        let discovered = await core.discoverPlugins(projectRoot: selectedProject?.rootPath)
+        let root = selectedProject?.rootPath
+        let discovered = await core.discoverPlugins(projectRoot: root)
+        let conflicts = await core.pluginHost.activeConflicts()
+        guard root == selectedProject?.rootPath else { return }
         self.discoveredPlugins = discovered
-        self.pluginConflicts = await core.pluginHost.activeConflicts()
+        self.pluginConflicts = conflicts
 
         // Rebuild plugin-registered inspector panels deterministically (auto-namespaced on conflict)
         registeredInspectorPanels.removeAll { $0.pluginID != nil }
@@ -1642,23 +1660,29 @@ final class AppStore {
         }
     }
 
-    func uninstallPlugin(id: String) async {
-        guard let core = runtimeCore else { return }
+    func uninstallPlugin(id: String) async -> Bool {
+        guard let core = runtimeCore else { return false }
         do {
             try await core.pluginInstaller.uninstall(id: id, projectRoot: selectedProject?.rootPath)
             await loadPlugins()
+            lastErrorMessage = nil
+            return true
         } catch {
             lastErrorMessage = error.localizedDescription
+            return false
         }
     }
 
-    func togglePlugin(id: String, enabled: Bool) async {
-        guard let core = runtimeCore else { return }
+    func togglePlugin(id: String, enabled: Bool) async -> Bool {
+        guard let core = runtimeCore else { return false }
         do {
             _ = try await core.setPluginEnabled(id: id, enabled: enabled)
             await loadPlugins()
+            lastErrorMessage = nil
+            return true
         } catch {
             lastErrorMessage = error.localizedDescription
+            return false
         }
     }
 

@@ -487,6 +487,11 @@ struct RitaCLIMain {
                     print("  [\(c.severity.uppercased())] \(c.message) -> \(c.resolution)")
                 }
             }
+        case "init":
+            guard args.count == 2 else { throw CLIError("用法: rita plugins init <plugin_id>") }
+            let folder = try PluginInstaller.createProjectPlugin(id: args[1], projectRoot: cwd)
+            print(folder.path)
+            print("rita plugins check plugins/\(args[1])")
         case "check":
             guard args.count >= 2 else {
                 fputs("用法: rita plugins check <local_plugin_dir>\n", stderr)
@@ -495,13 +500,14 @@ struct RitaCLIMain {
             let report = try await core.pluginInstaller.checkLocal(path: args[1])
             print("静态预检：\(report.pluginName) (\(report.pluginID) v\(report.version))")
             if report.conflicts.isEmpty {
-                print("✅ 未发现冲突或兼容性问题，可安全安装。")
+                print("静态预检通过，未运行插件。")
             } else {
                 for c in report.conflicts {
                     print("[\(c.severity.uppercased())] \(c.message)")
                     print("  处理建议：\(c.resolution)")
                 }
             }
+            guard report.isSafeToEnable else { throw CLIError("插件预检未通过") }
         case "install":
             guard args.count >= 2 else {
                 fputs("用法: rita plugins install <local_dir | owner/repo | git_url>\n", stderr)
@@ -528,7 +534,7 @@ struct RitaCLIMain {
             let updated = try await core.setPluginEnabled(id: args[1], enabled: sub == "enable")
             print("已\(updated.enabled ? "启用" : "禁用")插件: \(updated.id)")
         default:
-            fputs("未知 plugins 子命令: \(sub)（支持 list|check|install|uninstall|enable|disable）\n", stderr)
+            fputs("未知 plugins 子命令: \(sub)（支持 list|init|check|install|uninstall|enable|disable）\n", stderr)
             Darwin.exit(1)
         }
     }
@@ -893,7 +899,7 @@ struct RitaCLIMain {
           rita secret bind --ref <name> [--kind api-key|webhook|token]
                                                    原生隐藏输入框绑定凭据到 Keychain
           rita secret delete --ref <name>          删除 Keychain 凭据
-          rita plugins list|check|install|uninstall|enable|disable
+          rita plugins list|init|check|install|uninstall|enable|disable
                                                    管理本地 JSON-RPC 2.0 插件
           rita state schema|dump|patch|undo        权威工作台状态引擎（乐观锁 + 单事务 + 一键撤回）
           rita worktree list|create|remove         管理按需 Git Worktree 隔离分支

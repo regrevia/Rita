@@ -3,9 +3,6 @@ import AppKit
 import RitaProtocol
 import RitaRuntime
 
-/// Native macOS Plugin Manager & Official Marketplace view (accessible from top sidebar `插件`).
-/// Follows Rita's 4-layer UI spec: zero card soup, 860pt centered reading column,
-/// static preflight conflict advisories, and one-click install/uninstall/toggle.
 struct PluginMarketplaceView: View {
     @Bindable var store: AppStore
     @State private var selectedTab: Int = 0 // 0 = 插件市场, 1 = 已安装
@@ -13,106 +10,219 @@ struct PluginMarketplaceView: View {
     @State private var searchQuery: String = ""
     @State private var installingID: String?
     @State private var statusBanner: String?
+    @State private var statusIsWarning = false
     @State private var statusIsError: Bool = false
 
+    @AppStorage("rita.plugins.developer") private var developer = false
+    @State private var creating = false
+    @State private var newID = ""
+    @State private var removal: DiscoveredPlugin?
+    @State private var preview: DiscoveredPlugin?
+    @State private var busy = false
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                // Segmented switcher + Search + Import icon
-                HStack(spacing: 10) {
-                    Picker("", selection: $selectedTab) {
-                        Text(L10n.t("plugins.tab_marketplace")).tag(0)
-                        Text(L10n.fmt("plugins.tab_installed", store.discoveredPlugins.count)).tag(1)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 220)
-
+        VStack(alignment: .leading, spacing: 16) {
+            ViewThatFits(in: .horizontal) {
+                HStack { tabs; Spacer(); controls }
+                VStack(alignment: .leading, spacing: 10) { tabs; controls }
+            }
+            if developer && selectedTab == 1 {
+                developerTools
+            }
+            if let banner = statusBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: statusIsError || statusIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(statusIsError ? RitaPalette.statusError : (statusIsWarning ? RitaPalette.statusWarning : RitaPalette.statusReady))
+                    Text(banner)
+                        .font(.callout)
+                        .foregroundStyle(statusIsError ? RitaPalette.statusError : .primary)
                     Spacer()
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
+                    Button {
+                        statusBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField(L10n.t("plugins.search"), text: $searchQuery)
-                            .textFieldStyle(.plain)
-                            .font(.subheadline)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .frame(width: 190)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    RitaIconButton("folder.badge.plus", help: L10n.t("plugins.import_local")) {
-                        importLocalPlugin()
-                    }
-                    .accessibilityLabel(L10n.t("plugins.import_local"))
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(L10n.pick("关闭", "Dismiss"))
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            ViewThatFits(in: .vertical) {
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView { content }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+        .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth, alignment: .leading)
+        .padding(.horizontal, 24)
+        .padding(.top, 20)
+        .frame(maxWidth: .infinity, alignment: .top)
+        .background(Color(nsColor: .textBackgroundColor))
+        .monospacedDigit()
+        .disabled(busy)
+        .onAppear { if developer { selectedTab = 1 } }
+        .task { await store.loadPlugins() }
+        .onChange(of: store.selectedProjectID) { _, _ in
+            statusBanner = nil
+            creating = false
+            preview = nil
+            removal = nil
+        }
+        .task(id: selectedTab) { if selectedTab == 0 { await store.loadMarketplace() } }
+        .onChange(of: developer) { _, on in
+            creating = false
+            if on { selectedTab = 1 }
+        }
+        .onChange(of: selectedTab) { _, _ in searchQuery = ""; creating = false }
+        .sheet(item: $preview) { plugin in
+            PluginPreview(store: store, plugin: plugin)
+        }
+        .alert(L10n.pick("卸载插件？", "Uninstall plugin?"), isPresented: Binding(
+            get: { removal != nil }, set: { if !$0 { removal = nil } }
+        ), presenting: removal) { plugin in
+            Button(L10n.t("plugins.uninstall"), role: .destructive) {
+                perform {
+                    let ok = await store.uninstallPlugin(id: plugin.id)
+                    statusIsError = !ok
+                    statusBanner = ok ? L10n.pick("已卸载 \(plugin.manifest.name)", "Removed \(plugin.manifest.name)") : store.lastErrorMessage
+                }
+            }
+            Button(L10n.pick("取消", "Cancel"), role: .cancel) {}
+        } message: { plugin in Text(plugin.manifest.name) }
+    }
 
-                if let banner = statusBanner {
-                    HStack(spacing: 8) {
-                        Image(systemName: statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(statusIsError ? RitaPalette.statusError : RitaPalette.statusReady)
-                        Text(banner)
-                            .font(.callout)
-                            .foregroundStyle(statusIsError ? RitaPalette.statusError : .primary)
-                        Spacer()
-                        Button {
-                            statusBanner = nil
-                        } label: {
-                            Image(systemName: "xmark")
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // Active multi-plugin conflict summary
+            if !store.pluginConflicts.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(RitaPalette.statusWarning)
+                        Text(L10n.pick("多插件兼容性提示（\(store.pluginConflicts.count)）", "Plugin Compatibility Advisories (\(store.pluginConflicts.count))"))
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    ForEach(store.pluginConflicts) { conflict in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(conflict.message)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(conflict.severity == "error" ? RitaPalette.statusError : .primary)
+                            Text(conflict.resolution)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderless)
+                        .padding(.top, 2)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RitaPalette.statusWarning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
 
-                // Active multi-plugin conflict summary
-                if !store.pluginConflicts.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(RitaPalette.statusWarning)
-                            Text(L10n.pick("多插件兼容性提示（\(store.pluginConflicts.count)）", "Plugin Compatibility Advisories (\(store.pluginConflicts.count))"))
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        ForEach(store.pluginConflicts) { conflict in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(conflict.message)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(conflict.severity == "error" ? RitaPalette.statusError : .primary)
-                                Text(conflict.resolution)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.top, 2)
+            if selectedTab == 0 {
+                categoryFilterBar
+                if filteredMarketplace.isEmpty { noResults } else { marketplaceList }
+            } else {
+                installedList
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var tabs: some View {
+        Picker(L10n.t("plugins.title"), selection: $selectedTab) {
+            Text(L10n.t("plugins.tab_marketplace")).tag(0)
+            Text(L10n.fmt("plugins.tab_installed", store.discoveredPlugins.count)).tag(1)
+        }
+        .pickerStyle(.segmented).labelsHidden().fixedSize()
+    }
+
+    private var controls: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField(L10n.t("plugins.search"), text: $searchQuery).textFieldStyle(.plain)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(minWidth: 150, maxWidth: 220)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            Menu {
+                Button(L10n.t("plugins.import_local")) { chooseFolder(checkOnly: false) }
+                Divider()
+                Toggle(L10n.pick("开发者模式", "Developer Mode"), isOn: $developer)
+            } label: { Image(systemName: "ellipsis.circle").frame(width: 26, height: 26) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel(L10n.pick("更多插件操作", "More plugin actions"))
+            .help(L10n.pick("导入与开发者模式", "Import and Developer Mode"))
+        }
+    }
+
+    private var developerTools: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(store.selectedProject?.name ?? L10n.pick("未选择项目", "No project"), systemImage: "hammer")
+                    .lineLimit(1).foregroundStyle(.secondary)
+                Spacer()
+                Button(L10n.pick("检查目录…", "Check Folder…")) { chooseFolder(checkOnly: true) }
+                Button(L10n.pick("新建插件", "New Plugin")) { creating = true; newID = ""; statusBanner = nil }
+                    .disabled(store.selectedProject == nil || creating)
+            }
+            if creating {
+                HStack {
+                    TextField("my-plugin", text: $newID)
+                        .accessibilityLabel(L10n.pick("插件 ID", "Plugin ID"))
+                    Button(L10n.pick("取消", "Cancel")) { creating = false }
+                    Button(L10n.pick("创建", "Create")) {
+                        perform {
+                            let folder = try await store.createPlugin(id: newID)
+                            creating = false
+                            searchQuery = ""
+                            statusBanner = L10n.pick("已创建 plugins/\(folder.lastPathComponent)，尚未启用", "Created plugins/\(folder.lastPathComponent), disabled")
                         }
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RitaPalette.statusWarning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!PluginInstaller.isValidPluginID(newID))
                 }
-
-                if selectedTab == 0 {
-                    categoryFilterBar
-                    marketplaceList
-                } else {
-                    installedList
+                if !newID.isEmpty && !PluginInstaller.isValidPluginID(newID) {
+                    Text(L10n.pick("以小写字母或数字开头，可用点、短横线和下划线，最多 64 字符", "Start with a lowercase letter or digit. Use letters a–z, digits, dots, hyphens or underscores. Max 64."))
+                        .foregroundStyle(RitaPalette.statusError)
                 }
             }
-            .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth, alignment: .leading)
-            .padding(.horizontal, 32)
-            .padding(.vertical, 24)
-            .frame(maxWidth: .infinity)
         }
-        .background(Color(nsColor: .textBackgroundColor))
-        .task {
-            await store.loadMarketplace()
-            await store.loadPlugins()
+        .controlSize(.small)
+        .font(.callout)
+    }
+
+    private var noResults: some View {
+        Text(L10n.pick("没有匹配的插件", "No matching plugins")).foregroundStyle(.secondary).padding(.vertical, 20)
+    }
+
+    private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        statusIsWarning = false
+        statusIsError = false
+        statusBanner = nil
+        Task {
+            defer { busy = false }
+            do { try await action() }
+            catch { statusIsError = true; statusBanner = error.localizedDescription }
         }
+    }
+
+    private func pluginSwitch(_ plugin: DiscoveredPlugin) -> some View {
+        Toggle(plugin.manifest.name, isOn: Binding(get: { plugin.enabled }, set: { enabled in
+            perform {
+                if !(await store.togglePlugin(id: plugin.id, enabled: enabled)) {
+                    statusIsError = true
+                    statusBanner = store.lastErrorMessage ?? L10n.pick("操作失败", "Could not change plugin state")
+                }
+            }
+        })).toggleStyle(.switch).labelsHidden()
     }
 
     // MARK: - Category Filter Bar (DSH-inspired, zero clutter)
@@ -199,53 +309,19 @@ struct PluginMarketplaceView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
 
-                        if !entry.slots.isEmpty {
-                            HStack(spacing: 6) {
-                                ForEach(entry.slots, id: \.self) { slot in
-                                    Text(slot)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                }
-                            }
-                            .padding(.top, 2)
-                        }
                     }
 
                     Spacer()
 
                     if let installed = store.discoveredPlugins.first(where: { $0.id == entry.id }) {
-                        Toggle("", isOn: Binding(
-                            get: { installed.enabled },
-                            set: { newVal in
-                                Task { await store.togglePlugin(id: installed.id, enabled: newVal) }
-                            }
-                        ))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .help(installed.enabled ? L10n.pick("已启用", "Enabled") : L10n.pick("已停用", "Disabled"))
+                        pluginSwitch(installed)
                     } else if installingID == entry.id {
                         ProgressView()
                             .controlSize(.small)
                             .padding(.trailing, 8)
                     } else {
                         Button(L10n.t("plugins.install")) {
-                            Task {
-                                installingID = entry.id
-                                defer { installingID = nil }
-                                if let res = await store.installPlugin(source: entry.repoURL) {
-                                    statusIsError = false
-                                    let warnCount = res.report.conflicts.count
-                                    statusBanner = warnCount == 0
-                                        ? L10n.pick("已安装并启用 \(res.plugin.manifest.name)", "Installed and enabled \(res.plugin.manifest.name)")
-                                        : L10n.pick("已安装 \(res.plugin.manifest.name)（检测到 \(warnCount) 项兼容性提示，已自动隔离处理）", "Installed \(res.plugin.manifest.name) (\(warnCount) advisories, isolated)")
-                                } else {
-                                    statusIsError = true
-                                    statusBanner = store.lastErrorMessage ?? L10n.pick("安装失败", "Installation failed")
-                                }
-                            }
+                            install(entry.repoURL, id: entry.id)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
@@ -261,83 +337,155 @@ struct PluginMarketplaceView: View {
     // MARK: - Installed List
 
     private var installedList: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = store.discoveredPlugins.filter { plugin in
+            query.isEmpty || [plugin.id, plugin.manifest.name, plugin.manifest.description ?? ""]
+                .contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+        return VStack(alignment: .leading, spacing: 0) {
             if store.discoveredPlugins.isEmpty {
-                Text(L10n.t("plugins.empty"))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 24)
-            } else {
-                ForEach(store.discoveredPlugins) { plugin in
-                    HStack(alignment: .center, spacing: 14) {
-                        RitaSymbolIcon("puzzlepiece.extension", slotSize: 24, weight: .medium, color: plugin.enabled ? RitaPalette.slateIndigo : .secondary)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 8) {
-                                Text(plugin.manifest.name)
-                                    .font(.headline)
-                                Text("v\(plugin.manifest.version)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                Text(L10n.t("plugins.empty")).foregroundStyle(.secondary).padding(.vertical, 20)
+            } else if matches.isEmpty {
+                noResults
+            }
+            ForEach(matches) { plugin in
+                let folder = URL(fileURLWithPath: plugin.directoryPath)
+                let userCopy = folder.path == URL(fileURLWithPath: NSHomeDirectory())
+                    .appendingPathComponent(".config/rita/plugins").appendingPathComponent(plugin.id).path
+                HStack(spacing: 12) {
+                    RitaSymbolIcon("puzzlepiece.extension", slotSize: 22, weight: .medium,
+                                   color: plugin.enabled ? RitaPalette.slateIndigo : .secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(plugin.manifest.name).font(.headline).foregroundStyle(.primary).lineLimit(2)
+                        if developer {
+                            if plugin.id != plugin.manifest.name {
+                                Text(plugin.id).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1)
                             }
-                            if let desc = plugin.manifest.description, !desc.isEmpty {
-                                Text(desc)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            Text(plugin.directoryPath)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary.opacity(0.75))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            Text(plugin.manifest.entrypoint).font(.caption).lineLimit(1).truncationMode(.middle)
+                        } else if let description = plugin.manifest.description {
+                            Text(description).font(.subheadline).lineLimit(2)
                         }
-
-                        Spacer()
-
-                        Toggle("", isOn: Binding(
-                            get: { plugin.enabled },
-                            set: { newVal in
-                                Task { await store.togglePlugin(id: plugin.id, enabled: newVal) }
-                            }
-                        ))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-
-                        RitaIconButton("trash", help: L10n.t("plugins.uninstall")) {
-                            Task {
-                                await store.uninstallPlugin(id: plugin.id)
-                                statusIsError = false
-                                statusBanner = L10n.pick("已卸载 \(plugin.manifest.name)", "Uninstalled \(plugin.manifest.name)")
-                            }
-                        }
+                        HStack(spacing: 8) {
+                            Text("v\(plugin.manifest.version)")
+                            if !userCopy { Text(L10n.pick("项目插件", "Project plugin")) }
+                        }.font(.caption)
                     }
-                    .padding(.vertical, 12)
-
-                    Divider().opacity(0.45)
+                    .foregroundStyle(.secondary).help(folder.path)
+                    Spacer(minLength: 0)
+                    if developer {
+                        if plugin.manifest.inspectorPanels.contains(where: { $0.renderMode == .declarative }) {
+                            RitaIconButton("play", help: L10n.pick("预览面板", "Preview panel")) { preview = plugin }
+                                .disabled(!plugin.enabled)
+                        }
+                        RitaIconButton("arrow.clockwise", help: L10n.pick("重新检查并加载", "Check and reload")) { check(folder) }
+                    }
+                    pluginSwitch(plugin)
+                    Menu {
+                        Button(L10n.pick("在访达中显示", "Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+                        Button(L10n.pick("复制插件 ID", "Copy Plugin ID")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(plugin.id, forType: .string)
+                        }
+                        if userCopy {
+                            Divider()
+                            Button(L10n.t("plugins.uninstall"), role: .destructive) { removal = plugin }
+                        }
+                    } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel(plugin.manifest.name)
                 }
+                .padding(.vertical, 12)
+                .accessibilityElement(children: .contain)
+                Divider()
             }
         }
     }
 
-    private func importLocalPlugin() {
+    private func check(_ folder: URL) {
+        perform {
+            let report = try await store.checkPlugin(path: folder.path)
+            statusIsError = !report.isSafeToEnable
+            statusIsWarning = !statusIsError && !report.conflicts.isEmpty
+            if report.conflicts.isEmpty {
+                statusBanner = L10n.pick("\(report.pluginName) 静态检查通过", "\(report.pluginName) passed static checks")
+            } else {
+                statusBanner = report.conflicts.prefix(3).map(\.message).joined(separator: "\n")
+            }
+            await store.loadPlugins()
+        }
+    }
+
+    private func install(_ source: String, id: String? = nil) {
+        perform {
+            installingID = id
+            defer { installingID = nil }
+            if let result = await store.installPlugin(source: source) {
+                selectedTab = 1
+                searchQuery = ""
+                let name = result.plugin.manifest.name
+                statusBanner = L10n.pick("已安装 \(name)，尚未启用", "Installed \(name), disabled")
+            } else {
+                statusIsError = true
+                statusBanner = store.lastErrorMessage ?? L10n.pick("安装失败", "Installation failed")
+            }
+        }
+    }
+
+    private func chooseFolder(checkOnly: Bool) {
         let panel = NSOpenPanel()
-        panel.title = L10n.pick("选择包含 plugin.json 的插件目录", "Select Plugin Directory Containing plugin.json")
-        panel.prompt = L10n.pick("静态预检并导入", "Preflight & Import")
+        panel.title = L10n.pick("选择包含 plugin.json 的目录", "Choose a folder containing plugin.json")
+        panel.prompt = checkOnly ? L10n.pick("检查", "Check") : L10n.pick("导入", "Import")
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            Task {
-                if let res = await store.installPlugin(source: url.path) {
-                    statusIsError = false
-                    selectedTab = 1
-                    statusBanner = L10n.pick("已导入并启用 \(res.plugin.manifest.name)", "Imported and enabled \(res.plugin.manifest.name)")
-                } else {
-                    statusIsError = true
-                    statusBanner = store.lastErrorMessage ?? L10n.pick("导入失败", "Import failed")
+            if checkOnly { check(url) } else { install(url.path) }
+        }
+    }
+}
+
+private struct PluginPreview: View {
+    let store: AppStore
+    let plugin: DiscoveredPlugin
+    @Environment(\.dismiss) private var dismiss
+    @State private var panelID = ""
+    @State private var descriptor: UIElementDescriptor?
+    @State private var failed = false
+
+    var body: some View {
+        let panels = plugin.manifest.inspectorPanels.filter { $0.renderMode == .declarative }
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(plugin.manifest.name).font(.headline)
+                Spacer()
+                Button(L10n.pick("完成", "Done")) { dismiss() }
+            }
+            if panels.count > 1 {
+                Picker(L10n.pick("面板", "Panel"), selection: $panelID) {
+                    ForEach(panels) { panel in Text(panel.title).tag(panel.id) }
                 }
             }
+            if let descriptor {
+                ViewThatFits(in: .vertical) {
+                    PluginDescriptorView(descriptor: descriptor).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { PluginDescriptorView(descriptor: descriptor) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else if failed {
+                Text(L10n.pick("预览失败，请检查入口和面板响应", "Preview failed. Check the entrypoint and panel response."))
+                    .foregroundStyle(RitaPalette.statusError)
+            } else { ProgressView().controlSize(.small) }
+        }
+        .monospacedDigit().padding(20).frame(width: 400, height: 280, alignment: .topLeading)
+        .onAppear { panelID = panels.first?.id ?? "" }
+        .task(id: panelID) {
+            guard !panelID.isEmpty else { return }
+            descriptor = nil
+            failed = false
+            let result = try? await store.renderPluginPanel(pluginID: plugin.id, panelID: panelID)
+            guard !Task.isCancelled else { return }
+            descriptor = result
+            failed = result == nil
         }
     }
 }
