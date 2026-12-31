@@ -20,6 +20,7 @@ struct SidebarView: View {
     @State private var isAgentsCollapsed: Bool = true
     @State private var isPinnedCollapsed: Bool = false
     @State private var showAllPluginTopItems: Bool = false
+    @AppStorage("rita.builtin.office") private var officeEnabled = true
     @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
 
     @Environment(\.ritaScale) private var scale
@@ -266,7 +267,10 @@ struct SidebarView: View {
             Task { await store.handleSidebarSelectionChange(newValue) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            sidebarFooter
+            VStack(spacing: 0) {
+                if officeEnabled { AgentOffice(store: store) }
+                sidebarFooter
+            }
         }
         .sheet(item: $renamingBot) { bot in
             renameSheet(title: L10n.t("sidebar.rename_agent")) {

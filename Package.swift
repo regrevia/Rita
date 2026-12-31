@@ -43,7 +43,7 @@ let package = Package(
             dependencies: ["RitaProtocol", "RitaRuntime"],
             path: "app/Sources/RitaApp",
             resources: [
-                .process("Resources")
+                .process("Resources"), .copy("Office")
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),

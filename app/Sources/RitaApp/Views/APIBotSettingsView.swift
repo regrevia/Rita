@@ -19,6 +19,7 @@ struct APIBotSettingsView: View {
     @State private var isProbingModels = false
     @State private var validationError: String?
     @State private var customOpeners: [CustomFileOpener] = RitaFileActionHelper.customOpeners()
+    @AppStorage("rita.builtin.office") private var officeEnabled = true
     @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
 
     private let presetSymbols = [
@@ -39,6 +40,8 @@ struct APIBotSettingsView: View {
                 }
 
                 Section(L10n.pick("内置插件", "Built-in Plugins")) {
+                    Toggle(L10n.pick("Agent 办公室", "Agent Office"), isOn: $officeEnabled)
+                    if officeEnabled { OfficeIntervalPicker() }
                     Toggle(isOn: $pluginMarketEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L10n.pick("插件市场", "Plugin Market"))

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 import XCTest
 import RitaProtocol
 import RitaRuntime
@@ -7,6 +8,102 @@ import RitaRuntime
 
 @MainActor
 final class ConversationInteractionTests: XCTestCase {
+    func testOfficeIntervalChangeRefreshesExternalRuns() async throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(60, forKey: "rita.office.interval")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let core = try RitaRuntimeCore(config: config)
+        let store = AppStore(runtimeCore: core)
+        let project = try await core.createProject(CreateProjectRequest(name: "Fixture", rootPath: root.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "CLI"))
+        let run = try await core.store.insertRun(RunRecord(threadID: thread.id, targetKind: "engine", targetID: "codex", status: .running))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 150),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: VStack {
+            OfficeIntervalPicker()
+            AgentOffice(store: store)
+        }.defaultAppStorage(defaults).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        let name = try XCTUnwrap(store.bots.first { $0.engineID == .codex }?.name)
+        try await press(name + "  " + L10n.pick("运行中", "Running"))
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
+        let fast = try await control(.radioButton, label: L10n.pick("1 秒", "1 s"))
+        _ = fast.accessibilityPerformPress?()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(defaults.integer(forKey: "rita.office.interval"), 1)
+        try await core.store.finishRun(id: run.id, status: .completed, exitCode: 0, errorMessage: nil)
+        _ = try await core.store.insertRun(RunRecord(threadID: thread.id, targetKind: "engine", targetID: "claude", status: .running))
+        let next = try XCTUnwrap(store.bots.first { $0.engineID == .claude }?.name)
+        _ = try await control(.button, label: next + "  " + L10n.pick("运行中", "Running"))
+    }
+
+    func testOfficeInteraction() async throws {
+        _ = NSApplication.shared
+        let store = AppStore()
+        let thread = ThreadRecord(projectID: "project", title: "Sample")
+        store.threads = [thread]
+        store.typingAgentsByThread[thread.id] = [.codex]
+        let rows = AgentOffice.members(store, snapshot: ["other": ["engine:codex"]])
+        XCTAssertEqual(Set(rows.compactMap(\.thread)), ["other", thread.id])
+        let row = try XCTUnwrap(rows.first { $0.thread == thread.id })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 160),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: AgentOffice(store: store).environment(\.accessibilityEnabled, true))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        try await press(row.label)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
+        try await press(AgentOffice.name)
+        _ = try await control(.radioButton, label: "2D")
+    }
+
+    func testOfficeOfflineScene() async throws {
+        _ = NSApplication.shared
+        let page = try XCTUnwrap(OfficeScene.page)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.makeKeyAndOrderFront(nil)
+        for mode in ["2d", "3d"] {
+            let web = WKWebView()
+            window.contentView = web
+            let url = try XCTUnwrap(URL(string: page.absoluteString + "#" + mode))
+            web.loadFileURL(url, allowingReadAccessTo: page.deletingLastPathComponent())
+            for _ in 0..<100 {
+                try await Task.sleep(for: .milliseconds(50))
+                if !web.isLoading { break }
+            }
+            _ = try await web.evaluateJavaScript("refresh([{key:'sample',name:'Sample',agent:'codex',status:'typing'}])")
+            for _ in 0..<100 {
+                try await Task.sleep(for: .milliseconds(50))
+                if try await web.evaluateJavaScript("office.people.size === 1 && office.cw > 0 && (location.hash !== '#3d' || office.loaded)") as? Bool == true { break }
+            }
+            // Off-screen windows may have requestAnimationFrame suspended.
+            let hits = try await web.evaluateJavaScript("office.frame(performance.now()); office.hit.length")
+            XCTAssertEqual(hits as? Int, 1)
+            let count = try await web.evaluateJavaScript("office.people.size")
+            XCTAssertEqual(count as? Int, 1)
+            if mode == "3d" {
+                let loaded = try await web.evaluateJavaScript("typeof Office3D === 'function' && Object.keys(window.models).length > 12")
+                XCTAssertEqual(loaded as? Bool, true)
+            }
+        }
+    }
+
     func testModelSelectionAppliesImmediatelyToNextRequest() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

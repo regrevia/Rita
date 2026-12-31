@@ -303,6 +303,21 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(quota?.formattedResetCountdown, "3天2小时后重置")
     }
 
+    func testOfficeSnapshotFiltersFinishedAndStaleRuns() async throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))
+        let thread = try await store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        let first = try await store.insertRun(RunRecord(threadID: thread.id, targetKind: "engine", targetID: "codex", status: .running))
+        _ = try await store.insertRun(RunRecord(threadID: thread.id, targetKind: "api_bot", targetID: "local", status: .running))
+        _ = try await store.insertRun(RunRecord(threadID: thread.id, targetKind: "engine", targetID: "old", status: .running, startedAt: .distantPast))
+        let cutoff = Date().addingTimeInterval(-60)
+        let both = try await store.runningMembers(since: cutoff)
+        XCTAssertEqual(both, [thread.id: ["engine:codex", "api:local"]])
+        try await store.finishRun(id: first.id, status: .completed, exitCode: 0, errorMessage: nil)
+        let next = try await store.runningMembers(since: cutoff)
+        XCTAssertEqual(next, [thread.id: ["api:local"]])
+    }
+
     func testChatHistoryIsBoundedAndDoesNotReplayOperationalMessages() async throws {
         let store = try SQLiteStore(path: ":memory:")
         let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))

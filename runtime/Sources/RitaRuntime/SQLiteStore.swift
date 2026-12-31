@@ -184,6 +184,7 @@ public actor SQLiteStore {
         CREATE INDEX IF NOT EXISTS idx_threads_project_id ON threads(project_id, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id, created_at ASC);
         CREATE INDEX IF NOT EXISTS idx_messages_history_page ON messages(thread_id, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_active_runs ON runs(started_at DESC) WHERE status = 'running';
         CREATE INDEX IF NOT EXISTS idx_runs_thread_id ON runs(thread_id, started_at DESC);
         CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);
         CREATE INDEX IF NOT EXISTS idx_state_audit_revision ON state_audit(revision DESC);
@@ -1305,6 +1306,31 @@ public actor SQLiteStore {
             ))
         }
         return items
+    }
+
+    /// Small cross-process snapshot. Never read message bodies or tool arguments.
+    public func runningMembers(since: Date) throws -> [String: Set<String>] {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let sql = """
+        SELECT thread_id, CASE target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || target_id
+        FROM runs WHERE status = 'running' AND finished_at IS NULL AND started_at >= ?
+        ORDER BY started_at DESC LIMIT 100
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindText(stmt, 1, formatDate(since))
+        var result: [String: Set<String>] = [:]
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return result }
+            guard step == SQLITE_ROW else { throw SQLiteStoreError.stepFailed(lastError(db)) }
+            if let thread = columnText(stmt, 0), let member = columnText(stmt, 1) {
+                result[thread, default: []].insert(member)
+            }
+        }
     }
 
     public func insertRun(_ run: RunRecord) throws -> RunRecord {

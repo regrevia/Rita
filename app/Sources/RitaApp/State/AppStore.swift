@@ -357,14 +357,38 @@ final class AppStore {
     }
     var runningThreadIDs: Set<String> { Set(streams.keys) }
     var runningMemberIDs: Set<String> {
-        if let relay = currentThreadRelay, relay.status == .running {
+        selectedThreadID.map { runningMemberIDs(in: $0) } ?? []
+    }
+
+    func runningMemberIDs(in id: String) -> Set<String> {
+        if let relay = activeRelayByThread[id], relay.status == .running {
             return Set([relay.activeParticipantKey].compactMap { $0 })
         }
-        if !currentTypingEngines.isEmpty {
-            return Set(currentTypingEngines.map { "engine:\($0.rawValue)" })
+        if let engines = typingAgentsByThread[id], !engines.isEmpty {
+            return Set(engines.map { "engine:\($0.rawValue)" })
         }
-        guard isStreaming, let id = selectedThreadID, let key = streams[id]?.singleMember else { return [] }
+        guard let stream = streams[id], !stream.task.isCancelled, let key = stream.singleMember else { return [] }
         return [key]
+    }
+
+    func externalActivity() async -> [String: Set<String>] {
+        guard let core = runtimeCore else { return [:] }
+        let local = runningThreadIDs
+        // Old CLI processes can leave orphaned rows. Live desktop tasks have no age limit.
+        let snapshot = try? await core.store.runningMembers(since: Date().addingTimeInterval(-86400))
+        return snapshot?.filter { !local.contains($0.key) && streams[$0.key] == nil } ?? [:]
+    }
+
+    func openActivity(_ id: String) async {
+        if !threads.contains(where: { $0.id == id }) {
+            guard let core = runtimeCore, let thread = try? await core.store.listThreads(threadID: id).first else { return }
+            if !projects.contains(where: { $0.id == thread.projectID }),
+               let project = try? await core.listProjects().first(where: { $0.id == thread.projectID }),
+               !projects.contains(where: { $0.id == project.id }) { projects.append(project) }
+            if !threads.contains(where: { $0.id == id }) { threads.insert(thread, at: 0) }
+        }
+        sidebarSelection = .thread(id)
+        if streams[id] == nil && messagesByThread[id] != nil { await reloadThreadMessages(threadID: id) }
     }
 
     var typingAgentsByThread: [String: [EngineID]] = [:]
