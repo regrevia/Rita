@@ -406,19 +406,16 @@ public actor RelayCoordinator {
         humanPrompt: String?,
         target: RelayResumeTarget = .humanThenPrevious
     ) async throws -> RelayRunRecord {
-        guard var latest = try await store.getLatestRelayRun(threadID: threadID) else {
+        guard var latest = try await store.getLatestRelayRun(threadID: threadID), latest.canResume else {
             throw NSError(domain: "RitaRelay", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前会话没有可恢复的接力"])
         }
-        if let prompt = humanPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
-            if latest.isDiscussion {
-                var revisions = latest.participants[0].revisions ?? []
-                revisions.append(String(prompt.prefix(1200)))
-                latest.participants[0].revisions = Array(revisions.suffix(4))
-            }
-            _ = try await store.insertMessage(
-                MessageRecord(threadID: threadID, role: .user, content: prompt)
-            )
+        let prompt = humanPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let prompt, !prompt.isEmpty, !latest.participants.isEmpty {
+            var revisions = latest.participants[0].revisions ?? []
+            revisions.append(String(prompt.prefix(1200)))
+            latest.participants[0].revisions = Array(revisions.suffix(4))
         }
+        if latest.hasEmptyReplyNotice { latest.lastHandoffReason = nil }
         let nextParticipant = RelayLifecycle.nextParticipantAfterHumanInterrupt(run: latest, target: target)
         latest.status = .running
         latest.stopReason = nil
@@ -428,7 +425,7 @@ public actor RelayCoordinator {
         latest.roundDeadlineAt = Date().addingTimeInterval(RelayProgress.defaultIdleSeconds * Double(RelayProgress.maximumWindows))
         latest.updatedAt = Date()
         // Notice: `currentRound` is NOT incremented for the human round (R15)!
-        try await store.updateRelayRun(latest)
+        try await store.commitRelayResume(latest, prompt: prompt)
         await publishRelayEvent(latest)
         return latest
     }

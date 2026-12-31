@@ -23,21 +23,25 @@ struct ConversationView: View {
     @State private var hasAnchoredBottom = false
 
     private var visibleMessages: [PrototypeMessage] {
-        Self.collapsePauseNotices(store.currentMessages.suffix(visibleMessageLimit))
+        Self.transcript(store.currentMessages.suffix(visibleMessageLimit))
     }
 
-    // Retain the most recent scroll target and leave the audit history intact.
-    static func collapsePauseNotices(_ messages: ArraySlice<PrototypeMessage>) -> [PrototypeMessage] {
-        var rows: [PrototypeMessage] = []
-        for message in messages {
-            if message.role == .system, rows.last?.role == .system,
-               message.content == rows.last?.content,
-               message.content.hasPrefix("↳ 接力已暂停") || message.content.hasPrefix("↳ Relay paused") {
-                rows.removeLast()
+    // Older runtimes also persisted relay events as chat messages. Leave the audit log intact.
+    static func transcript(_ messages: ArraySlice<PrototypeMessage>) -> [PrototypeMessage] {
+        messages.filter { message in
+            guard message.role == .system else { return true }
+            return !["↳ 接力", "↳ Relay paused", "↳ 交接给", "↳ Handoff to", "↳ 已由你暂停",
+                     "↳ 本轮接力", "↳ 检测到上次接力", "检测到上次多 Agent 接力", "圆桌已暂停"].contains {
+                message.content.hasPrefix($0)
             }
-            rows.append(message)
         }
-        return rows
+    }
+
+    private var pendingQuestion: String? {
+        guard let relay = store.currentThreadRelay, relay.status == .waitingUser,
+              relay.stopReason == .needsUser || relay.stopReason == .pingPongGuard || relay.stopReason == .maxRounds,
+              !relay.hasEmptyReplyNotice else { return nil }
+        return relay.lastHandoffReason
     }
 
     private func hasMoreAbove(in threadID: String) -> Bool {
@@ -446,6 +450,13 @@ struct ConversationView: View {
     private var floatingComposer: some View {
         RitaGlassContainer(spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
+                if let pendingQuestion {
+                    Text(pendingQuestion)
+                        .font(.body)
+                        .lineLimit(3)
+                        .help(pendingQuestion)
+                        .accessibilityLabel(pendingQuestion)
+                }
                 if let preview = store.queuedPreview, let id = store.selectedThreadID {
                     HStack(spacing: 8) {
                         Image(systemName: "text.append")
@@ -536,25 +547,45 @@ struct ConversationView: View {
                     let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && store.pendingAttachments.isEmpty
                     if !runningRelay && store.queuedPreview == nil && (!store.isStreaming || (store.canQueue && !isEmptyInput)) {
-                        let action = store.canQueue ? L10n.pick("排到下一条", "Queue next") : L10n.pick("发送", "Send")
-                        Button {
-                            Task { await store.sendMessage() }
-                        } label: {
-                            Image(systemName: store.canQueue ? "text.append" : "arrow.up")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(
-                                    isEmptyInput
-                                    ? Color.secondary.opacity(0.6)
-                                    : Color.primary
-                                )
-                                .frame(width: 30, height: 30)
+                        if isEmptyInput, let relay = activityRelay, relay.canResume, pendingQuestion == nil {
+                            let paused = relay.stopReason == .humanInterrupt
+                            let action = paused ? L10n.pick("继续接力", "Resume relay") : L10n.pick("重试当前成员", "Retry current agent")
+                            let name = relay.activeParticipant?.displayName ?? ""
+                            let detail = relay.stopReason == .timedOut ? L10n.pick("响应超时", "timed out")
+                                : relay.hasEmptyReplyNotice ? L10n.pick("未返回正文", "no reply") : ""
+                            Button {
+                                Task { await store.resumeCurrentRelay() }
+                            } label: {
+                                Image(systemName: paused ? "play.fill" : "arrow.clockwise")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 30, height: 30)
+                            }
+                            .buttonStyle(.plain)
+                            .ritaGlass(in: Circle(), interactive: true)
+                            .help([action, name, detail].filter { !$0.isEmpty }.joined(separator: " "))
+                            .accessibilityLabel(action)
+                            .disabled(store.isSending)
+                        } else {
+                            let action = store.canQueue ? L10n.pick("排到下一条", "Queue next") : L10n.pick("发送", "Send")
+                            Button {
+                                Task { await store.sendMessage() }
+                            } label: {
+                                Image(systemName: store.canQueue ? "text.append" : "arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(
+                                        isEmptyInput
+                                        ? Color.secondary.opacity(0.6)
+                                        : Color.primary
+                                    )
+                                    .frame(width: 30, height: 30)
+                            }
+                            .buttonStyle(.plain)
+                            .ritaGlass(in: Circle(), interactive: true)
+                            .help(action)
+                            .accessibilityLabel(action)
+                            .disabled(isEmptyInput || store.isSending)
+                            .keyboardShortcut(.return, modifiers: .command)
                         }
-                        .buttonStyle(.plain)
-                        .ritaGlass(in: Circle(), interactive: true)
-                        .help(action)
-                        .accessibilityLabel(action)
-                        .disabled(isEmptyInput || store.isSending)
-                        .keyboardShortcut(.return, modifiers: .command)
                     }
                 }
 

@@ -202,6 +202,12 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
         return (evidence + (participants.first?.revisions ?? []).map { "用户修订：\($0)" }).joined(separator: "\n")
     }
 
+    // Older stores encoded an empty reply as a user question, even across subsequent timeouts.
+    public var hasEmptyReplyNotice: Bool {
+        guard let reason = lastHandoffReason else { return false }
+        return reason.hasPrefix("本轮没有交付内容") || reason.hasSuffix("未返回正文，发送「继续」可重试该成员。")
+    }
+
     public var canResume: Bool {
         status == .waitingUser || (status == .aborted &&
             (stopReason == .staleRecovered || stopReason == .timedOut || stopReason == .engineError))

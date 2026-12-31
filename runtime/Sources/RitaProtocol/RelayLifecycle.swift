@@ -457,6 +457,7 @@ public enum RelayLifecycle {
         if let reason = run.lastHandoffReason, reason != participant.role {
             lines.append("交接：\(reason.prefix(360))")
         }
+        if let revision = run.participants.first?.revisions?.last { lines.append("用户修订：\(revision)") }
         if let diff = gitDiffStat, !diff.isEmpty { lines.append("Git：\(diff.prefix(800))") }
         if !deltaContext.isEmpty { lines.append("上下文：\(deltaContext.suffix(3600))") }
         return lines.joined(separator: "\n")

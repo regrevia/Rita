@@ -2130,12 +2130,15 @@ final class AppStore {
             }
         }
 
+        let continuing = currentThreadRelay?.canResume == true && pluginCommand == nil &&
+            (rawTrimmed.hasPrefix("继续") || rawTrimmed.hasPrefix("重试") ||
+             ["continue", "resume", "retry"].contains(String(rawTrimmed.prefix(while: { $0.isLetter })).lowercased()))
         let route = collaborationRoute(rawTrimmed, in: threadID)
         let relayPlan = route.plan
         let multiMentionedEngines = route.parallel
 
         if !pendingAttachments.isEmpty,
-           relayPlan?.mode == .discussion || currentThreadRelay?.status == .running || currentThreadRelay?.status == .waitingUser {
+           continuing || relayPlan?.mode == .discussion || currentThreadRelay?.status == .running || currentThreadRelay?.status == .waitingUser {
             lastErrorMessage = L10n.pick("讨论或接力进行中，请直接粘贴内容。", "Paste the contents directly during discussions or active relays.")
             return
         }
@@ -2144,8 +2147,8 @@ final class AppStore {
         // If a previous session had a paused `waiting_user` relay and the user starts a brand-new relay plan,
         // close the old waiting relay first so the new relay runs cleanly.
         if let activeRelay = currentThreadRelay,
-           activeRelay.status == .running || activeRelay.status == .waitingUser {
-            if activeRelay.status == .waitingUser, relayPlan != nil {
+           continuing || activeRelay.status == .running || activeRelay.status == .waitingUser {
+            if !continuing, activeRelay.status == .waitingUser, relayPlan != nil {
                 if let closed = try? await core.relayCoordinator.abortRelay(
                     threadID: threadID,
                     stopReason: .humanInterrupt,
@@ -2693,23 +2696,12 @@ final class AppStore {
         }
     }
 
-    /// P0-1: One-click "继续 / Resume" button from the Relay Strip when `status == .waitingUser`.
     func resumeCurrentRelay() async {
-        guard let threadID = selectedThreadID, let core = runtimeCore else { return }
-        errorByThread.removeValue(forKey: threadID)
-        lastErrorMessage = nil
-        do {
-            let resumed = try await core.resumeRelay(
-                threadID: threadID,
-                humanPrompt: nil,
-                target: .humanThenPrevious
-            )
-            activeRelayByThread[threadID] = resumed
-            executeRelayLoop(initialRun: resumed, threadID: threadID, core: core)
-        } catch {
-            errorByThread[threadID] = error.localizedDescription
-            lastErrorMessage = error.localizedDescription
-        }
+        guard let threadID = selectedThreadID, let core = runtimeCore,
+              currentThreadRelay?.canResume == true, streams[threadID] == nil,
+              preparingTurns.insert(threadID).inserted else { return }
+        defer { preparingTurns.remove(threadID) }
+        await interruptAndResumeRelay(humanPrompt: nil, wasRunning: false, threadID: threadID, core: core)
     }
 
     func dismissCurrentRelay() async {
@@ -2814,16 +2806,11 @@ final class AppStore {
     }
 
     private func interruptAndResumeRelay(
-        humanPrompt: String,
+        humanPrompt: String?,
         wasRunning: Bool,
         threadID: String,
         core: RitaRuntimeCore
     ) async {
-        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: humanPrompt)
-        messagesByThread[threadID, default: []].append(userMsg)
-        composerText = ""
-        quotedMessage = nil
-        pendingAttachments = []
         errorByThread.removeValue(forKey: threadID)
         lastErrorMessage = nil
 
@@ -2839,6 +2826,15 @@ final class AppStore {
                 humanPrompt: humanPrompt,
                 target: .humanThenPrevious
             )
+            if let humanPrompt {
+                messagesByThread[threadID, default: []].append(
+                    PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: humanPrompt)
+                )
+                if selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == humanPrompt {
+                    composerText = ""
+                    quotedMessage = nil
+                }
+            }
             activeRelayByThread[threadID] = resumed
             executeRelayLoop(initialRun: resumed, threadID: threadID, core: core)
         } catch {
@@ -2914,8 +2910,9 @@ final class AppStore {
                 }.value
                 // P1-4: Give the most recent prior turn up to 3600 chars so reviewers read the full summary
                 let priorMsgs = discussion ? "" : await MainActor.run {
+                    let revision = currentRun.participants.first?.revisions?.last
                     let recent = (self.messagesByThread[threadID] ?? []).dropLast().suffix(4).filter {
-                        $0.role != .system && !($0.role == .user && $0.content == currentRun.goal)
+                        $0.role != .system && !($0.role == .user && ($0.content == currentRun.goal || $0.content == revision))
                     }
                     return recent.enumerated().map { idx, m in
                         let budget = (idx == recent.count - 1) ? 3600 : 900
@@ -2988,12 +2985,6 @@ final class AppStore {
                         if output.isEmpty {
                             // P1-1: Remove empty ghost placeholder bubble on stale discard / empty output
                             self.messagesByThread[threadID]?.removeAll(where: { $0.id == placeholderID })
-                            if discussion && result.action != .discardStale {
-                                self.messagesByThread[threadID, default: []].append(PrototypeMessage(
-                                    role: .system, authorName: "Rita",
-                                    content: participant.displayName + L10n.pick(" 未回应", " did not respond")
-                                ))
-                            }
                         } else if let idx = self.messagesByThread[threadID]?.firstIndex(where: { $0.id == placeholderID }) {
                             self.messagesByThread[threadID]?[idx].content = output
                         }
@@ -3015,45 +3006,7 @@ final class AppStore {
                         errorMessage: nil
                     )
 
-                    switch result.action {
-                    case .dispatch(let nextKey, _, let reason):
-                        if currentRun.isOpenFloor || nextKey == participant.participantKey { continue }
-                        let nextName = currentRun.participants.first(where: { $0.participantKey == nextKey })?.displayName ?? nextKey
-                        let dividerText = "↳ \(L10n.pick("交接给", "Handoff to")) \(nextName)  \(reason)"
-                        await MainActor.run {
-                            self.messagesByThread[threadID, default: []].append(PrototypeMessage(
-                                role: .system,
-                                authorName: "Rita",
-                                content: dividerText
-                            ))
-                        }
-                    case .waitForUser(let question, _):
-                        await MainActor.run {
-                            self.messagesByThread[threadID, default: []].append(PrototypeMessage(
-                                role: .system,
-                                authorName: "Rita",
-                                content: "↳ \(L10n.pick("接力已暂停等待你指示：", "Relay paused waiting for you: "))\(question)"
-                            ))
-                        }
-                        return
-                    case .complete(let stopReason):
-                        if currentRun.isOpenFloor { return }
-                        let notice = RelayCoordinator.humanReadableStopNotice(
-                            stopReason: stopReason,
-                            rounds: currentRun.currentRound,
-                            maxRounds: currentRun.maxRounds
-                        )
-                        await MainActor.run {
-                            self.messagesByThread[threadID, default: []].append(PrototypeMessage(
-                                role: .system,
-                                authorName: "Rita",
-                                content: notice
-                            ))
-                        }
-                        return
-                    case .discardStale:
-                        return
-                    }
+                    guard case .dispatch = result.action else { return }
                 } catch is CancellationError {
                     try? await core.finishRun(id: runRecordID, status: .cancelled, exitCode: nil, errorMessage: nil)
                     await MainActor.run {

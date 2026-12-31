@@ -106,7 +106,17 @@ final class ConversationInteractionTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
                                    socketPath: nil, tcpAddress: nil, authToken: "offline")
-        let core = try RitaRuntimeCore(config: config)
+        let engine = root.appendingPathComponent("claude")
+        let script = """
+        #!/bin/sh
+        printf '%s\\n' "$@" > "$0.args"
+        echo '{"type":"result","result":"[NEEDS_USER: Which file?]"}'
+        """
+        try script.write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+        let prober = EngineProber(environment: [EngineID.claude.envOverrideKey: engine.path,
+                                                EngineID.codex.envOverrideKey: engine.path], homeDirectory: root.path)
+        let core = try RitaRuntimeCore(config: config, prober: prober)
         let project = try await core.createProject(CreateProjectRequest(name: "Test", rootPath: root.path))
         let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Chat"))
         let store = AppStore(runtimeCore: core)
@@ -174,6 +184,30 @@ final class ConversationInteractionTests: XCTestCase {
         try await press(activity)
         store.selectedThreadID = thread.id
         XCTAssertTrue(store.runningMemberIDs.isEmpty)
+        try await press(L10n.pick("继续接力", "Resume relay"))
+        for _ in 0..<100 where store.currentThreadRelay?.stopReason != .needsUser { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertEqual(store.currentThreadRelay?.lastHandoffReason, "Which file?")
+        _ = try await control(.staticText, label: "Which file?")
+        XCTAssertEqual(store.currentThreadRelay?.stopReason, .needsUser)
+        var timeout = try XCTUnwrap(store.currentThreadRelay)
+        timeout.stopReason = .timedOut
+        try await core.store.updateRelayRun(timeout)
+        store.activeRelayByThread[thread.id] = timeout
+        try await press(L10n.pick("重试当前成员", "Retry current agent"))
+        _ = try await control(.staticText, label: "Which file?")
+        let prompt = "继续，直到达成共识，Codex 开发，Claude 审阅"
+        store.composerText = prompt
+        try await press(L10n.pick("发送", "Send"))
+        for _ in 0..<100 where !store.composerText.isEmpty || store.isStreaming {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(store.currentThreadRelay?.id, run.id)
+        XCTAssertEqual(store.currentThreadRelay?.currentRound, run.currentRound)
+        XCTAssertEqual(store.currentThreadRelay?.activeParticipantKey, run.activeParticipantKey)
+        let args = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
+        XCTAssertTrue(args.contains("用户修订：" + prompt))
+        let latest = try await core.latestRelay(threadID: thread.id)
+        XCTAssertEqual(latest?.participants.first?.revisions?.last, prompt)
         await store.dismissCurrentRelay()
         for _ in 0..<50 where store.currentThreadRelay?.status != .aborted { try await Task.sleep(for: .milliseconds(30)) }
         XCTAssertEqual(store.currentThreadRelay?.status, .aborted)
@@ -305,6 +339,7 @@ final class ConversationInteractionTests: XCTestCase {
                 if let match = find(window) { return match }
             }
         }
+        XCTFail("Missing control: \(label ?? role.rawValue)")
         throw NSError(domain: "Missing control", code: 1, userInfo: [NSLocalizedDescriptionKey: label ?? role.rawValue])
     }
 }

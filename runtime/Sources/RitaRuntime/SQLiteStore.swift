@@ -2771,6 +2771,25 @@ public actor SQLiteStore {
         return run
     }
 
+    // A desktop and a CLI resume can both observe the same paused generation.
+    func commitRelayResume(_ run: RelayRunRecord, prompt: String?) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        try Self.exec(db, sql: "BEGIN IMMEDIATE;")
+        do {
+            guard let previous = try getLatestRelayRun(threadID: run.threadID),
+                  previous.id == run.id, previous.canResume, previous.generation == run.generation - 1
+            else { throw CancellationError() }
+            try updateRelayRun(run)
+            if let prompt, !prompt.isEmpty {
+                _ = try insertMessage(MessageRecord(threadID: run.threadID, role: .user, content: prompt))
+            }
+            try Self.exec(db, sql: "COMMIT;")
+        } catch {
+            try? Self.exec(db, sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
     public func updateRelayRun(_ run: RelayRunRecord) throws {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
@@ -2800,7 +2819,7 @@ public actor SQLiteStore {
         bindText(stmt, 11, formatDate(run.heartbeatAt))
         bindOptionalText(stmt, 12, run.roundDeadlineAt.map { formatDate($0) })
         bindText(stmt, 13, formatDate(Date()))
-        let members = run.isDiscussion ? String(decoding: try JSONEncoder().encode(run.participants), as: UTF8.self) : nil
+        let members = (run.isDiscussion || run.participants.first?.revisions != nil) ? String(decoding: try JSONEncoder().encode(run.participants), as: UTF8.self) : nil
         bindOptionalText(stmt, 14, members)
         bindText(stmt, 15, run.id)
         sqlite3_bind_int(stmt, 16, Int32(run.generation))

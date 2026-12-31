@@ -2375,6 +2375,16 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(resumed.status, .running)
         XCTAssertEqual(resumed.currentRound, 1)
 
+        XCTAssertEqual(resumed.participants.first?.revisions, ["请用简洁实现"])
+        do {
+            _ = try await core.resumeRelay(threadID: thread.id, humanPrompt: "duplicate")
+            XCTFail("A running relay must reject duplicate resumes")
+        } catch {
+            let current = try await core.latestRelay(threadID: thread.id)
+            XCTAssertEqual(current?.generation, resumed.generation)
+            XCTAssertEqual(current?.participants.first?.revisions, ["请用简洁实现"])
+        }
+
         // R16 + R5: Human interrupt while executing discards stale output & bumps generation
         let interruptedRes = try await core.relayCoordinator.executeSerializedRound(
             runID: resumed.id,
