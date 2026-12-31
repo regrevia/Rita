@@ -1,0 +1,71 @@
+"""Offline check of the built CLI against a recording engine in a disposable workspace."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    project = root / "测试 project"
+    project.mkdir()
+    engine = root / "claude"
+    engine.write_text('''#!/usr/bin/python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path(__file__).with_name("calls").open("a") as out:
+    print(json.dumps(args), file=out)
+if "--resume" in args and "stale" in args:
+    sys.exit("session not found")
+result = {"type": "result", "result": "OK"}
+if "--resume" not in args:
+    result["session_id"] = "fixture-session"
+print(json.dumps(result))
+''')
+    engine.chmod(0o700)
+    env = dict(HOME=tmp, PATH="/usr/bin:/bin", RITA_DATA_DIR=str(root / "data"),
+               RITA_SOCKET_PATH="", RITA_CLI_CLAUDE_PATH=str(engine))
+
+    def run(*args, payload=None, reject=False):
+        result = subprocess.run([binary, *args], cwd=project, env=env, timeout=15,
+                                text=True, input=payload, capture_output=True)
+        if reject:
+            assert result.returncode > 0, result
+        else:
+            result.check_returncode()
+        return result.stdout
+
+    def calls():
+        return [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+
+    chat = ("chat", "-t", "test")
+    assert run(*chat, "-e", "claude", "-m", "fixture", "first").strip() == "OK"
+    state = json.loads(run("state", "dump", "--fields", "project_models"))
+    run("state", "patch", "-", payload=json.dumps({
+        "schema_version": state["schema_version"], "base_revision": state["revision"],
+        "project_models": {"thread:test::engine:claude": "fixture"},
+    }))
+    run(*chat, "继续")
+    first, resumed = calls()
+    assert first[:2] == ["-p", "first"] and "--resume" not in first
+    assert resumed[:2] == ["-p", "继续"]
+    assert resumed[resumed.index("--resume") + 1] == "fixture-session"
+    assert resumed[resumed.index("--model") + 1] == "fixture"
+
+    run(*chat, "stale")
+    attempt, recovery = calls()[2:]
+    assert "--resume" in attempt and "--resume" not in recovery
+    assert all(recovery[1].count(text) == 1 for text in ("first", "继续", "stale"))
+    assert recovery[recovery.index("--model") + 1] == "fixture"
+
+    run(*chat, "-m", "other", "new")
+    changed = calls()[-1]
+    assert "--resume" not in changed and changed[changed.index("--model") + 1] == "other"
+    run(*chat, "-C", tmp, "wrong workspace", reject=True)
+    run(*chat, "-m", "", "empty model", reject=True)
+    run(*chat, "-e", "unknown", "bad engine", reject=True)
+    assert len(calls()) == 5
+    print("PASS chat context, model selection, stale recovery and rejected inputs")

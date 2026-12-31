@@ -30,3 +30,6 @@ jobs:
 
       - name: Swift Build
         run: swift build
+
+      - name: Offline CLI chat verification
+        run: python3 scripts/check-chat.py "$(swift build --show-bin-path)/rita"
