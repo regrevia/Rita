@@ -699,10 +699,10 @@ final class AppStore {
         projectModels["thread:\(threadID)::\(botID)"]
     }
 
-    func model(threadID: String, botID: String) -> String? {
+    func model(threadID: String, botID: String, hint: String? = nil) -> String? {
         guard botID != "engine:dsh" else { return nil }
         if let saved = modelOverride(threadID: threadID, botID: botID) { return saved }
-        return inheritedModel(threadID: threadID, botID: botID)
+        return hint ?? inheritedModel(threadID: threadID, botID: botID)
     }
 
     func inheritedModel(threadID: String, botID: String) -> String? {
@@ -712,22 +712,31 @@ final class AppStore {
     }
 
     private var modelCatalogs: [EngineID: [String]] = [:]
+    private var apiModelCatalogs: [String: [String]] = [:]
 
     func modelChoices(for bot: RitaBotProfile) async -> [String] {
-        guard let engine = bot.engineID else {
-            return apiBots.first { $0.id == bot.apiBotID }?.defaultModel.map { [$0] } ?? []
+        var choices: [String] = []
+        if let engine = bot.engineID {
+            guard engine != .dsh else { return [] }
+            let record = engines.first { $0.id == engine }
+            if let configured = record?.discoveredDefaultModel { choices.append(configured) }
+            choices += record?.discoveredModels.map(\.id) ?? []
+            if engine == .antigravity || engine == .workbuddy {
+                if let cached = modelCatalogs[engine] {
+                    choices += cached
+                } else if let ids = await runtimeCore?.prober.availableModelIDs(for: engine), !ids.isEmpty {
+                    if !Task.isCancelled { modelCatalogs[engine] = ids }
+                    choices += ids
+                }
+            }
+        } else if let api = apiBots.first(where: { $0.id == bot.apiBotID }) {
+            if let model = api.defaultModel { choices.append(model) }
+            choices += apiModelCatalogs[api.id] ?? []
         }
-        guard engine != .dsh else { return [] }
-        if engine == .antigravity || engine == .workbuddy {
-            if let cached = modelCatalogs[engine] { return cached }
-            let ids = await runtimeCore?.prober.availableModelIDs(for: engine) ?? []
-            if !ids.isEmpty { modelCatalogs[engine] = ids }
-            return ids
-        }
-        var choices = engines.first { $0.id == engine }?.discoveredModels.map(\.id) ?? []
-        if engine == .claude { choices += ["sonnet", "opus", "haiku"] }
         var seen = Set<String>()
-        return choices.filter { seen.insert($0).inserted && !EngineProber.isPlaceholderModel($0) }
+        return choices.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+            !$0.isEmpty && !EngineProber.isPlaceholderModel($0) && seen.insert($0).inserted
+        }
     }
 
     func setModels(_ drafts: [String: String], threadID: String) async -> Bool {
@@ -1733,6 +1742,7 @@ final class AppStore {
         apiProtocol: APIBotProtocol,
         defaultModel: String?,
         apiKey: String?,
+        discoveredModels: [String] = [],
         avatar: String? = nil
     ) async -> Bool {
         guard let core = runtimeCore else { return false }
@@ -1749,6 +1759,7 @@ final class AppStore {
             if let avatar, !avatar.isEmpty {
                 await setAgentAvatar(id: "api:\(bot.id)", avatar: avatar)
             }
+            apiModelCatalogs[bot.id] = discoveredModels
             apiBots.insert(bot, at: 0)
             activeAPIBotID = bot.id
             sidebarSelection = .bot("api:\(bot.id)")
@@ -2913,7 +2924,7 @@ final class AppStore {
                 let permMode: BotPermissionMode = !discussion && participant.allowsEdits == true ? .acceptEdits : .ask
                 let workspaceStatus = self.workspaceStatus(threadID, runID: runRecordID, member: participant.participantKey)
                 let activeRunID = currentRun.id
-                let roundModel = participant.modelHint ?? self.model(threadID: threadID, botID: "engine:\(engineID.rawValue)")
+                let roundModel = self.model(threadID: threadID, botID: participant.participantKey, hint: participant.modelHint)
 
                 do {
                     let result = try await core.relayCoordinator.executeSerializedRound(

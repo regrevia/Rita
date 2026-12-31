@@ -56,6 +56,21 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(current?.remaining, 75)
     }
 
+    func testConfiguredClaudeModelsPreferExplicitList() throws {
+        let home = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dir = home.appendingPathComponent(".claude")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("settings.json")
+        let prober = EngineProber(homeDirectory: home.path)
+        try #"{"env":{"ANTHROPIC_MODEL":"a","ANTHROPIC_DEFAULT_SONNET_MODEL":"b"}}"#
+            .write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(prober.discoverConfiguredModels(for: .claude).models.map(\.id), ["a", "b"])
+        try #"{"model":"a","availableModels":["a","c","__pending__"],"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":"b"}}"#
+            .write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(prober.discoverConfiguredModels(for: .claude).models.map(\.id), ["a", "c"])
+    }
+
     func testProbeDrainsLargeDiagnosticStreamBeforeExit() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

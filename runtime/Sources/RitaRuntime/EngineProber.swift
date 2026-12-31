@@ -456,12 +456,16 @@ public struct EngineProber: Sendable {
     private func discoverClaudeConfiguredModels() -> (String?, [DiscoveredEngineModel]) {
         let settingsPath = (homeDirectory as NSString).appendingPathComponent(".claude/settings.json")
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: settingsPath)),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let model = obj["model"] as? String,
-              !model.isEmpty else {
-            return (nil, [])
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (nil, []) }
+        let env = obj["env"] as? [String: Any]
+        let model = (obj["model"] as? String) ?? (env?["ANTHROPIC_MODEL"] as? String)
+        let aliases = ["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"]
+        let configured = (obj["availableModels"] as? [String]) ?? aliases.compactMap { env?[$0] as? String }
+        var seen = Set<String>()
+        let ids = ([model].compactMap { $0 } + configured).filter {
+            !$0.isEmpty && !Self.isPlaceholderModel($0) && seen.insert($0).inserted
         }
-        return (model, [DiscoveredEngineModel(id: model)])
+        return (model, ids.map { DiscoveredEngineModel(id: $0) })
     }
 
     private func stripYAMLQuotes(_ raw: String) -> String {

@@ -33,6 +33,8 @@ final class ConversationInteractionTests: XCTestCase {
         let bot = try XCTUnwrap(store.bots.first { $0.engineID == .claude })
         await store.createDirectThread(for: bot, workingDirectory: root.path)
         let id = try XCTUnwrap(store.selectedThreadID)
+        store.engines = [EngineRecord(id: .claude, displayName: "Claude", status: .ready,
+            quotaMetadataJSON: #"{"configured_models":[{"id":"configured-a"},{"id":"configured-b"}]}"#)]
         store.composerText = "fixture request"
 
         _ = NSApplication.shared
@@ -47,6 +49,7 @@ final class ConversationInteractionTests: XCTestCase {
         let model = L10n.pick("模型", "Model")
         try await press(model)
         let modelField = L10n.pick("自定义模型 ID", "Custom model ID")
+        try await press(modelField)
         try await enter("discarded", in: modelField)
         let save = L10n.pick("保存", "Save")
         _ = try await control(.button, label: save)
@@ -55,10 +58,10 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertNil(store.modelOverride(threadID: id, botID: bot.id))
 
         try await press(model)
-        try await enter("sonnet", in: modelField)
+        try await press("configured-a")
         try await press(save)
         try await waitForDismissal()
-        XCTAssertEqual(store.modelOverride(threadID: id, botID: bot.id), "sonnet")
+        XCTAssertEqual(store.modelOverride(threadID: id, botID: bot.id), "configured-a")
         try await press(L10n.pick("发送", "Send"))
         for _ in 0..<150 where store.currentMessages.last?.content != "fixture response" || store.isStreaming {
             try await Task.sleep(for: .milliseconds(30))
@@ -67,7 +70,20 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertFalse(store.isStreaming)
         let args = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
         XCTAssertTrue(args.hasPrefix("-p\nfixture request\n"))
-        XCTAssertTrue(args.contains("--model\nsonnet\n"))
+        XCTAssertTrue(args.contains("--model\nconfigured-a\n"))
+
+        try await press(model)
+        try await press("configured-b")
+        try await press(save)
+        try await waitForDismissal()
+        store.composerText = "next request"
+        try await press(L10n.pick("发送", "Send"))
+        for _ in 0..<150 where store.isStreaming || store.composerText != "" {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let switched = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
+        XCTAssertTrue(switched.contains("--model\nconfigured-b\n"))
+        XCTAssertFalse(switched.contains("--resume"))
 
         store.composerText = "/plugin release-list 发布清单"
         try await press(L10n.pick("发送", "Send"))
@@ -77,7 +93,7 @@ final class ConversationInteractionTests: XCTestCase {
         let generated = try XCTUnwrap(store.discoveredPlugins.first { $0.id == "release-list" })
         XCTAssertFalse(generated.enabled)
         let request = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
-        XCTAssertTrue(request.contains("--model\nsonnet\n"))
+        XCTAssertTrue(request.contains("--model\nconfigured-b\n"))
         XCTAssertFalse(request.contains("--resume"))
         XCTAssertFalse(request.contains("fixture request"))
         await store.reloadThreadMessages(threadID: id)
@@ -121,7 +137,7 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertNil(store.collaborationRoute("/plugin demo Claude 审阅 Codex 开发", in: thread.id).plan)
         XCTAssertNil(store.collaborationRoute("你好", in: thread.id).plan)
         store.engines.removeAll { $0.id == .claude }
-        store.engines.append(EngineRecord(id: .claude, displayName: "Claude", status: .notInstalled))
+        store.engines.append(EngineRecord(id: .claude, displayName: "Claude", status: .notInstalled, quotaMetadataJSON: #"{"configured_models":[{"id":"sonnet"}]}"#))
         try await press(L10n.pick("发送", "Send"))
         for _ in 0..<50 where store.lastErrorMessage == nil { try await Task.sleep(for: .milliseconds(30)) }
         XCTAssertTrue(store.lastErrorMessage?.contains("Claude") == true)
@@ -176,6 +192,7 @@ final class ConversationInteractionTests: XCTestCase {
         let back = L10n.pick("返回成员", "Back to members")
         try await press(back)
         try await press("Codex")
+        try await press(L10n.pick("自定义模型 ID", "Custom model ID"))
         try await enter("test-group-model", in: L10n.pick("自定义模型 ID", "Custom model ID"))
         try await press(back)
         try await press(L10n.pick("保存", "Save"))

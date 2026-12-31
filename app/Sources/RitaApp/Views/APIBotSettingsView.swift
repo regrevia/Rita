@@ -119,11 +119,14 @@ struct APIBotSettingsView: View {
                     }
 
                     TextField("Base URL", text: $baseURL, prompt: Text("https://api.example.com/v1"))
+                        .onChange(of: baseURL) { discoveredModels = [] }
                     Picker(L10n.pick("协议", "Protocol"), selection: $apiProtocol) {
                         Text("Chat Completions").tag(APIBotProtocol.chatCompletions)
                         Text("Responses").tag(APIBotProtocol.responses)
                     }
                     SecureField("API Key", text: $apiKey, prompt: Text(L10n.pick("存入 macOS Keychain", "Stored in macOS Keychain")))
+                        .disabled(isProbingModels)
+                        .onChange(of: apiKey) { discoveredModels = [] }
 
                     HStack {
                         TextField(L10n.pick("默认模型", "Default Model"), text: $defaultModel, prompt: Text(L10n.pick("输入或探测模型", "Enter or probe model")))
@@ -237,6 +240,7 @@ struct APIBotSettingsView: View {
                 baseURL: trimmedURL,
                 apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             )
+            guard trimmedURL == baseURL.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             discoveredModels = models
             if defaultModel.isEmpty, let first = models.first {
                 defaultModel = first
@@ -267,6 +271,7 @@ struct APIBotSettingsView: View {
             apiProtocol: apiProtocol,
             defaultModel: defaultModel.trimmingCharacters(in: .whitespacesAndNewlines),
             apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            discoveredModels: discoveredModels,
             avatar: selectedAvatar
         )
         if ok {

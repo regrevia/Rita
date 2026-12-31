@@ -185,6 +185,23 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertTrue(store.isDirectBotThread(direct))
     }
 
+    func testAPIMenuUsesOnlyThisBotsDiscoveredModels() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try makeCore(root: root, databaseURL: root.appendingPathComponent("models.db"))
+        let store = AppStore(runtimeCore: core)
+        for name in ["one", "two"] {
+            let saved = await store.createAPIBot(name: name, baseURL: "https://example.invalid", apiProtocol: .responses,
+                defaultModel: name, apiKey: nil, discoveredModels: [name, name + "-extra", "", "__pending__"])
+            XCTAssertTrue(saved)
+        }
+        for name in ["one", "two"] {
+            let bot = try XCTUnwrap(store.bots.first { $0.name == name })
+            let choices = await store.modelChoices(for: bot)
+            XCTAssertEqual(choices, [name, name + "-extra"])
+        }
+    }
+
     func testModelChoiceReachesDirectAndParallelCLIWithoutLeakingAcrossThreads() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("rita-model-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -192,7 +209,7 @@ final class AppStoreHistoryTests: XCTestCase {
         let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("model.sqlite").path,
                                    socketPath: nil, tcpAddress: nil, authToken: "offline")
         var environment: [String: String] = [:]
-        for engine in [EngineID.codex, .claude] {
+        for engine in [EngineID.codex, .claude, .antigravity, .workbuddy] {
             let file = root.appendingPathComponent(engine.rawValue)
             let script = """
             #!/bin/sh
@@ -259,7 +276,8 @@ final class AppStoreHistoryTests: XCTestCase {
         for name in ["codex.args", "claude.args"] {
             try FileManager.default.removeItem(at: root.appendingPathComponent(name))
         }
-        try await send("开发登录模块，Codex 开发，Claude Code 审阅")
+        try await send("开发登录模块，Codex 开发，Opus 审阅")
+        XCTAssertEqual(store.currentThreadRelay?.participants.last?.modelHint, "opus")
         XCTAssertNotNil(store.currentThreadRelay)
         XCTAssertTrue(try args("codex").contains("-m\nroom-codex\n"))
         XCTAssertTrue(try args("claude").contains("--model\nroom-claude\n"))
@@ -270,6 +288,19 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertEqual(latest[room]?.id, store.currentThreadRelay?.id)
         _ = await store.setModels([bot.id: ""], threadID: room)
         XCTAssertNil(store.model(threadID: room, botID: bot.id))
+        for engine in [EngineID.antigravity, .workbuddy] {
+            let member = try XCTUnwrap(store.bots.first { $0.engineID == engine })
+            await store.createDirectThread(for: member, workingDirectory: root.path)
+            let id = try XCTUnwrap(store.selectedThreadID)
+            for model in ["model-a", "model-b"] {
+                let saved = await store.setModels([member.id: model], threadID: id)
+                XCTAssertTrue(saved)
+                try await send("hello")
+                let captured = try args(engine.rawValue)
+                XCTAssertTrue(captured.contains("--model\n\(model)\n"))
+                XCTAssertFalse(captured.contains("--resume"))
+            }
+        }
     }
 
     func testHistoryRestoresAPISpeakerAcrossPagesAndLeavesUnknownRoomsNeutral() async throws {

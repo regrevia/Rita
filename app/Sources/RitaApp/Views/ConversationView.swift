@@ -798,6 +798,7 @@ private struct ThreadModelPicker: View {
     @State private var hovered: String?
     @State private var selectedID = ""
     @State private var choices: [String] = []
+    @State private var editingCustom = false
     @State private var loading = false
     @State private var drafts: [String: String] = [:]
     @State private var saving = false
@@ -841,7 +842,10 @@ private struct ThreadModelPicker: View {
     private func modelRow(_ id: String, bot: RitaBotProfile) -> some View {
         let selected = value(for: bot) == id
         let title = id.isEmpty ? L10n.pick("默认模型", "Default model") : id
-        return row(id, selected: selected, action: { choose(id, for: bot) }) {
+        return row(id, selected: selected, action: {
+            editingCustom = false
+            choose(id, for: bot)
+        }) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).fontWeight(selected ? .medium : .regular)
                 if id.isEmpty, let inherited = store.inheritedModel(threadID: threadID, botID: bot.id) {
@@ -902,6 +906,12 @@ private struct ThreadModelPicker: View {
                 }
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
+                if let bot = selectedBot, bot.engineID != .dsh {
+                    RitaIconButton(editingCustom ? "chevron.up" : "pencil",
+                                   help: L10n.pick("自定义模型 ID", "Custom model ID")) {
+                        editingCustom.toggle()
+                    }
+                }
             }
             .fontWeight(.semibold)
             .padding(.horizontal, 8)
@@ -912,22 +922,25 @@ private struct ThreadModelPicker: View {
                     Text(L10n.pick("使用本机 DSH 默认模型", "Uses the local DSH default"))
                         .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(9)
                 } else {
+                    let current = value(for: bot)
                     menuList {
                         modelRow("", bot: bot)
+                        if !editingCustom, !current.isEmpty, !choices.contains(current) {
+                            modelRow(current, bot: bot)
+                        }
                         ForEach(choices, id: \.self) { id in modelRow(id, bot: bot) }
                     }
                     .id(bot.id)
-                    HStack(spacing: 8) {
-                        Image(systemName: "pencil").foregroundStyle(.secondary)
+                    if editingCustom {
                         TextField(L10n.pick("自定义模型 ID", "Custom model ID"), text: Binding(
                             get: { value(for: bot) },
                             set: { choose($0, for: bot) }
                         ))
                         .textFieldStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32 * scale)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
                     }
-                    .padding(.horizontal, 10)
-                    .frame(height: 32 * scale)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
                 }
             } else {
                 menuList {
@@ -963,6 +976,7 @@ private struct ThreadModelPicker: View {
         .padding(10)
         .task(id: selectedBot?.id) {
             hovered = nil
+            editingCustom = false
             choices = []
             loading = false
             guard let bot = selectedBot, bot.engineID != .dsh else { return }
