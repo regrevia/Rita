@@ -76,7 +76,7 @@ public struct EngineProber: Sendable {
             )
         }
 
-        let versionResult = await runProbe(executablePath: execPath, arguments: ["--version"])
+        let versionResult = await runProbe(engine: engine, executablePath: execPath, arguments: ["--version"])
         switch versionResult {
         case .success(let version):
             return EngineRecord(
@@ -481,6 +481,30 @@ public struct EngineProber: Sendable {
 
     // MARK: - Executable Resolution
 
+    // Some unpacked DSH distributions retain a launcher pointing at the missing app.asar.
+    // Keep version checks and real runs on the same entry point.
+    static func configure(_ process: Process, engine: EngineID, path: String, arguments: [String],
+                          environment: [String: String]) {
+        let launcher = URL(fileURLWithPath: path)
+        process.executableURL = launcher
+        process.arguments = arguments
+        process.environment = environment
+        guard engine == .dsh else { return }
+        let resolved = launcher.resolvingSymlinksInPath()
+        let suffix = "/Contents/Resources/runtime/cli/bin/dsh"
+        guard resolved.path.hasSuffix(".app" + suffix) else { return }
+        let contents = URL(fileURLWithPath: String(resolved.path.dropLast(suffix.count))).appendingPathComponent("Contents")
+        let binary = contents.appendingPathComponent("MacOS/DeepSeek Harness")
+        let entry = contents.appendingPathComponent("Resources/app/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: contents.appendingPathComponent("Resources/app.asar").path),
+              fm.isExecutableFile(atPath: binary.path), fm.isReadableFile(atPath: entry.path),
+              (try? String(contentsOf: resolved, encoding: .utf8))?.contains("app.asar/dsh/") == true else { return }
+        process.executableURL = binary
+        process.arguments = ["--expose-internals", entry.path] + arguments
+        process.environment?["ELECTRON_RUN_AS_NODE"] = "1"
+    }
+
     public func resolveExecutable(for engine: EngineID) -> String? {
         let fm = FileManager.default
 
@@ -711,7 +735,7 @@ public struct EngineProber: Sendable {
     public func availableModelIDs(for engine: EngineID) async -> [String] {
         guard engine == .antigravity || engine == .workbuddy,
               let path = resolveExecutable(for: engine),
-              case .success(let output) = await runProbe(executablePath: path,
+              case .success(let output) = await runProbe(engine: engine, executablePath: path,
                   arguments: engine == .antigravity ? ["models"] : ["--help"], timeout: 12) else { return [] }
         let lines = output.components(separatedBy: .newlines)
         if engine == .antigravity {
@@ -722,17 +746,14 @@ public struct EngineProber: Sendable {
         return line[start.upperBound..<end].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    private func runProbe(executablePath: String, arguments: [String], timeout: TimeInterval? = nil) async -> Result<String, Error> {
+    private func runProbe(engine: EngineID, executablePath: String, arguments: [String], timeout: TimeInterval? = nil) async -> Result<String, Error> {
         let timeout = timeout ?? versionTimeoutSeconds
         // Finder lacks the login shell PATH. Probe with the same runtime paths as chat.
         let env = CLIRunner.sanitizedEnvironment(from: environment)
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let process = Process()
-                process.executableURL = URL(fileURLWithPath: executablePath)
-                process.arguments = arguments
-                process.environment = env
-
+                Self.configure(process, engine: engine, path: executablePath, arguments: arguments, environment: env)
                 process.standardInput = FileHandle.nullDevice
                 let outPipe = Pipe()
                 let errPipe = Pipe()

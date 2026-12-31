@@ -84,8 +84,12 @@ extension RitaRuntimeCore {
            let date = try? manual.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
             result["engine:workbuddy"] = ProviderUsage(remaining: balance, total: nil, unit: "积分", source: "manual", date: date)
         }
-        guard FileManager.default.fileExists(atPath: file.path) else { return result }
-        let sources = try JSONDecoder().decode([String: UsageSource].self, from: Data(contentsOf: file))
+        let sources: [String: UsageSource]
+        if FileManager.default.fileExists(atPath: file.path) {
+            sources = try JSONDecoder().decode([String: UsageSource].self, from: Data(contentsOf: file))
+        } else {
+            sources = ["engine:workbuddy": UsageSource(plugin: nil, remaining: "credits", total: nil, unit: "积分")]
+        }
         let enabled = await pluginHost.listPlugins().filter { $0.enabled && $0.manifest.hooks.contains(.quota) }
         var responses: [String: JSONValue] = [:]
         await withTaskGroup(of: (String, JSONValue?).self) { group in
@@ -108,7 +112,7 @@ extension RitaRuntimeCore {
                       info.isRegularFile == true, info.isSymbolicLink == false, (info.fileSize ?? 0) <= 262144,
                       let date = info.contentModificationDate, let data = try? Data(contentsOf: snapshot),
                       let value = try? JSONDecoder().decode(JSONValue.self, from: data) else { continue }
-                result[key] = spec.read(value, source: snapshot.lastPathComponent, date: date)
+                if let usage = spec.read(value, source: snapshot.lastPathComponent, date: date) { result[key] = usage }
             }
         }
         return result

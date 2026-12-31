@@ -17,7 +17,13 @@ final class RitaRuntimeTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let core = try RitaRuntimeCore(config: RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("usage.db").path,
                                                             socketPath: nil, tcpAddress: nil, authToken: "offline"))
+        let snapshot = root.appendingPathComponent("usage/engine-workbuddy.json")
+        try FileManager.default.createDirectory(at: snapshot.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try #"{"credits":0}"#.write(to: snapshot, atomically: true, encoding: .utf8)
+        let fresh = try await core.providerUsage()
+        XCTAssertEqual(fresh["engine:workbuddy"]?.remaining, 0)
         let folder = try await core.usageDirectory()
+        try #"{"credits":-1}"#.write(to: snapshot, atomically: true, encoding: .utf8)
         try await core.recordWorkBuddyCredits(12.5)
         var usage = try await core.providerUsage()
         XCTAssertEqual(usage["engine:workbuddy"]?.remaining, 12.5)
@@ -69,6 +75,32 @@ final class RitaRuntimeTests: XCTestCase {
         try #"{"model":"a","availableModels":["a","c","__pending__"],"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":"b"}}"#
             .write(to: file, atomically: true, encoding: .utf8)
         XCTAssertEqual(prober.discoverConfiguredModels(for: .claude).models.map(\.id), ["a", "c"])
+    }
+
+    func testUnpackedDSHUsesSameEntryForProbeAndChat() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let contents = root.appendingPathComponent("DSH Test.app/Contents")
+        let launcher = contents.appendingPathComponent("Resources/runtime/cli/bin/dsh")
+        let binary = contents.appendingPathComponent("MacOS/DeepSeek Harness")
+        let entry = contents.appendingPathComponent("Resources/app/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")
+        for file in [launcher, binary, entry] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "#!/bin/sh\n# app.asar/dsh/\necho packed\n".write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        try "#!/bin/sh\ntest $ELECTRON_RUN_AS_NODE = 1 && test $3 = --version && echo unpacked\n"
+            .write(to: binary, atomically: false, encoding: .utf8)
+        let prober = EngineProber(environment: [EngineID.dsh.envOverrideKey: launcher.path])
+        let unpacked = await prober.probe(.dsh)
+        XCTAssertEqual(unpacked.version, "unpacked")
+        let process = Process()
+        let args = ["headless", "--", "hello world"]
+        EngineProber.configure(process, engine: .dsh, path: launcher.path, arguments: args, environment: [:])
+        XCTAssertEqual(process.arguments, ["--expose-internals", entry.resolvingSymlinksInPath().path] + args)
+        try Data().write(to: contents.appendingPathComponent("Resources/app.asar"))
+        let packed = await prober.probe(.dsh)
+        XCTAssertEqual(packed.version, "packed")
     }
 
     func testProbeDrainsLargeDiagnosticStreamBeforeExit() async throws {

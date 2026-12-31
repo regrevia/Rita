@@ -1282,19 +1282,41 @@ struct ReplyDocument: View {
         return file.path
     }
 
+    @Environment(\.ritaScale) private var scale
+
+    private var excerpt: String {
+        MarkdownParser().blocks(for: String(text.prefix(640))).compactMap { block -> String? in
+            switch block {
+            case .heading(_, _, let title): "**\(title)**"
+            case .bullet(_, let body): "• " + body
+            case .numbered(_, let number, let body): number + ". " + body
+            case .paragraph(_, let body), .blockquote(_, let body), .code(_, _, let body): body
+            case .table(_, let headers, _): headers.joined(separator: "  ")
+            case .divider: nil
+            }
+        }.joined(separator: "\n")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if expanded {
                 RitaMarkdownView(markdown: text, onQuoteFile: quote)
             } else {
-                RitaMarkdownView(markdown: String(text.prefix(320)), onQuoteFile: quote)
-                    .frame(maxHeight: 112, alignment: .top).clipped()
+                InlineMarkdown(raw: excerpt)
+                    .font(.system(size: 14 * scale))
+                    .lineSpacing(4 * scale)
+                    .lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
-            Button(expanded ? L10n.pick("收起", "Collapse") : L10n.pick("展开全文", "Show full reply")) {
-                expanded.toggle()
-            }.buttonStyle(.link)
-            if let attachment {
-                RitaAttachmentThumbnail(attachment: attachment, onQuoteToComposer: quote)
+            HStack(spacing: 8) {
+                if let attachment {
+                    RitaAttachmentThumbnail(attachment: attachment, onQuoteToComposer: quote)
+                }
+                RitaIconButton(expanded ? "chevron.up" : "chevron.down",
+                               help: expanded ? L10n.pick("收起", "Collapse") : L10n.pick("展开全文", "Show full reply")) {
+                    expanded.toggle()
+                }
             }
         }
         .task(id: text) {

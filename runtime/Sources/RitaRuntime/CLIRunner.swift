@@ -178,9 +178,7 @@ public struct CLIRunner: Sendable {
 
         return AsyncThrowingStream { continuation in
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: execPath)
-            process.arguments = args
-            process.environment = env
+            EngineProber.configure(process, engine: engine, path: execPath, arguments: args, environment: env)
             if let workingDirectory, !workingDirectory.isEmpty {
                 process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
             }

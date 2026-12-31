@@ -6,6 +6,8 @@ struct QuotaPopoverView: View {
     @Bindable var store: AppStore
     @State private var locked = false
     @State private var showSources = false
+    @Environment(\.openURL) private var openURL
+    private let plansURL = URL(string: "https://www.workbuddy.cn/profile/plans-usage")!
     @State private var showCredits = false
     @State private var credits = ""
     @State private var hoveredEngineID: EngineID?
@@ -213,15 +215,26 @@ struct QuotaPopoverView: View {
                             .foregroundStyle(.secondary.opacity(isSelected ? 0.9 : 0.45))
                     }
                 }
-            } else if engine.id == .workbuddy, usage == nil || usage?.source == "manual" {
-                Button {
-                    credits = usage?.source == "manual" ? usage?.remaining.formatted(.number.grouping(.never)) ?? "" : ""
-                    showCredits = true
-                } label: {
-                    if let usage { balance(usage) }
-                    else { Text(L10n.pick("积分", "Credits")).font(.caption) }
+            } else if engine.id == .workbuddy {
+                if let usage { balance(usage) }
+                Button { openURL(plansURL) } label: {
+                    if usage == nil {
+                        Text(L10n.pick("查看积分", "View credits")).font(.subheadline)
+                    } else {
+                        Image(systemName: "arrow.up.right")
+                    }
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
+                .help(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
+                .contextMenu {
+                    if usage == nil || usage?.source == "manual" {
+                        Button(L10n.pick("手动记录剩余积分", "Record remaining credits")) {
+                            credits = usage?.remaining.formatted(.number.grouping(.never)) ?? ""
+                            showCredits = true
+                        }
+                    }
+                }
                 .popover(isPresented: $showCredits) { creditsEditor }
             } else if let usage {
                 balance(usage)
@@ -283,7 +296,7 @@ struct QuotaPopoverView: View {
             Text(L10n.pick("手动记录剩余积分", "Record remaining credits")).font(.headline)
             TextField(L10n.pick("留空清除", "Leave blank to clear"), text: $credits)
             HStack {
-                Link(L10n.pick("官方查询说明", "Check balance"), destination: URL(string: "https://www.codebuddy.cn/docs/workbuddy/Usage")!)
+                Link(L10n.pick("查看积分", "Check balance"), destination: plansURL)
                 Spacer()
                 let value = try? Double(credits, format: .number, lenient: false)
                 Button(L10n.pick("保存", "Save")) {

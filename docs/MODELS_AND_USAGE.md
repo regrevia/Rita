@@ -38,4 +38,4 @@ Rita 用会话 ID 和 Agent ID 保存模型选择。点名、并行请求和接�
 {"jsonrpc":"2.0","id":1,"result":{"wallet":{"available":36,"limit":100}}}
 ```
 
-Codex 和 Antigravity 沿用内置查询。Claude Code 仅在本次运行中明确报告用量比例和重置时间时，显示最近 15 分钟内有效窗口中最少的剩余百分比。WorkBuddy 无来源时点「积分」可手动记录，铅笔标记表示手动值。可用的插件或快照数据优先。留空保存会清除手动记录。
+Codex 和 Antigravity 沿用内置查询。Claude Code 仅在本次运行中明确报告用量比例和重置时间时，显示最近 15 分钟内有效窗口中最少的剩余百分比。WorkBuddy 点「查看积分」直达[官方套餐与用量](https://www.workbuddy.cn/profile/plans-usage)，不读取网页登录信息。单轮消耗不能推算余额。首次使用即支持 usage/engine-workbuddy.json 快照。无自动来源时右键查询链接可手动记录，铅笔标记表示手动值。可用的插件或快照数据优先。留空保存会清除手动记录。

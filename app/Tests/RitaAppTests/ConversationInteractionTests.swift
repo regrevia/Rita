@@ -121,6 +121,54 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.inspectorTab, .files)
     }
 
+    func testWorkBuddyCreditsOpenOfficialUsage() async throws {
+        _ = NSApplication.shared
+        let store = AppStore()
+        store.engines = EngineID.allCases.map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 320),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let opened = expectation(description: "Official WorkBuddy usage page")
+        window.contentView = NSHostingView(rootView: QuotaPopoverView(store: store)
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.openURL, OpenURLAction { url in
+                XCTAssertEqual(url.absoluteString, "https://www.workbuddy.cn/profile/plans-usage")
+                opened.fulfill()
+                return .handled
+            }))
+        window.makeKeyAndOrderFront(nil)
+        try await press(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
+        await fulfillment(of: [opened], timeout: 1)
+    }
+
+    func testReplyAndSingleFileInspector() async throws {
+        _ = NSApplication.shared
+        let store = AppStore()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let body = String(repeating: "## 本阶段结果\n\n**讨论** 完成，已整理出可独立验证的步骤。现在可以打开附件阅读完整记录。\n\n", count: 25)
+        let url = root.appendingPathComponent("Reply.md")
+        try body.write(to: url, atomically: true, encoding: .utf8)
+        store.previewFile(url)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 830, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: HStack {
+            ReplyDocument(text: String(body.prefix(170)), quote: { _ in }).padding().frame(width: 390)
+            Divider()
+            InspectorView(store: store)
+        }.environment(store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(380))
+        try await press(L10n.t("inspector.quote_to_chat"))
+        XCTAssertEqual(store.pendingAttachments.first?.path, url.path)
+        try await press(L10n.pick("展开全文", "Show full reply"))
+        try await press(L10n.pick("收起", "Collapse"))
+    }
+
     func testReplyFilePreservesMarkdown() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -326,7 +374,7 @@ final class ConversationInteractionTests: XCTestCase {
                 for status in ["idle", "typing", "waiting"] {
                     let member = OfficeMember(botID: agent, name: agent, agent: agent, thread: nil, status: status, title: "")
                     let renderer = ImageRenderer(content: OfficeSprite(member: member, frozen: true)
-                        .frame(width: 30, height: 30).environment(\.displayScale, 2).environment(\.colorScheme, scheme))
+                        .frame(width: 40, height: 40).environment(\.displayScale, 2).environment(\.colorScheme, scheme))
                     renderer.scale = 2
                     let image = try XCTUnwrap(renderer.cgImage)
                     let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))

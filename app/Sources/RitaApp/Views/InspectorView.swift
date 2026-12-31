@@ -290,84 +290,71 @@ struct InspectorView: View {
     }
 
     private var filesTab: some View {
-        VSplitView {
-            List(visibleFiles, id: \.self, selection: $store.previewFileURL) { fileURL in
-                HStack(spacing: 6) {
-                    Image(systemName: iconName(for: fileURL))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(relativePath(for: fileURL))
-                        .font(.callout)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+        VStack(alignment: .leading, spacing: 0) {
+            if let url = store.previewFileURL {
+                HStack {
+                    let title = Label(url.lastPathComponent, systemImage: iconName(for: url))
+                        .lineLimit(1).truncationMode(.middle)
+                    Group {
+                        if visibleFiles.count > 1 {
+                            Menu {
+                                ForEach(visibleFiles, id: \.self) { file in
+                                    Button { store.previewFileURL = file } label: {
+                                        Label(relativePath(for: file), systemImage: file == url ? "checkmark" : iconName(for: file))
+                                    }
+                                }
+                            } label: { title }
+                            .menuStyle(.borderlessButton)
+                        } else { title }
+                    }
+                    .font(.callout.weight(.medium))
+                    .help(url.path)
+                    .contextMenu {
+                        Button(L10n.t("inspector.quote_to_chat")) { store.attachFile(path: url.path) }
+                        Button(L10n.pick("复制路径", "Copy Path")) { copyToPasteboard(url.path) }
+                        Divider()
+                        Button(L10n.pick("在 Finder 中显示", "Show in Finder")) {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                        }
+                        Button(L10n.pick("用默认应用打开", "Open with Default App")) { NSWorkspace.shared.open(url) }
+                    }
+                    Spacer()
+                    RitaIconButton("quote.bubble", help: L10n.t("inspector.quote_to_chat")) {
+                        store.attachFile(path: url.path)
+                    }
                 }
-                .tag(fileURL)
-                .contextMenu {
-                    Button("引用文件到对话") {
-                        store.attachFile(path: fileURL.path)
-                    }
-                    Button("复制路径") {
-                        copyToPasteboard(fileURL.path)
-                    }
-                    Divider()
-                    Button("在 Finder 中显示") {
-                        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-                    }
-                    Button("用默认应用打开") {
-                        NSWorkspace.shared.open(fileURL)
-                    }
-                }
-            }
-            .listStyle(.inset)
-            .frame(minHeight: 140)
-
-            VStack(alignment: .leading, spacing: 0) {
-                if let url = store.previewFileURL {
-                    HStack {
-                        Text(url.lastPathComponent)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button(L10n.t("inspector.quote_to_chat")) {
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Divider()
+                if usesQuickLook(url) {
+                    FileQuickLook(url: url).id(url)
+                } else if AttachmentKind.detect(url) == .markdown {
+                    ScrollView {
+                        RitaMarkdownView(markdown: filePreviewContent, onQuoteFile: { store.attachFile(path: $0) })
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                    }.id(url).background(Color(nsColor: .textBackgroundColor))
+                } else {
+                    NativeCodeTextView(text: filePreviewContent, isDiff: false)
+                    .contextMenu {
+                        Button(L10n.pick("复制预览", "Copy Preview")) { copyToPasteboard(filePreviewContent) }
+                        Button("引用到对话") {
                             store.attachFile(path: url.path)
                         }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    Divider()
-
-                    if usesQuickLook(url) {
-                        FileQuickLook(url: url).id(url)
-                    } else if AttachmentKind.detect(url) == .markdown {
-                        ScrollView {
-                            RitaMarkdownView(markdown: filePreviewContent, onQuoteFile: { store.attachFile(path: $0) })
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12)
-                        }.id(url)
-                    } else {
-                        NativeCodeTextView(text: filePreviewContent, isDiff: false)
-                        .contextMenu {
-                            Button(L10n.pick("复制预览", "Copy Preview")) { copyToPasteboard(filePreviewContent) }
-                            Button("引用到对话") {
-                                store.attachFile(path: url.path)
-                            }
-                            Button("在 Finder 中显示") {
-                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                            }
+                        Button("在 Finder 中显示") {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
                         }
                     }
-                } else {
-                    Text(L10n.pick("选择文件预览", "Select a file to preview"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(nsColor: .textBackgroundColor))
                 }
+            } else {
+                Text(L10n.pick("选择文件预览", "Select a file to preview"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .textBackgroundColor))
             }
-            .frame(minHeight: 180)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     // MARK: - Git Diff Tab
@@ -617,7 +604,8 @@ struct InspectorView: View {
     }
 
     private func loadWorkspaceFiles() {
-        guard let root = store.selectedProject?.rootPath else { loadPreview(for: store.previewFileURL); return }
+        loadPreview(for: store.previewFileURL)
+        guard let root = store.selectedProject?.rootPath else { return }
         workspaceFilesGeneration += 1
         let generation = workspaceFilesGeneration
         Task {
@@ -626,11 +614,7 @@ struct InspectorView: View {
             }.value
             guard generation == workspaceFilesGeneration, !Task.isCancelled else { return }
             workspaceFiles = files
-            if let selected = store.previewFileURL {
-                loadPreview(for: selected)
-            } else {
-                store.previewFileURL = files.first
-            }
+            if store.previewFileURL == nil { store.previewFileURL = files.first }
         }
     }
 

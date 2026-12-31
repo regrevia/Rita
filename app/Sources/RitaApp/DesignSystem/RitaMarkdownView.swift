@@ -613,7 +613,7 @@ struct RitaMarkdownView: View {
 
 }
 
-private struct InlineMarkdown: View, Equatable {
+struct InlineMarkdown: View, Equatable {
     @Environment(\.ritaScale) private var scale
     let raw: String
 
