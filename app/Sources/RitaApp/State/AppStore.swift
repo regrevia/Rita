@@ -1686,6 +1686,11 @@ final class AppStore {
         }
     }
 
+    func previewPluginPanel(_ plugin: DiscoveredPlugin, panelID: String) async throws -> UIElementDescriptor {
+        guard let core = runtimeCore else { throw PluginHostError.panelUnavailable }
+        return try await core.pluginHost.previewPanel(plugin, panelID: panelID, projectRoot: selectedProject?.rootPath)
+    }
+
     func renderPluginPanel(pluginID: String, panelID: String) async throws -> UIElementDescriptor {
         guard let core = runtimeCore else {
             return .label(text: "运行时未就绪", tone: .error)

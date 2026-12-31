@@ -104,4 +104,21 @@ echo '{"type":"result","result":"reviewed"}'
     git("revert", "--no-edit", "HEAD", cwd=work)
     run("run", "merge", rid)
     assert json.loads((repo / "result.json").read_text()) == {"demo": True}
+    run("plugins", "init", "dev-panel")
+    run("plugins", "preview", "dev-panel", reject=True)
+    run("plugins", "enable", "dev-panel")
+    preview = ("plugins", "preview", "dev-panel")
+    assert json.loads(run(*preview))["label"]["text"] == "Hello from dev-panel"
+    run(*preview, "missing", reject=True)
+    entry = repo / "plugins/dev-panel/run.py"
+    original = entry.read_text()
+    entry.write_text(original.replace("Hello from", "Edited"))
+    assert json.loads(run(*preview, "preview"))["label"]["text"] == "Edited dev-panel"
+    entry.write_text(original.replace('"id": request["id"]', '"id": 42'))
+    run(*preview, reject=True)
+    entry.write_text(original.replace('"Hello from dev-panel"', '"x" * 100000'))
+    run(*preview, reject=True)
+    entry.write_text(original.replace('"label"', '"unknown"'))
+    run(*preview, reject=True)
+    print("PASS panel preview, approval, edited source, response validation and limits")
     print("PASS plugin approval, handoff, pause, resume without replay, history and guarded merge")

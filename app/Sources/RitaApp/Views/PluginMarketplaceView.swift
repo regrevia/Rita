@@ -450,14 +450,23 @@ private struct PluginPreview: View {
     @Environment(\.dismiss) private var dismiss
     @State private var panelID = ""
     @State private var descriptor: UIElementDescriptor?
-    @State private var failed = false
+    @State private var failure: String?
+    @State private var live = false
+    @State private var revision = 0
+    @State private var rendering = false
 
     var body: some View {
         let panels = plugin.manifest.inspectorPanels.filter { $0.renderMode == .declarative }
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text(plugin.manifest.name).font(.headline)
+                Text(plugin.manifest.name).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
+                Text(L10n.pick("实时预览", "Live Preview")).font(.callout).accessibilityHidden(true)
+                Toggle(L10n.pick("实时预览", "Live Preview"), isOn: $live)
+                    .toggleStyle(.switch).labelsHidden().controlSize(.small)
+                    .help(L10n.pick("保存入口文件时运行插件", "Run plugin when the entry file changes"))
+                RitaIconButton("arrow.clockwise", help: L10n.pick("刷新预览", "Refresh preview")) { revision += 1 }
+                    .disabled(rendering)
                 Button(L10n.pick("完成", "Done")) { dismiss() }
             }
             if panels.count > 1 {
@@ -471,22 +480,78 @@ private struct PluginPreview: View {
                     ScrollView { PluginDescriptorView(descriptor: descriptor) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-            } else if failed {
-                Text(L10n.pick("预览失败，请检查入口和面板响应", "Preview failed. Check the entrypoint and panel response."))
+            } else if let failure {
+                Text(failure)
                     .foregroundStyle(RitaPalette.statusError)
             } else { ProgressView().controlSize(.small) }
         }
         .monospacedDigit().padding(20).frame(width: 400, height: 280, alignment: .topLeading)
         .onAppear { panelID = panels.first?.id ?? "" }
-        .task(id: panelID) {
+        .onChange(of: panelID) { _, _ in descriptor = nil; failure = nil; revision += 1 }
+        .task(id: revision) {
             guard !panelID.isEmpty else { return }
-            descriptor = nil
-            failed = false
-            let result = try? await store.renderPluginPanel(pluginID: plugin.id, panelID: panelID)
-            guard !Task.isCancelled else { return }
-            descriptor = result
-            failed = result == nil
+            rendering = true
+            do {
+                let value = try await store.previewPluginPanel(plugin, panelID: panelID)
+                guard !Task.isCancelled else { return }
+                descriptor = value
+                failure = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                descriptor = nil
+                failure = message(for: error)
+                if case .pluginDisabled = error as? PluginHostError { live = false }
+            }
+            rendering = false
         }
+        .task(id: live) {
+            guard live else { return }
+            do {
+                while !Task.isCancelled {
+                    let path = try PluginHost.resolveSafeEntrypoint(pluginDir: plugin.directoryPath, entrypoint: plugin.manifest.entrypoint)
+                    let (events, watcher) = try Self.changes(path)
+                    defer { watcher.cancel() }
+                    for await _ in events {
+                        try await Task.sleep(for: .milliseconds(250))
+                        while rendering { try await Task.sleep(for: .milliseconds(80)) }
+                        revision += 1
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                live = false
+                descriptor = nil
+                failure = L10n.pick("无法监听入口文件，请检查路径和权限", "Cannot watch entry file. Check its path and permissions.")
+            }
+        }
+    }
+
+    private func message(for error: Error) -> String {
+        switch error as? PluginHostError {
+        case .pluginDisabled: L10n.pick("插件已停用或来源已更改", "Plugin disabled or source changed")
+        case .quarantined: L10n.pick("连续失败，请稍后重试", "Repeated failures. Try again later.")
+        case .timedOut: L10n.pick("面板响应超时", "Panel timed out")
+        case .panelTooLarge: L10n.pick("面板超过 64 KiB", "Panel exceeds 64 KiB")
+        case .invalidPanel: L10n.pick("面板格式错误，请检查 UIElementDescriptor", "Invalid panel. Check UIElementDescriptor.")
+        case .rpcFailed: L10n.pick("入口执行失败或 JSON-RPC 响应无效", "Entry failed or returned invalid JSON-RPC")
+        default: L10n.pick("请重新检查插件入口和面板声明", "Recheck entry file and panel declaration.")
+        }
+    }
+
+    // Reopen after atomic editor saves. No watcher survives closing the sheet.
+    private static func changes(_ path: String) throws -> (AsyncStream<Void>, DispatchSourceFileSystemObject) {
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+        let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .revoke], queue: .main)
+        source.setEventHandler {
+            continuation.yield()
+            if !source.data.intersection([.rename, .delete, .revoke]).isEmpty { continuation.finish() }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return (events, source)
     }
 }
 

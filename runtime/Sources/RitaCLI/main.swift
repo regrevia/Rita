@@ -477,6 +477,9 @@ struct RitaCLIMain {
                     p.manifest.hooks.isEmpty ? nil : "hooks(\(p.manifest.hooks.count))"
                 ].compactMap { $0 }.joined(separator: ", ")
                 print("[\(status)] \(p.manifest.id) (\(p.manifest.name) v\(p.manifest.version))\(slots.isEmpty ? "" : "  [\(slots)]")")
+                for panel in p.manifest.inspectorPanels where panel.renderMode == .declarative {
+                    print("  preview  \(p.manifest.id) \(panel.id)")
+                }
                 for tool in p.manifest.tools where tool.pipelineVerifier == true {
                     print("  verify  \(p.manifest.id).\(tool.name)  \(tool.description)")
                 }
@@ -487,6 +490,13 @@ struct RitaCLIMain {
                     print("  [\(c.severity.uppercased())] \(c.message) -> \(c.resolution)")
                 }
             }
+        case "preview":
+            guard (2...3).contains(args.count) else { throw CLIError("用法: rita plugins preview <plugin_id> [panel_id]") }
+            guard let plugin = await core.listPlugins().first(where: { $0.id == args[1] }) else {
+                throw PluginHostError.pluginNotFound(args[1])
+            }
+            let panel = try await core.pluginHost.previewPanel(plugin, panelID: args.count == 3 ? args[2] : nil, projectRoot: cwd)
+            print(String(decoding: try RitaJSON.makeEncoder().encode(panel), as: UTF8.self))
         case "init":
             guard args.count == 2 else { throw CLIError("用法: rita plugins init <plugin_id>") }
             let folder = try PluginInstaller.createProjectPlugin(id: args[1], projectRoot: cwd)
@@ -534,7 +544,7 @@ struct RitaCLIMain {
             let updated = try await core.setPluginEnabled(id: args[1], enabled: sub == "enable")
             print("已\(updated.enabled ? "启用" : "禁用")插件: \(updated.id)")
         default:
-            fputs("未知 plugins 子命令: \(sub)（支持 list|init|check|install|uninstall|enable|disable）\n", stderr)
+            fputs("未知 plugins 子命令: \(sub)（支持 list|init|check|preview|install|uninstall|enable|disable）\n", stderr)
             Darwin.exit(1)
         }
     }
@@ -899,7 +909,8 @@ struct RitaCLIMain {
           rita secret bind --ref <name> [--kind api-key|webhook|token]
                                                    原生隐藏输入框绑定凭据到 Keychain
           rita secret delete --ref <name>          删除 Keychain 凭据
-          rita plugins list|init|check|install|uninstall|enable|disable
+          rita plugins list|init|check|preview|install|uninstall|enable|disable
+          rita plugins preview <plugin_id> [panel_id]
                                                    管理本地 JSON-RPC 2.0 插件
           rita state schema|dump|patch|undo        权威工作台状态引擎（乐观锁 + 单事务 + 一键撤回）
           rita worktree list|create|remove         管理按需 Git Worktree 隔离分支

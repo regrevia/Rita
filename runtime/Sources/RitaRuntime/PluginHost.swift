@@ -12,6 +12,9 @@ public enum PluginHostError: Error, LocalizedError, Sendable, Equatable {
     case rpcFailed(String)
     case timedOut(String)
     case quarantined(String)
+    case panelUnavailable
+    case invalidPanel
+    case panelTooLarge
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +26,9 @@ public enum PluginHostError: Error, LocalizedError, Sendable, Equatable {
         case .toolApprovalRequired(let tool): return "Monotonic Tool Guard 需要用户审批工具调用：\(tool)"
         case .rpcFailed(let msg): return "插件 JSON-RPC 调用失败：\(msg)"
         case .timedOut(let id): return "插件调用超时：\(id)"
+        case .panelUnavailable: return "请选择已声明的面板，插件变更后请重新检查"
+        case .invalidPanel: return "面板响应格式错误，请检查 UIElementDescriptor"
+        case .panelTooLarge: return "面板响应超出 64 KiB"
         case .quarantined(let id): return "插件连续异常已暂时隔离：\(id)"
         }
     }
@@ -266,6 +272,7 @@ public actor PluginHost {
                 entrypointPath: entryPath,
                 workingDirectory: plugin.directoryPath,
                 stdinData: payloadWithNewline,
+                panelResponse: method == "ui/renderPanel",
                 verifyResponse: plugin.manifest.tools.contains { $0.pipelineVerifier == true && method == "tool/" + $0.name },
                 timeoutSeconds: timeoutSeconds
             )
@@ -307,6 +314,27 @@ public actor PluginHost {
         return results
     }
 
+    /// Preview only the approved copy and a declared native panel. Never rediscover or enable on save.
+    public func previewPanel(_ plugin: DiscoveredPlugin, panelID: String?, projectRoot: String?) async throws -> UIElementDescriptor {
+        let saved = try await store.getPluginState(pluginID: plugin.id)
+        guard plugin.enabled, saved?.enabled != false, pluginsByID[plugin.id] == plugin else {
+            throw PluginHostError.pluginDisabled(plugin.id)
+        }
+        if let saved, let source = try RitaJSON.makeDecoder().decode([String: JSONValue].self, from: Data(saved.stateJSON.utf8))["rita_source"],
+           source != .string(Self.canonicalPath(plugin.directoryPath)) {
+            throw PluginHostError.pluginDisabled(plugin.id)
+        }
+        let panels = plugin.manifest.inspectorPanels.filter { $0.renderMode == .declarative }
+        let candidates = panels.filter { panelID == nil || $0.id == panelID }
+        guard candidates.count == 1, let panel = candidates.first else { throw PluginHostError.panelUnavailable }
+        try Task.checkCancellation()
+        do {
+            return try await renderInspectorPanel(pluginID: plugin.id, panelID: panel.id, projectRoot: projectRoot)
+        } catch is DecodingError {
+            throw PluginHostError.invalidPanel
+        }
+    }
+
     public func renderInspectorPanel(
         pluginID: String,
         panelID: String,
@@ -328,6 +356,7 @@ public actor PluginHost {
         entrypointPath: String,
         workingDirectory: String,
         stdinData: Data,
+        panelResponse: Bool,
         verifyResponse: Bool,
         timeoutSeconds: TimeInterval
     ) async throws -> JSONValue {
@@ -396,13 +425,13 @@ public actor PluginHost {
 
                 ioGroup.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    box.stdout = box.read(outPipe.fileHandleForReading, limited: verifyResponse)
+                    box.stdout = box.read(outPipe.fileHandleForReading, limited: verifyResponse || panelResponse)
                     ioGroup.leave()
                 }
 
                 ioGroup.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    box.stderr = box.read(errPipe.fileHandleForReading, limited: verifyResponse)
+                    box.stderr = box.read(errPipe.fileHandleForReading, limited: verifyResponse || panelResponse)
                     ioGroup.leave()
                 }
 
@@ -427,25 +456,25 @@ public actor PluginHost {
                     return
                 }
 
-                if verifyResponse && box.stdout.count > 65_536 {
-                    continuation.resume(throwing: PluginHostError.rpcFailed("验收响应超出 64 KiB"))
+                if (verifyResponse || panelResponse) && box.stdout.count > 65_536 {
+                    continuation.resume(throwing: panelResponse ? PluginHostError.panelTooLarge : PluginHostError.rpcFailed("验收响应超出 64 KiB"))
                     return
                 }
                 guard process.terminationStatus == 0 else {
                     let errStr = String(data: box.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     continuation.resume(throwing: PluginHostError.rpcFailed(
-                        errStr.isEmpty ? "exit \(process.terminationStatus)" : errStr
+                        panelResponse || errStr.isEmpty ? "exit \(process.terminationStatus)" : errStr
                     ))
                     return
                 }
 
                 do {
                     let resp = try RitaJSON.makeDecoder().decode(JSONRPCResponse.self, from: box.stdout)
-                    if verifyResponse && (resp.jsonrpc != "2.0" || resp.id != 1) {
+                    if (verifyResponse || panelResponse) && (resp.jsonrpc != "2.0" || resp.id != 1) {
                         throw PluginHostError.rpcFailed("invalid JSON-RPC response")
                     }
                     if let err = resp.error {
-                        continuation.resume(throwing: PluginHostError.rpcFailed(err.message))
+                        continuation.resume(throwing: PluginHostError.rpcFailed(panelResponse ? "ui/renderPanel failed" : err.message))
                     } else {
                         continuation.resume(returning: resp.result ?? .object([:]))
                     }

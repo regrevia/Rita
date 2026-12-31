@@ -5,7 +5,8 @@
 1. 在「已安装」确认项目名，点「新建插件」，输入 `hello-panel`。Rita 在项目的 `plugins/hello-panel` 生成 `plugin.json` 和 `run.py`，已有目录不会被覆盖。
 2. 从插件行的「…」选择「在访达中显示」。检查源码，修改 `run.py` 中的问候语。示例需要 Python 3。
 3. 点刷新图标重新检查并加载。也可以用「检查目录」在导入前做静态检查。检查不会执行脚本，也无法判断代码是否可信。
-4. 确认信任代码后打开该行开关，点播放图标预览。Rita 向插件进程发送 `ui/renderPanel`，用原生控件渲染返回值。修改后重新检查，再打开预览。只有声明式面板提供这个入口。
+4. 确认信任代码后打开该行开关，点播放图标预览。Rita 向插件进程发送 `ui/renderPanel`，用原生控件渲染返回值。只有声明式面板提供这个入口。
+5. 在预览窗口打开「实时预览」，保存 `run.py` 即可重跑。关闭窗口会停止监听。它只监听入口文件，修改依赖后请点刷新，修改 `plugin.json` 后请关闭预览并重新检查。
 
 ## CLI
 
@@ -18,6 +19,16 @@ rita plugins list
 ```
 
 检查遇到阻断问题时会返回非零退出码。审阅源码后用 `rita plugins enable hello-panel` 启用，用 `rita plugins disable hello-panel` 停用。插件通过标准输入接收一行 JSON-RPC，标准输出只写响应。要检查多 Agent 流程的产物，见[插件验收](RITA_CLI_PIPELINE.md#插件验收)。
+
+### 验证面板
+
+启用后执行 `rita plugins preview hello-panel`，标准输出为桌面端渲染的 JSON 描述。多个声明式面板时，先用 `rita plugins list` 查看 ID，再执行 `rita plugins preview hello-panel preview`。例如示例面板应返回以下内容。
+
+```json
+{"label":{"text":"Hello from hello-panel","tone":"neutral"}}
+```
+
+预览会运行入口文件，不会自动启用插件。JSON-RPC 响应需匹配请求 ID，且不超过 64 KiB。未启用、面板不存在、响应无效或超时时，命令以非零状态退出。
 
 ## 源码与安装副本
 
