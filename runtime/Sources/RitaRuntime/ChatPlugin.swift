@@ -67,6 +67,7 @@ extension RitaRuntimeCore {
                 switch event {
                 case .text(let chunk): try append(chunk)
                 case .error: throw PluginInstallerError.blocked("Agent 未能生成面板")
+                case .phase: break
                 case .sessionID: break
                 }
             }

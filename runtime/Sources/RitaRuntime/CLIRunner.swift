@@ -1,7 +1,12 @@
 import Foundation
 import RitaProtocol
 
+public enum AgentPhase: Sendable, Equatable {
+    case thinking, tool, waiting, replying
+}
+
 public enum CLIStreamEvent: Sendable, Equatable {
+    case phase(AgentPhase)
     case sessionID(String)
     case text(String)
     case error(String)
@@ -190,6 +195,7 @@ public struct CLIRunner: Sendable {
                 var scanOffset = 0
                 var stderrBuffer = Data()
                 var structuredErrors: [String] = []
+                var phase: AgentPhase?
                 var emittedText = false
                 var observedActivity = false
                 var capturedSessionID: String?
@@ -210,6 +216,11 @@ public struct CLIRunner: Sendable {
                 )
                 for ev in events {
                     switch ev {
+                    case .phase(let phase):
+                        if state.phase != phase {
+                            state.phase = phase
+                            output.yield(ev)
+                        }
                     case .sessionID(let sid):
                         if state.capturedSessionID != sid {
                             state.capturedSessionID = sid
@@ -218,6 +229,7 @@ public struct CLIRunner: Sendable {
                     case .text(let txt):
                         if !txt.isEmpty {
                             if !state.emittedText, let sid = state.capturedSessionID { output.yield(.sessionID(sid)) }
+                            state.phase = .replying
                             state.emittedText = true
                             output.yield(.text(txt))
                         }
@@ -485,6 +497,33 @@ public struct CLIRunner: Sendable {
             events.append(.sessionID(sid))
         }
 
+        // Only publish lifecycle signals, never reasoning text, arguments or tool results.
+        let type = obj["type"] as? String
+        if engine == .codex, let item = obj["item"] as? [String: Any],
+           let kind = item["type"] as? String,
+           ["reasoning", "command_execution", "file_change", "mcp_tool_call", "web_search"].contains(kind) {
+            if type == "item.started" || type == "item.updated" {
+                events.append(.phase(kind == "reasoning" ? .thinking : .tool))
+            } else if type == "item.completed" { events.append(.phase(.waiting)) }
+        }
+        if engine == .claude || engine == .antigravity || engine == .workbuddy {
+            let event = obj["event"] as? [String: Any] ?? obj
+            let block = event["content_block"] as? [String: Any] ?? event["delta"] as? [String: Any]
+            let message = obj["message"] as? [String: Any]
+            let last = (message?["content"] as? [[String: Any]])?.last
+            let kind = block?["type"] as? String ?? last?["type"] as? String ?? type
+            switch kind {
+            case "thinking", "thinking_delta", "reasoning": events.append(.phase(.thinking))
+            case "tool_use", "tool_call", "input_json_delta": events.append(.phase(.tool))
+            case "tool_result": events.append(.phase(.waiting))
+            default: break
+            }
+            if type != "assistant", let kind,
+               ["thinking", "thinking_delta", "reasoning", "input_json_delta", "tool_use", "tool_result"].contains(kind) {
+                return events
+            }
+        }
+
         switch engine {
         case .codex:
             if let type = obj["type"] as? String {
@@ -528,9 +567,14 @@ public struct CLIRunner: Sendable {
                 } else if type == "assistant", !alreadyEmittedText,
                           let msg = obj["message"] as? [String: Any],
                           let content = msg["content"] as? [[String: Any]] {
-                    let combined = content.compactMap { $0["text"] as? String }.joined()
+                    let combined = content.filter { $0["type"] == nil || $0["type"] as? String == "text" }
+                        .compactMap { $0["text"] as? String }.joined()
                     if !combined.isEmpty {
-                        events.append(.text(combined))
+                        if case .phase = events.last {
+                            events.insert(.text(combined), at: events.count - 1)
+                        } else {
+                            events.append(.text(combined))
+                        }
                     }
                 }
             }

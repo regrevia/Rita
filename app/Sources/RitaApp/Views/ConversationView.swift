@@ -213,7 +213,7 @@ struct ConversationView: View {
 
             if let id = store.selectedThreadID,
                activityRelay != nil || store.isStreaming || !store.currentTypingEngines.isEmpty {
-                AgentActivity(store: store, relay: activityRelay, waiting: store.isWaitingForWorkspace(id))
+                AgentActivity(store: store, relay: activityRelay, threadID: id)
                     .id(id)
                     .padding(.trailing, 16)
                     .padding(.top, 10)
@@ -919,7 +919,7 @@ private struct ThreadModelPicker: View {
 private struct AgentActivity: View {
     let store: AppStore
     let relay: RelayRunRecord?
-    let waiting: Bool
+    let threadID: String
     @State private var expanded = false
 
     private var members: [RelayParticipant] {
@@ -929,76 +929,119 @@ private struct AgentActivity: View {
         }
         guard let message = store.currentMessages.last, message.role == .assistant else { return [] }
         if let engine = message.engineID { return [RelayParticipant(engineID: engine, role: "")] }
-        return [RelayParticipant(apiBotID: message.authorKey ?? message.id, displayName: message.authorName, role: "")]
+        return [RelayParticipant(apiBotID: message.authorKey.map { String($0.dropFirst(4)) } ?? message.id, displayName: message.authorName, role: "")]
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var paused: Bool { relay.map { $0.status != .running } ?? false }
+
+    private func state(_ member: RelayParticipant) -> (String, String, Color) {
+        if let relay, member.participantKey != relay.activeParticipantKey {
+            if member.turns?.last?.failure != nil {
+                return ("exclamationmark.circle", L10n.pick("未回应", "No response"), RitaPalette.statusError)
+            }
+            if member.turns?.isEmpty == false {
+                return ("checkmark", L10n.pick("已发言", "Spoke"), .secondary)
+            }
+            if !relay.isDiscussion, let current = relay.activeParticipant,
+               let index = relay.participants.firstIndex(of: current),
+               relay.participants.prefix(index).contains(member) {
+                return ("checkmark", L10n.pick("已完成", "Completed"), .secondary)
+            }
+            return ("clock", L10n.pick("待接手", "Queued"), .secondary)
+        }
+        if paused {
+            switch relay?.stopReason {
+            case .engineError: return ("exclamationmark.circle", L10n.pick("执行失败", "Failed"), RitaPalette.statusError)
+            case .timedOut: return ("clock", L10n.pick("已超时", "Timed out"), RitaPalette.statusError)
+            case .needsUser: return ("person", L10n.pick("待确认", "Needs input"), RitaPalette.statusWarning)
+            default: return ("pause.fill", L10n.pick("已暂停", "Paused"), RitaPalette.statusWarning)
+            }
+        }
+        if store.isWaitingForWorkspace(threadID, member: member.participantKey) { return ("lock", L10n.pick("等待工作区", "Workspace busy"), RitaPalette.statusWarning) }
+        let phase = store.agentPhases[threadID]?[member.participantKey]
+        switch phase {
+        case .thinking: return ("brain", L10n.pick("思考中", "Thinking"), .primary)
+        case .tool: return ("wrench.and.screwdriver", L10n.pick("调用工具", "Using tools"), .primary)
+        case .replying: return ("text.bubble", L10n.pick("正在回复", "Responding"), .primary)
+        default: return ("ellipsis", L10n.pick("等待响应", "Awaiting reply"), .secondary)
+        }
     }
 
     var body: some View {
-        let paused = relay.map { $0.status != .running } ?? false
         let people = members
         let active = relay?.activeParticipant.map { [$0] } ?? people
         let title = L10n.pick("Agent 活动", "Agent activity")
-        let status = paused ? L10n.pick("已暂停", "Paused") :
-            waiting ? L10n.pick("等待工作区", "Waiting for workspace") :
-            active.count > 1 ? L10n.pick("并行回答", "Parallel replies") : L10n.pick("正在回复", "Responding")
-        HStack(spacing: 4) {
-            Button { expanded.toggle() } label: {
-                HStack(spacing: 7) {
-                    if paused || waiting {
-                        Image(systemName: paused ? "pause.fill" : "lock.fill").foregroundStyle(RitaPalette.statusWarning)
-                    } else {
-                        Circle().fill(RitaPalette.statusReady).frame(width: 6, height: 6)
-                    }
-                    HStack(spacing: -4) {
-                        ForEach(active) { member in
-                            EngineIconView(engine: member.engineID, size: RitaTokens.Icon.sm)
+        let summary = active.count > 1 ? L10n.pick("并行回答", "Parallel replies") : active.first.map { state($0).1 } ?? title
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 7) {
+                        if expanded {
+                            Text(title).fontWeight(.medium)
+                            Spacer(minLength: 4)
+                            if let relay {
+                                Text(L10n.pick("第 \(relay.currentRound) 轮", "Round \(relay.currentRound)"))
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            HStack(spacing: -4) {
+                                ForEach(active) { EngineIconView(engine: $0.engineID, size: RitaTokens.Icon.sm) }
+                            }
+                            Text(summary).foregroundStyle(active.count == 1 ? state(active[0]).2 : Color.primary)
                         }
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2).foregroundStyle(.secondary)
                     }
-                    if !paused, !waiting, let relay, !relay.isDiscussion, let participant = relay.activeParticipant {
-                        Text(WorkflowSteps.step(participant))
-                    } else if active.count == 1 && !paused && !waiting {
-                        Text(active[0].displayName)
-                    } else {
-                        Text(status)
-                    }
-                    Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
                 }
-                .lineLimit(1).padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityValue(([summary] + active.map(\.displayName)).joined(separator: " "))
+                .help(title)
+                if paused {
+                    RitaIconButton("play.fill", help: L10n.pick("继续接力", "Resume relay")) {
+                        Task { await store.resumeCurrentRelay() }
+                    }
+                    RitaIconButton("xmark", help: L10n.pick("结束接力", "End relay")) {
+                        Task { await store.dismissCurrentRelay() }
+                    }
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(title)
-            .accessibilityValue(([status] + active.map(\.displayName)).joined(separator: " "))
-            .help(title)
-            .popover(isPresented: $expanded, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(status).font(.headline)
+            if expanded {
+                VStack(alignment: .leading, spacing: 11) {
+                    if let relay {
+                        Text(relay.goal).font(.callout).lineLimit(2)
+                    } else if people.count > 1 {
+                        Text(summary).foregroundStyle(.secondary)
+                    }
                     ForEach(people) { member in
-                        HStack(spacing: 8) {
+                        let (icon, label, color) = state(member)
+                        HStack(spacing: 7) {
                             EngineIconView(engine: member.engineID, size: RitaTokens.Icon.sm)
-                            Text(member.displayName)
-                            Spacer()
-                            if let relay, !relay.isDiscussion, WorkflowSteps.step(member) != member.displayName {
+                            Text(member.displayName).lineLimit(1).truncationMode(.tail)
+                            if relay?.isDiscussion == false && WorkflowSteps.step(member) != member.displayName {
                                 Text(WorkflowSteps.step(member)).foregroundStyle(.secondary)
                             }
-                            if active.contains(member) && !paused && !waiting {
-                                Circle().fill(RitaPalette.statusReady).frame(width: 6, height: 6)
-                            }
+                            Spacer(minLength: 2)
+                            Image(systemName: icon).foregroundStyle(color).accessibilityHidden(true)
+                            Text(label).foregroundStyle(color).fixedSize()
                         }
                     }
                 }
-                .frame(width: 240).padding(RitaMetrics.popoverPadding)
-            }
-            if paused {
-                RitaIconButton("play.fill", help: L10n.pick("继续接力", "Resume relay")) {
-                    Task { await store.resumeCurrentRelay() }
-                }
-                RitaIconButton("xmark", help: L10n.pick("结束接力", "End relay")) {
-                    Task { await store.dismissCurrentRelay() }
-                }
+                .padding(.horizontal, 8).padding(.bottom, 9).padding(.top, 4)
             }
         }
         .font(.caption.monospacedDigit())
-        .padding(4)
-        .ritaGlass(in: Capsule(), interactive: false, elevated: true)
+        .padding(expanded ? 8 : 4)
+        .frame(width: expanded ? 304 : nil)
+        .ritaGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), elevated: true)
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: expanded)
     }
 }
 

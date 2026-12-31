@@ -1259,6 +1259,7 @@ public final class LocalServer: @unchecked Sendable {
                                             emitSSE(["type": "delta", "run_id": runID, "target_id": targetID, "author_name": authorName, "text": chunk])
                                         case .error(let msg):
                                             throw CLIRunnerError.processFailed(exitCode: 1, stderr: msg)
+                                        case .phase: break
                                         case .sessionID(let sid):
                                             capturedSessionID = sid
                                         }

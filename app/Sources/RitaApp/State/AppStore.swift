@@ -356,6 +356,13 @@ final class AppStore {
         return !stream.task.isCancelled
     }
     var runningThreadIDs: Set<String> { Set(streams.keys) }
+    var agentPhases: [String: [String: AgentPhase]] = [:]
+
+    private func setPhase(_ phase: AgentPhase, thread: String, key: String) {
+        guard !Task.isCancelled, agentPhases[thread]?[key] != phase else { return }
+        agentPhases[thread, default: [:]][key] = phase
+    }
+
     var typingAgentsByThread: [String: [EngineID]] = [:]
 
     var currentTypingEngines: [EngineID] {
@@ -417,14 +424,14 @@ final class AppStore {
         if !(await turn.send()) { nextTurns[id] = turn }
     }
 
-    private var waitingRuns: [String: String] = [:]
-    func isWaitingForWorkspace(_ threadID: String) -> Bool {
-        waitingRuns.values.contains(threadID)
+    private var waitingRuns: [String: (thread: String, member: String)] = [:]
+    func isWaitingForWorkspace(_ threadID: String, member: String? = nil) -> Bool {
+        waitingRuns.values.contains { $0.thread == threadID && (member == nil || member == $0.member) }
     }
 
-    private func workspaceStatus(_ threadID: String, runID: String) -> @Sendable (Bool) async -> Void {
+    private func workspaceStatus(_ threadID: String, runID: String, member: String) -> @Sendable (Bool) async -> Void {
         { @MainActor [weak self] waiting in
-            self?.waitingRuns[runID] = waiting ? threadID : nil
+            self?.waitingRuns[runID] = waiting ? (threadID, member) : nil
         }
     }
 
@@ -1787,10 +1794,12 @@ final class AppStore {
             await operation()
             guard streams[threadID]?.id == id else { return }
             streams[threadID] = nil
+            agentPhases[threadID] = nil
             if single, !Task.isCancelled, nextTurns[threadID] != nil, messagesByThread[threadID]?.last?.errorText == nil {
                 await sendNextTurn(in: threadID)
             }
         }
+        agentPhases[threadID] = nil
         streams[threadID] = (id, task, single)
         return task
     }
@@ -1956,12 +1965,15 @@ final class AppStore {
             let binding = try await core.getSessionBinding(threadID: threadID, participantKey: participantKey)
             let stream = await core.chatEvents(threadID: threadID, engine: workItem.engine, prompt: effectivePrompt,
                 history: priorMessages, binding: binding, directory: workingDirectory, model: workItem.model,
-                waiting: workspaceStatus(threadID, runID: workItem.runID)
+                waiting: workspaceStatus(threadID, runID: workItem.runID, member: participantKey)
             )
             for try await event in stream {
                 if Task.isCancelled { break }
                 switch event {
+                case .phase(let phase):
+                    setPhase(phase, thread: threadID, key: participantKey)
                 case .text(let chunk):
+                    setPhase(.replying, thread: threadID, key: participantKey)
                     if accumulated.isEmpty {
                         ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, engine: workItem.engine)
                     }
@@ -2334,7 +2346,7 @@ final class AppStore {
                 )?.matching(model: chosenModel, directory: workingDir) : nil
                 let lease = selectedBot == nil ? try await WorkspaceLease.acquire(
                     directory: workingDir, engine: selectedEngine, resumeSessionID: existingBinding?.externalSessionID,
-                    waiting: self.workspaceStatus(threadID, runID: runID)
+                    waiting: self.workspaceStatus(threadID, runID: runID, member: participantKey)
                 ) : nil
                 defer { withExtendedLifetime(lease) {} }
                 try Task.checkCancellation()
@@ -2370,6 +2382,7 @@ final class AppStore {
                     let stream = try await core.streamAPIBot(bot: bot, turns: effectiveTurns, modelOverride: chosenModel)
                     for try await chunk in stream {
                         if Task.isCancelled { break }
+                        self.setPhase(.replying, thread: threadID, key: participantKey)
                         accumulated.append(chunk)
                         self.streamingBatcher.submit(accumulated, for: streamKey)
                     }
@@ -2380,9 +2393,12 @@ final class AppStore {
                     for try await event in stream {
                         if Task.isCancelled { break }
                         switch event {
+                        case .phase(let phase):
+                            self.setPhase(phase, thread: threadID, key: participantKey)
                         case .sessionID(let sid):
                             capturedSessionID = sid
                         case .text(let chunk):
+                            self.setPhase(.replying, thread: threadID, key: participantKey)
                             accumulated.append(chunk)
                             self.streamingBatcher.submit(accumulated, for: streamKey)
                         case .error(let errMsg):
@@ -2850,6 +2866,7 @@ final class AppStore {
                     break
                 }
 
+                self.setPhase(.waiting, thread: threadID, key: participant.participantKey)
                 let runRecordID = UUID().uuidString
                 let placeholderID = UUID().uuidString
                 let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: placeholderID)
@@ -2896,7 +2913,7 @@ final class AppStore {
                 )
 
                 let permMode: BotPermissionMode = !discussion && participant.allowsEdits == true ? .acceptEdits : .ask
-                let workspaceStatus = self.workspaceStatus(threadID, runID: runRecordID)
+                let workspaceStatus = self.workspaceStatus(threadID, runID: runRecordID, member: participant.participantKey)
                 let activeRunID = currentRun.id
                 let roundModel = participant.modelHint ?? self.model(threadID: threadID, botID: "engine:\(engineID.rawValue)")
 
@@ -2926,10 +2943,14 @@ final class AppStore {
                             if case .error(let message) = event {
                                 throw CLIRunnerError.processFailed(exitCode: 1, stderr: message)
                             }
+                            if case .phase(let phase) = event {
+                                await self.setPhase(phase, thread: threadID, key: participant.participantKey)
+                            }
                             if case .text(let chunk) = event {
                                 acc.append(chunk)
                                 let snap = acc
                                 await MainActor.run {
+                                    self.setPhase(.replying, thread: threadID, key: participant.participantKey)
                                     self.streamingBatcher.submit(snap, for: streamKey)
                                 }
                                 // P1-2: Refresh DB heartbeat every 15s during long streaming turns

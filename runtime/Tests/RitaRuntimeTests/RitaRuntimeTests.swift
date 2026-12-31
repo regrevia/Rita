@@ -350,7 +350,7 @@ final class RitaRuntimeTests: XCTestCase {
                 XCTAssertEqual(events, [.sessionID("fresh-id"), .text("ok")])
             } catch {
                 XCTAssertEqual(mode, "tool")
-                XCTAssertTrue(events.isEmpty)
+                XCTAssertEqual(events, [.phase(.tool)])
             }
         }
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8), "stale\nfresh\ntool\n")
@@ -1938,6 +1938,18 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(mainContent, "main change\n", "Conflict preflight must leave main working tree untouched")
 
         try? await core.removeWorktree(repoPath: repoDir.path, worktreePath: worker2.worktreePath, force: true)
+    }
+
+    func testActivityStreamOnlyPublishesPhaseAndVisibleText() {
+        func events(_ line: String, _ engine: EngineID = .claude) -> [CLIStreamEvent] {
+            CLIRunner.extractStreamEvents(engine: engine, line: line, alreadyEmittedText: false)
+        }
+        XCTAssertEqual(events(#"{"type":"item.started","item":{"type":"reasoning"}}"#, .codex), [.phase(.thinking)])
+        XCTAssertEqual(events(#"{"type":"item.completed","item":{"type":"command_execution"}}"#, .codex), [.phase(.waiting)])
+        XCTAssertEqual(events(#"{"type":"stream_event","event":{"delta":{"type":"thinking_delta","text":"hidden"}}}"#), [.phase(.thinking)])
+        XCTAssertEqual(events(#"{"type":"assistant","message":{"content":[{"type":"thinking","text":"hidden"},{"type":"text","text":"visible"},{"type":"tool_use","input":"hidden"}]}}"#), [.text("visible"), .phase(.tool)])
+        XCTAssertEqual(events(#"{"type":"stream_event","event":{"content_block":{"type":"tool_use"}}}"#, .workbuddy), [.phase(.tool)])
+        XCTAssertEqual(events(#"{"type":"user","message":{"content":[{"type":"tool_result","text":"hidden"}]}}"#, .antigravity), [.phase(.waiting)])
     }
 
     func testNaturalWorkflowSequenceAndWholeRoom() throws {

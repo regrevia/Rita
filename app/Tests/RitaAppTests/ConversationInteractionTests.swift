@@ -136,7 +136,14 @@ final class ConversationInteractionTests: XCTestCase {
         let activity = L10n.pick("Agent 活动", "Agent activity")
         try await press(activity)
         _ = try await control(.staticText, label: "Codex")
-        _ = try await control(.staticText, label: L10n.pick("正在回复", "Responding"))
+        _ = try await control(.staticText, label: L10n.pick("待接手", "Queued"))
+        _ = try await control(.staticText, label: L10n.pick("等待响应", "Awaiting reply"))
+        for (phase, label) in [(AgentPhase.thinking, L10n.pick("思考中", "Thinking")),
+                               (.tool, L10n.pick("调用工具", "Using tools")),
+                               (.replying, L10n.pick("正在回复", "Responding"))] {
+            store.agentPhases[thread.id] = ["engine:claude": phase]
+            _ = try await control(.staticText, label: label)
+        }
         try await press(activity)
         try await waitForDismissal()
         try await press(L10n.pick("暂停接力", "Pause relay"))
