@@ -2,6 +2,14 @@ import XCTest
 @testable import RitaApp
 
 final class MarkdownParserTests: XCTestCase {
+    func testMixedListsPreserveInlineFormatting() {
+        let blocks = MarkdownParser().blocks(for: "**进度**\n\n+ 已完成\n2) [结果](https://example.com)\n\n后续")
+        XCTAssertEqual(blocks, [.paragraph(id: 0, text: "**进度**"), .bullet(id: 1, text: "已完成"),
+                                .numbered(id: 2, index: "2", text: "[结果](https://example.com)"),
+                                .paragraph(id: 3, text: "后续")])
+    }
+
+
     func testTablePreservesPipes() {
         let blocks = MarkdownParser().blocks(for: "| Key | Value |\n| --- | --- |\n| a\\|b | `x|y` |")
         XCTAssertEqual(blocks, [.table(id: 0, headers: ["Key", "Value"], rows: [["a|b", "`x|y`"]])])

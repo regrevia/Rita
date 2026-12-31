@@ -25,6 +25,13 @@ public enum RelayLifecycle {
     ]
 
     /// Words that indicate a live multi-turn round-table discussion between agents.
+    public static func explicitlyRequestsDiscussion(_ text: String) -> Bool {
+        let request = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !request.contains("先确认"), !request.contains("confirm first") else { return false }
+        return request.range(of: #"^(?:请)?(?:大家|你们|各位|全员)?(?:一起)?(?:讨论|圆桌|自由发言|头脑风暴|辩论)|^(?:please )?(?:discuss|brainstorm|open floor|roundtable)\b"#,
+                             options: .regularExpression) != nil
+    }
+
     private static let discussionKeywords: [String] = [
         "讨论", "辩论", "聊聊", "聊会天", "聊聊天", "聊天", "商量", "探讨", "互相点评", "互相回应", "直接讨论", "圆桌",
         "你们俩", "你们几个", "一起聊", "一起讨论", "各抒己见", "头脑风暴",
@@ -371,6 +378,13 @@ public enum RelayLifecycle {
 
         // The plan owns the order. Only the final reviewer may return work to an implementer.
         if next == nil && signal == .done { return .complete(stopReason: .done) }
+        if next == nil, signal == .none, current.isReadOnlyReviewer, current.allowsEdits != true {
+            let reminder = "只补审阅结论和依据，末行按要求标记。"
+            guard run.currentRound < run.maxRounds, run.lastHandoffReason != reminder else {
+                return .waitForUser(question: "审阅结论未确认，请核对结果。", stopReason: .needsUser)
+            }
+            return .dispatch(participantKey: current.participantKey, nextRound: run.currentRound + 1, handoffReason: reminder)
+        }
         guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
         if case .handoff(let key, let reason) = signal {
             if key == current.participantKey || (unchanged && run.noProgressStreak >= 2 && next == nil) {
@@ -438,7 +452,7 @@ public enum RelayLifecycle {
         } else if participant.participantKey == run.participants.last?.participantKey {
             lines.append("完成时末行写 [DONE]。")
         }
-        lines.append("受阻时末行写 [NEEDS_USER: 问题]。")
+        lines.append("仅缺权限或必须由用户决策时末行写 [NEEDS_USER: 问题]。")
         if let reason = run.lastHandoffReason, reason != participant.role {
             lines.append("交接：\(reason.prefix(360))")
         }

@@ -351,6 +351,13 @@ struct RitaAttachmentThumbnail: View {
 // MARK: - Antigravity-grade Markdown Block Renderer
 
 enum MarkdownBlock: Identifiable, Equatable {
+    var isListItem: Bool {
+        switch self {
+        case .bullet, .numbered: return true
+        default: return false
+        }
+    }
+
     case heading(id: Int, level: Int, text: String)
     case code(id: Int, language: String?, code: String)
     case bullet(id: Int, text: String)
@@ -397,9 +404,11 @@ struct RitaMarkdownView: View {
     var body: some View {
         let blocks = parser.blocks(for: markdown)
 
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(blocks) { block in
+                let grouped = block.id > 0 && block.isListItem && blocks[block.id - 1].isListItem
                 renderBlock(block)
+                    .padding(.top, block.id == 0 ? 0 : (grouped ? 4 : 13) * scale)
             }
 
             if !fileLinks.isEmpty {
@@ -441,40 +450,27 @@ struct RitaMarkdownView: View {
                     Divider().opacity(0.3)
                 }
             }
-            .padding(.top, level == 1 ? 14 : (level == 2 ? 12 : 7))
-            .padding(.bottom, 2)
 
         case .code(_, let lang, let code):
             CodeBlockCard(language: lang, code: code)
-                .padding(.vertical, 5)
 
-        case .bullet(_, let text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Circle()
-                    .fill(RitaPalette.slateIndigo.opacity(0.65))
-                    .frame(width: 4.5, height: 4.5)
-                    .offset(y: -2)
+        case .bullet(_, let text), .numbered(_, _, let text):
+            HStack(alignment: .firstTextBaseline, spacing: 8 * scale) {
+                Group {
+                    if case .numbered(_, let number, _) = block {
+                        Text("\(number).").monospacedDigit()
+                    } else {
+                        Text("•")
+                    }
+                }
+                .fixedSize()
+                .frame(minWidth: 20 * scale, alignment: .trailing)
                 InlineMarkdown(raw: text).equatable()
-                    .font(.system(size: 13 * scale))
-                    .foregroundStyle(.primary.opacity(0.88))
-                    .lineSpacing(4.5)
+                    .lineSpacing(5 * scale)
                     .textSelection(.enabled)
             }
-            .padding(.leading, 6)
-
-        case .numbered(_, let idx, let text):
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("\(idx).")
-                    .font(.system(size: 12 * scale).weight(.medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 18, alignment: .trailing)
-                InlineMarkdown(raw: text).equatable()
-                    .font(.system(size: 13 * scale))
-                    .foregroundStyle(.primary.opacity(0.88))
-                    .lineSpacing(4.5)
-                    .textSelection(.enabled)
-            }
-            .padding(.leading, 2)
+            .font(.system(size: 14 * scale))
+            .foregroundStyle(.primary)
 
         case .blockquote(_, let text):
             HStack(alignment: .top, spacing: 10) {
@@ -507,10 +503,9 @@ struct RitaMarkdownView: View {
 
         case .paragraph(_, let text):
             InlineMarkdown(raw: text).equatable()
-                .font(.system(size: 13 * scale))
-                .foregroundStyle(.primary.opacity(0.88))
-                .lineSpacing(5)
-                .padding(.vertical, 2)
+                .font(.system(size: 14 * scale))
+                .foregroundStyle(.primary)
+                .lineSpacing(5 * scale)
                 .textSelection(.enabled)
         }
     }
@@ -588,7 +583,6 @@ private struct InlineMarkdown: View, Equatable {
                 }
                 if run.link != nil {
                     attr[range].foregroundColor = Color(nsColor: .linkColor)
-                    attr[range].underlineStyle = .single
                 }
             }
             return Text(attr)
@@ -733,7 +727,7 @@ final class MarkdownParser {
             }
 
             // Bullet list
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") || trimmed.hasPrefix("• ") {
                 flushParagraph()
                 blocks.append(.bullet(id: blockID, text: String(trimmed.dropFirst(2))))
                 blockID += 1
@@ -742,7 +736,7 @@ final class MarkdownParser {
             }
 
             // Numbered list (`1. ...`)
-            if let dotRange = trimmed.range(of: ". "),
+            if let dotRange = trimmed.range(of: ". ") ?? trimmed.range(of: ") "),
                dotRange.lowerBound > trimmed.startIndex,
                trimmed[trimmed.startIndex..<dotRange.lowerBound].allSatisfy(\.isNumber) {
                 flushParagraph()

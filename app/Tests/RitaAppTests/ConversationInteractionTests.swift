@@ -136,11 +136,10 @@ final class ConversationInteractionTests: XCTestCase {
         let activity = L10n.pick("Agent 活动", "Agent activity")
         try await press(activity)
         _ = try await control(.staticText, label: "Codex")
-        _ = try await control(.staticText, label: L10n.pick("待接手", "Queued"))
-        _ = try await control(.staticText, label: L10n.pick("等待响应", "Awaiting reply"))
+        let working = L10n.pick("处理中", "Working")
+        _ = try await control(.staticText, label: working)
         for (phase, label) in [(AgentPhase.thinking, L10n.pick("思考中", "Thinking")),
-                               (.tool, L10n.pick("调用工具", "Using tools")),
-                               (.replying, L10n.pick("正在回复", "Responding"))] {
+                               (.tool, working), (.replying, working)] {
             store.agentPhases[thread.id] = ["engine:claude": phase]
             _ = try await control(.staticText, label: label)
         }
@@ -155,7 +154,10 @@ final class ConversationInteractionTests: XCTestCase {
         store.typingAgentsByThread[other.id] = [.codex, .workbuddy]
         try await press(activity)
         _ = try await control(.staticText, label: "WorkBuddy")
-        _ = try await control(.staticText, label: L10n.pick("并行回答", "Parallel replies"))
+        let panel = try await control(.button, label: activity)
+        let panelValue: Any? = panel.accessibilityValue?() as Any?
+        let value = try XCTUnwrap(panelValue as? String)
+        XCTAssertTrue(value.contains(L10n.pick("并行回答", "Parallel replies")))
         try await press(activity)
         try await waitForDismissal()
         store.selectedThreadID = thread.id

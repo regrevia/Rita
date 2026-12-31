@@ -2221,13 +2221,30 @@ final class RitaRuntimeTests: XCTestCase {
             currentProgressHash: nil,
             spokenParticipantKeys: ["engine:codex", "engine:claude"]
         )
-        guard case .waitForUser(_, .needsUser) = dNone2 else {
+        guard case .dispatch(let reviewer, let round, let reminder) = dNone2 else {
+            return XCTFail("Expected a single clarification")
+        }
+        XCTAssertEqual(reviewer, "engine:claude")
+        XCTAssertEqual(round, 3)
+        run2.lastHandoffReason = reminder
+        let repeated = RelayLifecycle.decide(run: run2, capturedGeneration: 1, signal: .none,
+                                              currentProgressHash: nil, spokenParticipantKeys: [])
+        guard case .waitForUser(_, .needsUser) = repeated else {
             return XCTFail("Missing approval must not complete a review")
         }
 
         // R15: Deterministic next participant after human interrupt
         let nextAfterHuman = RelayLifecycle.nextParticipantAfterHumanInterrupt(run: run1, target: .humanThenPrevious)
         XCTAssertEqual(nextAfterHuman?.engineID, .codex)
+    }
+
+    func testExplicitDiscussionRequest() {
+        for text in ["大家讨论一下架构", "自由发言，比较方案", "Discuss the spec"] {
+            XCTAssertTrue(RelayLifecycle.explicitlyRequestsDiscussion(text))
+        }
+        for text in ["不要讨论", "写一个 spec", "讨论前先确认", "总结上次讨论", "discussion notes"] {
+            XCTAssertFalse(RelayLifecycle.explicitlyRequestsDiscussion(text))
+        }
     }
 
     func testRelaySQLiteAndCoordinatorR2R5R9R10R11R13R16() async throws {

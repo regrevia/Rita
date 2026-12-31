@@ -2173,8 +2173,10 @@ final class AppStore {
                     lastErrorMessage = L10n.pick("至少需要两位只读成员。不可用：\(excluded)", "Two read-only agents required. Unavailable: \(excluded)")
                     return
                 }
-                guard let confirmed = confirmDiscussion(goal: relayPlan.goal, eligible: eligible, excluded: excluded, openFloor: relayPlan.participants.first?.openFloor == true) else { return }
-                relayPlan = confirmed
+                if !excluded.isEmpty || !RelayLifecycle.explicitlyRequestsDiscussion(rawTrimmed) {
+                    guard let confirmed = confirmDiscussion(goal: relayPlan.goal, eligible: eligible, excluded: excluded, openFloor: relayPlan.participants.first?.openFloor == true) else { return }
+                    relayPlan = confirmed
+                }
             }
             if let missing = relayPlan.participants.compactMap(\.engineID).first(where: { id in
                 engines.contains { $0.id == id && $0.status != .ready }
@@ -3002,7 +3004,7 @@ final class AppStore {
 
                     switch result.action {
                     case .dispatch(let nextKey, _, let reason):
-                        if currentRun.isOpenFloor { continue }
+                        if currentRun.isOpenFloor || nextKey == participant.participantKey { continue }
                         let nextName = currentRun.participants.first(where: { $0.participantKey == nextKey })?.displayName ?? nextKey
                         let dividerText = "↳ \(L10n.pick("交接给", "Handoff to")) \(nextName)  \(reason)"
                         await MainActor.run {

@@ -256,7 +256,7 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertTrue(try args("claude").contains("--model\nroom-claude\n"))
         await store.reloadThreadMessages(threadID: room)
         let authors = store.currentMessages.filter { $0.role == .assistant }.compactMap(\.engineID)
-        XCTAssertEqual(authors.suffix(2), [.codex, .claude])
+        XCTAssertEqual(authors.suffix(3), [.codex, .claude, .claude])
         let latest = try await core.store.latestRelayRuns()
         XCTAssertEqual(latest[room]?.id, store.currentThreadRelay?.id)
         _ = await store.setModels([bot.id: ""], threadID: room)

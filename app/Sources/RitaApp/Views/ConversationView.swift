@@ -960,13 +960,10 @@ private struct AgentActivity: View {
             }
         }
         if store.isWaitingForWorkspace(threadID, member: member.participantKey) { return ("lock", L10n.pick("等待工作区", "Workspace busy"), RitaPalette.statusWarning) }
-        let phase = store.agentPhases[threadID]?[member.participantKey]
-        switch phase {
-        case .thinking: return ("brain", L10n.pick("思考中", "Thinking"), .primary)
-        case .tool: return ("wrench.and.screwdriver", L10n.pick("调用工具", "Using tools"), .primary)
-        case .replying: return ("text.bubble", L10n.pick("正在回复", "Responding"), .primary)
-        default: return ("ellipsis", L10n.pick("等待响应", "Awaiting reply"), .secondary)
+        if store.agentPhases[threadID]?[member.participantKey] == .thinking {
+            return ("", L10n.pick("思考中", "Thinking"), .primary)
         }
+        return ("", L10n.pick("处理中", "Working"), .primary)
     }
 
     var body: some View {
@@ -979,12 +976,9 @@ private struct AgentActivity: View {
                 Button { expanded.toggle() } label: {
                     HStack(spacing: 7) {
                         if expanded {
-                            Text(title).fontWeight(.medium)
-                            Spacer(minLength: 4)
-                            if let relay {
-                                Text(L10n.pick("第 \(relay.currentRound) 轮", "Round \(relay.currentRound)"))
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text(relay?.goal ?? (people.count > 1 ? summary : title))
+                                .font(.callout.weight(.medium))
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
                             HStack(spacing: -4) {
                                 ForEach(active) { EngineIconView(engine: $0.engineID, size: RitaTokens.Icon.sm) }
@@ -1010,23 +1004,24 @@ private struct AgentActivity: View {
             }
             if expanded {
                 VStack(alignment: .leading, spacing: 11) {
-                    if let relay {
-                        Text(relay.goal).font(.callout).lineLimit(2)
-                    } else if people.count > 1 {
-                        Text(summary).foregroundStyle(.secondary)
-                    }
                     ForEach(people) { member in
                         let (icon, label, color) = state(member)
+                        let current = active.contains { $0.participantKey == member.participantKey }
                         HStack(spacing: 7) {
                             EngineIconView(engine: member.engineID, size: RitaTokens.Icon.sm)
                             Text(member.displayName).lineLimit(1).truncationMode(.tail)
-                            if relay?.isDiscussion == false && WorkflowSteps.step(member) != member.displayName {
+                            if current && relay?.isDiscussion == false && WorkflowSteps.step(member) != member.displayName {
                                 Text(WorkflowSteps.step(member)).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 2)
-                            Image(systemName: icon).foregroundStyle(color).accessibilityHidden(true)
-                            Text(label).foregroundStyle(color).fixedSize()
+                            if current {
+                                Text(label).foregroundStyle(color).fixedSize()
+                            } else if icon != "clock" {
+                                Image(systemName: icon).foregroundStyle(color).accessibilityLabel(label)
+                            }
                         }
+                        .opacity(current || icon == "exclamationmark.circle" ? 1 : 0.6)
+                        .help(label)
                     }
                 }
                 .padding(.horizontal, 8).padding(.bottom, 9).padding(.top, 4)
@@ -1258,20 +1253,13 @@ private struct MessageRowView: View, Equatable {
 
                 if !message.content.isEmpty {
                     Text(MentionHighlighter.attributedString(for: message.content))
-                        .font(.system(size: 13 * scale))
+                        .font(.system(size: 14 * scale))
                         .foregroundStyle(.primary)
-                        .lineSpacing(4)
+                        .lineSpacing(5 * scale)
                         .textSelection(.enabled)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(
-                            Color.primary.opacity(0.055),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
-                        )
+                        .padding(.horizontal, 16 * scale)
+                        .padding(.vertical, 11 * scale)
+                        .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 }
             }
         }
