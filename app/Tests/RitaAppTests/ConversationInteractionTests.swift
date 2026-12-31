@@ -93,12 +93,11 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(store.currentMessages.last?.content.contains("Build\nShip") == true)
     }
 
-    func testDecisionUsesSafeAlternativeForPermissionBypass() {
-        let decision = ConversationView.Decision("是否以 bypassPermissions 重跑，或将 Write/Edit 加入 permissions.allow？")
-        XCTAssertEqual(decision.question, L10n.pick("保持现有权限，改在聊天里给出结果吗？", "Share the result in chat without changing permissions?"))
-        XCTAssertFalse(decision.yes.contains("bypassPermissions"))
-        XCTAssertNotEqual(decision.yes, decision.no)
-        XCTAssertEqual(ConversationView.Decision("覆盖现有文件吗？").question, "覆盖现有文件吗？")
+    func testDocumentDecisionPreservesSubjectWithoutAuthorizingPermissionChanges() {
+        let question = "是否以 bypassPermissions 重跑，以授权把 v4.0 共识定稿写入 docs/ROUND_TABLE_SPEC.md？"
+        XCTAssertEqual(ConversationView.documentDecision(question), "是否将圆桌协作方案 v4.0 共识定稿写入项目文档？")
+        XCTAssertNil(ConversationView.documentDecision("是否删除旧的搜索索引？"))
+        XCTAssertNil(ConversationView.documentDecision("修改 permissions.allow 并删除现有文档？"))
     }
 
     func testNaturalWorkflowPreviewAndSend() async throws {
@@ -111,7 +110,7 @@ final class ConversationInteractionTests: XCTestCase {
         let script = """
         #!/bin/sh
         printf '%s\\n' "$@" > "$0.args"
-        echo '{"type":"result","result":"[NEEDS_USER: Which file?]"}'
+        echo '{"type":"result","result":"[NEEDS_USER: Allow Write/Edit in permissions.allow for docs/plan.md?]"}'
         """
         try script.write(to: engine, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
@@ -187,15 +186,15 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(store.runningMemberIDs.isEmpty)
         try await press(L10n.pick("继续接力", "Resume relay"))
         for _ in 0..<100 where store.currentThreadRelay?.stopReason != .needsUser { try await Task.sleep(for: .milliseconds(30)) }
-        XCTAssertEqual(store.currentThreadRelay?.lastHandoffReason, "Which file?")
-        _ = try await control(.staticText, label: "Which file?")
+        XCTAssertEqual(store.currentThreadRelay?.lastHandoffReason, "Allow Write/Edit in permissions.allow for docs/plan.md?")
+        _ = try await control(.staticText, label: "Allow Write/Edit in permissions.allow for docs/plan.md?")
         XCTAssertEqual(store.currentThreadRelay?.stopReason, .needsUser)
         var timeout = try XCTUnwrap(store.currentThreadRelay)
         timeout.stopReason = .timedOut
         try await core.store.updateRelayRun(timeout)
         store.activeRelayByThread[thread.id] = timeout
         try await press(L10n.pick("重试当前成员", "Retry current agent"))
-        _ = try await control(.staticText, label: "Which file?")
+        _ = try await control(.staticText, label: "Allow Write/Edit in permissions.allow for docs/plan.md?")
         store.composerText = "draft"
         for (label, reply) in [(L10n.pick("同意", "Yes"), L10n.pick("是", "Yes")),
                                (L10n.pick("不同意", "No"), L10n.pick("否", "No"))] {
@@ -221,8 +220,8 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.currentThreadRelay?.activeParticipantKey, run.activeParticipantKey)
         let args = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
         XCTAssertTrue(args.contains("用户修订：" + prompt))
-        XCTAssertTrue(args.contains("此前提问：Which file?"))
-        XCTAssertFalse(args.contains("交接：Which file?"))
+        XCTAssertTrue(args.contains("此前提问：Allow Write/Edit in permissions.allow for docs/plan.md?"))
+        XCTAssertFalse(args.contains("交接：Allow Write/Edit in permissions.allow for docs/plan.md?"))
         let latest = try await core.latestRelay(threadID: thread.id)
         XCTAssertEqual(latest?.participants.first?.revisions?.last, prompt)
         await store.dismissCurrentRelay()

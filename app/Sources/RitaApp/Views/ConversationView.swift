@@ -449,43 +449,31 @@ struct ConversationView: View {
         }
     }
 
-    struct Decision {
-        let question: String
-        let yes: String
-        let no: String
-
-        init(_ raw: String) {
-            let restricted = ["bypassPermissions", "permissions.allow", "skip-permissions", "跳过权限"].contains {
-                raw.localizedCaseInsensitiveContains($0)
-            }
-            if restricted {
-                question = L10n.pick("保持现有权限，改在聊天里给出结果吗？", "Share the result in chat without changing permissions?")
-                yes = L10n.pick("只在聊天里给出结果，不改权限或文件。", "Reply in chat only. Do not change permissions or files.")
-                no = L10n.pick("不继续这项操作，不改权限或文件。", "Skip this operation. Do not change permissions or files.")
-            } else {
-                question = raw
-                yes = L10n.pick("是", "Yes")
-                no = L10n.pick("否", "No")
-            }
-        }
+    // Older agents sometimes bundled a documentation decision with a request to change CLI permissions.
+    static func documentDecision(_ raw: String) -> String? {
+        guard let match = raw.firstMatch(of: /以授权把\s*([^，。？?]+?)写入\s*`?docs\/([a-zA-Z0-9_-]+?)_SPEC\.md`?[？?]$/),
+              raw.contains("bypassPermissions") || raw.contains("permissions.allow") else { return nil }
+        let topic = match.2.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
+        let module = topic.lowercased() == "round table" ? "圆桌协作" : topic.capitalized
+        return "是否将\(module)方案 \(match.1)写入项目文档？"
     }
 
     private func decisionRow(_ raw: String, relay: RelayRunRecord) -> some View {
-        let decision = Decision(raw)
+        let summary = Self.documentDecision(raw)
+        let yes = summary == nil ? L10n.pick("是", "Yes") : "同意写入这份项目文档，不更改或绕过权限。"
         let placeholder = L10n.pick("输入其他答复", "Type another answer")
         let submit: () -> Void = {
             let answer = decisionReply
             Task { await store.answerDecision(relay, answer: answer) }
         }
         return VStack(alignment: .leading, spacing: 12) {
-            Text(decision.question)
+            Text(verbatim: summary ?? raw)
                 .font(.system(size: 14 * scale, weight: .medium))
-                .lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
                 .help(raw)
+                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                decisionButton("checkmark", label: L10n.pick("同意", "Yes"), answer: decision.yes, relay: relay)
-                decisionButton("xmark", label: L10n.pick("不同意", "No"), answer: decision.no, relay: relay)
+                decisionButton("checkmark", label: L10n.pick("同意", "Yes"), answer: yes, relay: relay)
+                decisionButton("xmark", label: L10n.pick("不同意", "No"), answer: L10n.pick("否", "No"), relay: relay)
                 TextField(placeholder, text: $decisionReply)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13 * scale))
@@ -513,7 +501,7 @@ struct ConversationView: View {
         .buttonStyle(.plain)
         .ritaGlass(in: Circle(), interactive: true)
         .accessibilityLabel(label)
-        .help(answer)
+        .help(label)
     }
 
     private var floatingComposer: some View {

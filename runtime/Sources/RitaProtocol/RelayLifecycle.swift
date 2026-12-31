@@ -454,9 +454,9 @@ public enum RelayLifecycle {
             lines.append("完成时末行写 [DONE]。")
         }
         if run.permissionMode(for: participant) == .ask {
-            lines.append("只读，直接在聊天交付正文，勿索要提权。需决策时末行写 [NEEDS_USER: 简短的是非题]。")
+            lines.append("只读，直接在聊天交付正文，勿索要提权。需决策时末行写 [NEEDS_USER: 用功能模块和动作提一个是非题，省略路径和命令]。")
         } else {
-            lines.append("仅需用户决策时末行写 [NEEDS_USER: 简短的是非题]，勿要求绕过权限。")
+            lines.append("仅需用户决策时末行写 [NEEDS_USER: 用功能模块和动作提一个是非题，省略路径和命令]，勿要求绕过权限。")
         }
         if let reason = run.lastHandoffReason, reason != participant.role {
             lines.append(reason.hasPrefix("此前提问：") ? String(reason.prefix(360)) : "交接：\(reason.prefix(360))")
