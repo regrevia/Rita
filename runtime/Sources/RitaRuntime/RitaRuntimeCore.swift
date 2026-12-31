@@ -932,3 +932,31 @@ public actor RitaRuntimeCore {
         return nextRev
     }
 }
+
+extension RitaRuntimeCore {
+    public func readOnlyReply(_ engine: EngineID, model: String?, prompt: String, timeout: Int) async throws -> String {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        return try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask {
+                let events = await self.streamEngineEvents(engine: engine, prompt: prompt,
+                    workingDirectory: scratch.path, model: model, permissionMode: .ask, discussion: true)
+                var output = ""
+                for try await event in events {
+                    try Task.checkCancellation()
+                    if case .error(let reason) = event { throw CLIRunnerError.processFailed(exitCode: 1, stderr: reason) }
+                    if case .text(let chunk) = event { output += chunk }
+                }
+                try Task.checkCancellation()
+                return output.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeout))
+                throw CLIRunnerError.processFailed(exitCode: 1, stderr: "\(engine.displayName) 超时")
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? ""
+        }
+    }
+}

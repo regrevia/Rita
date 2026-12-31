@@ -145,6 +145,77 @@ public actor RelayCoordinator {
         return saved
     }
 
+    /// A read-only barrier. All members see the same input, then publish in plan order.
+    public func discussStep(_ run: RelayRunRecord, models: [EngineID: String], context: String,
+                            core: RitaRuntimeCore) async throws -> (RelayRunRecord, [MessageRecord]) {
+        try await turnSerializer.withLock(key: "relay:\(run.id)") { [store] in
+            guard let flow = RoundWorkflow(run.participants), run.currentRound <= flow.discussions,
+                  let live = try await store.getActiveRelayRun(threadID: run.threadID),
+                  live.id == run.id, live.generation == run.generation, live.currentRound == run.currentRound else {
+                throw CancellationError()
+            }
+            let reads = flow.readers
+            let records = reads.map { RunRecord(threadID: run.threadID, targetKind: "engine",
+                                                 targetID: $0.engineID?.rawValue ?? "", status: .running) }
+            do {
+                for record in records { _ = try await store.insertRun(record) }
+                let replies = try await withThrowingTaskGroup(of: (Int, String).self) { group in
+                    for (index, reader) in reads.enumerated() {
+                        guard let engine = reader.engineID else { throw CancellationError() }
+                        let prompt = RelayLifecycle.buildRelayPromptHarness(run: run, participant: reader,
+                                                                          deltaContext: context, gitDiffStat: nil)
+                        group.addTask {
+                            let text = try await core.readOnlyReply(engine, model: models[engine], prompt: prompt, timeout: 100)
+                            return (index, text)
+                        }
+                    }
+                    var result = Array(repeating: "", count: reads.count)
+                    for try await (index, text) in group { result[index] = text }
+                    return result
+                }
+                try Task.checkCancellation()
+                guard var fresh = try await store.getActiveRelayRun(threadID: run.threadID),
+                      fresh.id == run.id, fresh.generation == run.generation else { throw CancellationError() }
+                var messages: [MessageRecord] = []
+                var request: (Int, String)?
+                for (i, text) in replies.enumerated() {
+                    let (signal, output) = RelayLifecycle.parseSignalAndStrip(from: text, allowedParticipants: reads)
+                    if case .needsUser(let question) = signal {
+                        if request == nil { request = (i, question) }
+                    } else if output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        throw CLIRunnerError.processFailed(exitCode: 1, stderr: "\(reads[i].displayName) 未返回讨论内容")
+                    }
+                    if !output.isEmpty {
+                        messages.append(MessageRecord(threadID: run.threadID, role: .assistant, content: output,
+                                                      runID: records[i].id, authorKey: reads[i].participantKey))
+                    }
+                }
+                if let (i, question) = request {
+                    fresh.status = .waitingUser
+                    fresh.stopReason = .needsUser
+                    fresh.lastHandoffReason = question
+                    fresh.activeParticipantKey = reads[i].participantKey
+                } else {
+                    fresh.currentRound += 1
+                    fresh.activeParticipantKey = flow.members(at: fresh.currentRound).first?.participantKey
+                    fresh.lastHandoffReason = nil
+                }
+                fresh.updatedAt = Date()
+                fresh.heartbeatAt = fresh.updatedAt
+                try Task.checkCancellation()
+                try await store.commitDiscussionStep(fresh, previous: run, messages: messages, records: records)
+                await self.publishRelayEvent(fresh)
+                return (fresh, messages)
+            } catch {
+                for record in records {
+                    try? await store.finishRun(id: record.id, status: Task.isCancelled ? .cancelled : .failed,
+                                               exitCode: nil, errorMessage: nil)
+                }
+                throw error
+            }
+        }
+    }
+
     /// Executes a single relay turn serialized under `"relay:\(run.id)"` (protects BOTH CLI engines & API Bots — R16),
     /// enforces per-round timeout (R10), parses & strips protocol markers (R12), updates `progressHash` (R6),
     /// and returns the next deterministic `RelayNextAction`.
@@ -180,6 +251,9 @@ public actor RelayCoordinator {
 
             guard roundTimeoutSeconds.isFinite, roundTimeoutSeconds > 0, roundTimeoutSeconds < Double(Int.max / RelayProgress.maximumWindows) else {
                 throw NSError(domain: "RitaRelay", code: 422, userInfo: [NSLocalizedDescriptionKey: "无效的接力超时时间"])
+            }
+            if let flow = RoundWorkflow(current.participants), current.currentRound <= flow.discussions {
+                throw NSError(domain: "RitaRelay", code: 409, userInfo: [NSLocalizedDescriptionKey: "请先完成并行讨论"])
             }
             let capturedGeneration = current.generation
             let hardTimeout = max(0.05, roundTimeoutSeconds) * Double(RelayProgress.maximumWindows)

@@ -362,6 +362,7 @@ final class AppStore {
 
     func runningMemberIDs(in id: String) -> Set<String> {
         if let relay = activeRelayByThread[id], relay.status == .running {
+            if let flow = RoundWorkflow(relay.participants) { return Set(flow.members(at: relay.currentRound).map(\.participantKey)) }
             return Set([relay.activeParticipantKey].compactMap { $0 })
         }
         if let engines = typingAgentsByThread[id], !engines.isEmpty {
@@ -1906,13 +1907,14 @@ final class AppStore {
     private func sendParallelMentionedMessage(
         rawPrompt: String,
         engines targetEngines: [EngineID],
+        readOnly: Bool = false,
         threadID: String,
         core: RitaRuntimeCore
     ) async {
         let history: [ChatHistoryItem]
         do { history = try await core.store.chatHistory(threadID: threadID) }
         catch { lastErrorMessage = error.localizedDescription; return }
-        let needsGitContext = includeGitContext
+        let needsGitContext = !readOnly && includeGitContext
         let targets = targetEngines.map { ($0, model(threadID: threadID, botID: "engine:\($0.rawValue)")) }
         await ensureRoomMembers(targetEngines, in: threadID)
         guard selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawPrompt else { return }
@@ -1964,7 +1966,7 @@ final class AppStore {
                 for item in placeholders {
                     group.addTask {
                         await self.runParallelMentionedResponse(
-                            workItem: item,
+                            workItem: item, readOnly: readOnly,
                             rawPrompt: prompt,
                             priorMessages: history,
                             gitTruth: gitTruth,
@@ -1980,7 +1982,7 @@ final class AppStore {
 
     @MainActor
     private func runParallelMentionedResponse(
-        workItem: ParallelMentionWorkItem,
+        workItem: ParallelMentionWorkItem, readOnly: Bool,
         rawPrompt: String,
         priorMessages: [ChatHistoryItem],
         gitTruth: String?,
@@ -1999,11 +2001,18 @@ final class AppStore {
         var capturedSessionID: String?
         do {
             try Task.checkCancellation()
-            let binding = try await core.getSessionBinding(threadID: threadID, participantKey: participantKey)
-            let stream = await core.chatEvents(threadID: threadID, engine: workItem.engine, prompt: effectivePrompt,
-                history: priorMessages, binding: binding, directory: workingDirectory, model: workItem.model,
-                waiting: workspaceStatus(threadID, runID: workItem.runID, member: participantKey)
-            )
+            let stream: AsyncThrowingStream<CLIStreamEvent, Error>
+            if readOnly {
+                let reply = try await core.readOnlyReply(workItem.engine, model: workItem.model,
+                    prompt: RitaRuntimeCore.chatPrompt(rawPrompt, history: priorMessages, binding: nil), timeout: 100)
+                stream = AsyncThrowingStream { $0.yield(.text(reply)); $0.finish() }
+            } else {
+                let binding = try await core.getSessionBinding(threadID: threadID, participantKey: participantKey)
+                stream = await core.chatEvents(threadID: threadID, engine: workItem.engine, prompt: effectivePrompt,
+                    history: priorMessages, binding: binding, directory: workingDirectory, model: workItem.model,
+                    waiting: workspaceStatus(threadID, runID: workItem.runID, member: participantKey)
+                )
+            }
             for try await event in stream {
                 if Task.isCancelled { break }
                 switch event {
@@ -2113,6 +2122,45 @@ final class AppStore {
         try? await core.finishRun(id: runID, status: .cancelled, exitCode: 130, errorMessage: nil)
     }
 
+    var plannerRaw = UserDefaults.standard.string(forKey: "rita.planner") ?? EngineID.codex.rawValue {
+        didSet { UserDefaults.standard.set(plannerRaw, forKey: "rita.planner") }
+    }
+    var plannerWarnings: Set<String> = []
+    var planning: Set<String> = []
+
+    static func assignment(_ output: String, candidates: [EngineID]) -> [EngineID]? {
+        let names = output.lowercased().split(separator: ",", omittingEmptySubsequences: false)
+        let ids = names.compactMap { EngineID(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard (1...2).contains(names.count), ids.count == names.count, Set(ids).count == ids.count,
+              ids.allSatisfy(candidates.contains) else { return nil }
+        return ids
+    }
+
+    private func assign(_ text: String, threadID: String, core: RitaRuntimeCore) async -> [EngineID] {
+        let online = orderedOnlineEngines(in: threadID)
+        guard online.count > 1, let planner = EngineID(rawValue: plannerRaw) else {
+            plannerWarnings.remove(threadID)
+            return Array(online.prefix(1))
+        }
+        let preference = plannerRaw
+        let candidates = online.map(\.rawValue).joined(separator: ",")
+        let prompt = """
+        从 \(candidates) 中选一位最合适的成员。仅独立只读观点可选两位并行。只返回英文逗号分隔的 ID。
+        用户原话：\(text.prefix(1800))
+        """
+        planning.insert(threadID)
+        defer { planning.remove(threadID) }
+        if engines.contains(where: { $0.id == planner && $0.status == .ready }),
+           let output = try? await core.readOnlyReply(planner, model: model(threadID: threadID, botID: "engine:\(planner.rawValue)"),
+                                                     prompt: prompt, timeout: 10),
+           let assignment = Self.assignment(output, candidates: online), preference == plannerRaw {
+            plannerWarnings.remove(threadID)
+            return assignment
+        }
+        if preference == plannerRaw && !Task.isCancelled { plannerWarnings.insert(threadID) }
+        return Array(online.prefix(1))
+    }
+
     func discussionMembers(_ plan: RelayIntentPlan) -> [RelayParticipant] {
         plan.participants.filter { member in
             guard let id = member.engineID,
@@ -2204,6 +2252,14 @@ final class AppStore {
 
         // Natural-language lightweight relay detection (e.g. "开发登录模块，Codex 实现，Claude Code 审阅")
         if var relayPlan {
+            if let flow = RoundWorkflow(relayPlan.participants) {
+                let ready = orderedOnlineEngines(in: threadID)
+                guard flow.readers.allSatisfy(discussionMembers(relayPlan).contains),
+                      relayPlan.participants.allSatisfy({ $0.engineID.map(ready.contains) == true }) else {
+                    lastErrorMessage = L10n.pick("请检查群成员和只读讨论支持", "Check group membership and read-only support")
+                    return
+                }
+            }
             if relayPlan.mode == .discussion {
                 let eligible = discussionMembers(relayPlan)
                 let excluded = relayPlan.participants.filter { !eligible.contains($0) }.map(\.displayName).joined(separator: ", ")
@@ -2230,6 +2286,31 @@ final class AppStore {
             return
         }
 
+        var assigned: [EngineID] = []
+        if pluginCommand == nil, !enqueue, multiMentionedEngines.isEmpty, activeAPIBotID == nil,
+           let thread = selectedThread, !isDirectBotThread(thread), pendingAttachments.isEmpty, quotedMessage == nil,
+           !rawTrimmed.contains("@"), !rawTrimmed.hasPrefix("/") {
+            let preference = plannerRaw
+            assigned = await assign(rawTrimmed, threadID: threadID, core: core)
+            guard !Task.isCancelled, preference == plannerRaw, activeAPIBotID == nil,
+                  selectedThreadID == threadID, streams[threadID] == nil,
+                  composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawTrimmed,
+                  pendingAttachments.isEmpty, quotedMessage == nil else { return }
+        }
+        if !assigned.isEmpty && !assigned.allSatisfy(orderedOnlineEngines(in: threadID).contains) {
+            lastErrorMessage = L10n.pick("群成员已更改，请重新发送", "Group changed. Send again.")
+            return
+        }
+        if assigned.count == 2 {
+            let safe = assigned.allSatisfy { id in
+                engines.contains { $0.id == id && CLIRunner.supportsDiscussion(id, path: $0.executablePath ?? "") }
+            }
+            if safe {
+                await sendParallelMentionedMessage(rawPrompt: rawTrimmed, engines: assigned, readOnly: true, threadID: threadID, core: core)
+                return
+            }
+            plannerWarnings.insert(threadID)
+        }
         if multiMentionedEngines.count > 1 {
             await sendParallelMentionedMessage(
                 rawPrompt: rawTrimmed,
@@ -2251,7 +2332,7 @@ final class AppStore {
         }
 
         let selectedBot = activeAPIBotID.flatMap { id in apiBots.first(where: { $0.id == id }) }
-        let selectedEngine = activeEngineID
+        let selectedEngine = assigned.first ?? activeEngineID
         let workingDir = RitaRuntimeCore.effectiveWorkingDirectory(
             projectRoot: selectedProject?.rootPath,
             threadWorktreePath: selectedThread?.worktreePath
@@ -2918,6 +2999,32 @@ final class AppStore {
                     break
                 }
 
+                if let flow = RoundWorkflow(currentRun.participants), currentRun.currentRound <= flow.discussions {
+                    let choices = Dictionary(uniqueKeysWithValues: flow.readers.compactMap { member -> (EngineID, String)? in
+                        guard let id = member.engineID, let model = self.model(threadID: threadID, botID: member.participantKey) else { return nil }
+                        return (id, model)
+                    })
+                    let context = (self.messagesByThread[threadID] ?? []).suffix(6).filter { $0.role == .assistant && $0.timestamp >= currentRun.createdAt }.suffix(2)
+                        .map { "\($0.authorName) \($0.content.prefix(1600))" }.joined(separator: "\n")
+                    do {
+                        let (updated, messages) = try await core.relayCoordinator.discussStep(currentRun, models: choices, context: context, core: core)
+                        guard !Task.isCancelled else { return }
+                        currentRun = updated
+                        self.activeRelayByThread[threadID] = updated
+                        for message in messages {
+                            self.messagesByThread[threadID, default: []].append(self.prototypeMessage(message, in: threadID))
+                        }
+                        continue
+                    } catch {
+                        if !Task.isCancelled, !(error is CancellationError) {
+                            self.errorByThread[threadID] = error.localizedDescription
+                            if let paused = try? await core.interruptRelay(threadID: threadID) {
+                                self.activeRelayByThread[threadID] = paused
+                            }
+                        }
+                        return
+                    }
+                }
                 let runRecordID = UUID().uuidString
                 let placeholderID = UUID().uuidString
                 let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: placeholderID)
@@ -3016,7 +3123,7 @@ final class AppStore {
                     let partial = self.messagesByThread[threadID]?.first { $0.id == placeholderID }?.content ?? ""
                     let output = Self.relayDisplayOutput(result.cleanedOutput, streamed: partial,
                                                          stop: result.run.stopReason, action: result.action)
-                    let failed = (result.cleanedOutput.isEmpty && (discussion || result.run.stopReason == .needsUser)) || result.run.stopReason == .engineError || result.run.stopReason == .timedOut
+                    let failed = (result.cleanedOutput.isEmpty && (result.run.hasEmptyReplyNotice || (discussion && result.run.stopReason != .needsUser))) || result.run.stopReason == .engineError || result.run.stopReason == .timedOut
                     await MainActor.run {
                         if !Task.isCancelled && result.action != .discardStale { self.activeRelayByThread[threadID] = result.run }
                         if output.isEmpty {

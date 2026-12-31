@@ -71,6 +71,7 @@ public struct RelayParticipant: Codable, Sendable, Equatable, Identifiable {
     public var turns: [DiscussionTurn]?
     public var revisions: [String]?
     public var moderatorKey: String?
+    public var rounds: Int?
     public var openFloor: Bool?
     public var isDiscussion: Bool { mode == .discussion || (mode == nil && role == "圆桌讨论") }
 

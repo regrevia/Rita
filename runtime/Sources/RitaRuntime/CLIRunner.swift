@@ -132,7 +132,9 @@ public struct CLIRunner: Sendable {
                         try Task.checkCancellation()
                         do {
                             // Deliver deltas directly. Only process completion crosses the retry loop.
-                            let completion = attempt(engine, execPath, arguments, env, workingDirectory, resumed: resumed, workspaceLease: workspaceLease, output: continuation)
+                            let isolated = discussion && engine == .antigravity
+                            let launchArgs = isolated ? Self.readOnlyAgy(execPath, arguments) : arguments
+                            let completion = attempt(engine, isolated ? "/usr/bin/sandbox-exec" : execPath, launchArgs, env, workingDirectory, resumed: resumed, workspaceLease: workspaceLease, output: continuation)
                             for try await _ in completion {}
                             continuation.finish()
                             return
@@ -367,11 +369,24 @@ public struct CLIRunner: Sendable {
 
     // MARK: - Command Builders & Parsers
 
+    // The embedded server inherits the write boundary. Do not attach to an unrestricted daemon.
+    private static func readOnlyAgy(_ executable: String, _ arguments: [String]) -> [String] {
+        let profile = """
+        (version 1)
+        (allow default)
+        (deny file-write*)
+        (allow file-write* (subpath (param "STATE")) (literal "/dev/null"))
+        """
+        let state = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli")
+        return ["-D", "STATE=" + state.path, "-p", profile, executable] + arguments
+    }
+
     public static func supportsDiscussion(_ engine: EngineID, path: String) -> Bool {
         switch engine {
         case .codex, .claude: return true
         case .workbuddy: return URL(fileURLWithPath: path).lastPathComponent == "codebuddy"
-        case .antigravity, .dsh: return false
+        case .antigravity: return URL(fileURLWithPath: path).lastPathComponent == "agy" && FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec")
+        case .dsh: return false
         }
     }
 
@@ -437,6 +452,7 @@ public struct CLIRunner: Sendable {
 
         case .antigravity:
             var args = ["-p", prompt]
+            if discussion { args += ["--no-server", "--mode", "plan", "--disable-slash-commands"] }
             if let sid = resumeSessionID, !sid.isEmpty {
                 args.append(contentsOf: ["--resume", sid])
             }

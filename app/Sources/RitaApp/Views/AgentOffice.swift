@@ -46,7 +46,7 @@ struct AgentOffice: View {
         var waiting: [String: Set<String>] = [:]
         for (id, relay) in store.activeRelayByThread {
             guard let key = relay.activeParticipantKey else { continue }
-            if relay.status == .running { active[id, default: []].insert(key) }
+            if relay.status == .running { active[id, default: []].formUnion(store.runningMemberIDs(in: id)) }
             if relay.status == .waitingUser && relay.stopReason == .needsUser { waiting[key, default: []].insert(id) }
         }
         let bots = store.bots
@@ -179,6 +179,31 @@ private struct OfficeSprite: View {
                     block(up ? 12 : 13, 4, 2, 2, skin)
                 }
             }
+        }
+    }
+}
+
+struct RoomOffice: View {
+    let store: AppStore
+    let threadID: String
+    @AppStorage("rita.builtin.office") private var enabled = true
+    @AppStorage("rita.office.3d") private var threeD = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if enabled && !reduceMotion {
+            let running = store.runningMemberIDs(in: threadID)
+            let room = store.roomMembers(for: threadID)
+            let relay = store.activeRelayByThread[threadID]
+            let rows = store.bots.compactMap { bot -> OfficeMember? in
+                guard running.contains(bot.id) || bot.engineID.map(room.contains) == true else { return nil }
+                let waiting = relay?.status == .waitingUser && relay?.stopReason == .needsUser && relay?.activeParticipantKey == bot.id
+                return OfficeMember(id: bot.id, name: bot.name, agent: bot.engineID?.rawValue ?? "api",
+                    thread: nil, status: running.contains(bot.id) ? "typing" : waiting ? "waiting" : "idle", title: "")
+            }
+            OfficeScene(rows: rows, threeD: threeD, jump: { _ in })
+                .id(threeD).frame(height: 184).clipShape(RoundedRectangle(cornerRadius: 10))
+                .accessibilityLabel(AgentOffice.name)
         }
     }
 }

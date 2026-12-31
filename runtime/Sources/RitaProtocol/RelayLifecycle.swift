@@ -56,6 +56,10 @@ public enum RelayLifecycle {
     ) -> RelayIntentPlan? {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        if allowImplicitDiscussion, let plan = RoundWorkflow.parse(trimmed) {
+            guard maxRounds.map({ $0 >= plan.maxRounds }) ?? true else { return nil }
+            return plan
+        }
         let lowered = trimmed.lowercased()
 
         // R1: Reject parallel comparison prompts so "@Claude @Codex 比较一下" stays parallel!
@@ -131,7 +135,7 @@ public enum RelayLifecycle {
 
         // Round-table discussion: trigger read-only round-table when discussion intent is present
         // without explicit per-agent role assignments (e.g. "@所有人 聊会天 给一个开发 spec").
-        if openFloor || isDiscussion && (!hasPerAgentRoleAssignment || lowered.contains("先讨论")) {
+        if openFloor || isDiscussion && (lowered.contains("轮") || !hasPerAgentRoleAssignment || lowered.contains("先讨论")) {
             let chosen: [(EngineID, String?)]
             let wholeRoom = openFloor || ["大家", "所有人", "全体", "everyone"].contains { lowered.contains($0) }
             if allowImplicitDiscussion && wholeRoom && matched.count < 2 && availableEngines.count >= 2 {
@@ -339,6 +343,14 @@ public enum RelayLifecycle {
         guard let index = run.participants.firstIndex(where: { $0.participantKey == run.activeParticipantKey }) else {
             return .waitForUser(question: "找不到当前成员，请确认分工。", stopReason: .engineError)
         }
+        if let workflow = RoundWorkflow(run.participants) {
+            guard hasOutput else { return .waitForUser(question: "本轮没有交付内容", stopReason: .engineError) }
+            let next = run.currentRound + 1
+            guard next <= run.maxRounds, let member = workflow.members(at: next).first else {
+                return .complete(stopReason: .done)
+            }
+            return .dispatch(participantKey: member.participantKey, nextRound: next, handoffReason: member.role)
+        }
         if run.isDiscussion {
             if run.isOpenFloor && run.currentRound >= run.participants.count {
                 let answered = hasOutput || run.participants.contains { $0.turns?.contains { $0.failure == nil } == true }
@@ -431,6 +443,20 @@ public enum RelayLifecycle {
         deltaContext: String,
         gitDiffStat: String?
     ) -> String {
+        let language = "沿用用户语言，直接给结论，勿播报计划。"
+        if let flow = RoundWorkflow(run.participants) {
+            let phase = run.currentRound <= flow.discussions
+                ? "只读讨论，回应上轮观点，给出可执行建议。"
+                : "按讨论结论推进实现，核验已有工作，勿重复修改。"
+            let revision = run.participants.first?.revisions?.last ?? ""
+            return """
+            \(language)你是\(participant.displayName)，\(flow.label(at: run.currentRound))。\(phase)
+            目标：\(run.goal)
+            \(run.lastHandoffReason?.hasPrefix("此前提问") == true ? run.lastHandoffReason ?? "" : "")\(revision.isEmpty ? "" : " 用户答复：" + revision)
+            上下文：\(deltaContext.suffix(4000))
+            仅遇阻需用户决定时末行写 [NEEDS_USER: 模块和动作的是非题]。
+            """
+        }
         if run.isDiscussion {
             let instruction: String
             if run.isOpenFloor {
@@ -443,10 +469,10 @@ public enum RelayLifecycle {
                 instruction = "提出一项决定和依据，回应已有观点。如有争议可在末行写 [HANDOFF: @成员 问题]。"
             }
             let names = run.participants.compactMap { $0.engineID?.rawValue }.joined(separator: "、")
-            return "成员：\(names)\n议题：\(run.goal)\n你是\(participant.displayName)。只读讨论，不代他人发言。\(instruction)\n\(run.discussionContext)"
+            return "\(language)成员：\(names)\n议题：\(run.goal)\n你是\(participant.displayName)。只读讨论，不代他人发言。\(instruction)\n\(run.discussionContext)"
         }
 
-        var lines = ["目标：\(run.goal)", "职责：\(participant.role)。只交付本阶段结果和依据。"]
+        var lines = ["目标：\(run.goal)", "职责：\(participant.role)。\(language)"]
         if participant.isReadOnlyReviewer {
             let target = run.participants.last(where: { $0.role == "开发实现" })?.engineID
             lines.append("只读审阅，通过时末行写 [DONE]。" + (target.map { "需修复写 [HANDOFF: @\($0.rawValue) 问题]。" } ?? ""))
@@ -454,9 +480,9 @@ public enum RelayLifecycle {
             lines.append("完成时末行写 [DONE]。")
         }
         if run.permissionMode(for: participant) == .ask {
-            lines.append("只读，直接在聊天交付正文，勿索要提权。需决策时末行写 [NEEDS_USER: 用功能模块和动作提一个是非题，省略路径和命令]。")
+            lines.append("只读，在聊天交付正文，勿提权。仅遇阻时末行写 [NEEDS_USER: 模块和动作的是非题，省略路径与命令]。")
         } else {
-            lines.append("仅需用户决策时末行写 [NEEDS_USER: 用功能模块和动作提一个是非题，省略路径和命令]，勿要求绕过权限。")
+            lines.append("仅遇阻时末行写 [NEEDS_USER: 模块和动作的是非题，省略路径与命令]，勿要求绕过权限。")
         }
         if let reason = run.lastHandoffReason, reason != participant.role {
             lines.append(reason.hasPrefix("此前提问：") ? String(reason.prefix(360)) : "交接：\(reason.prefix(360))")

@@ -2797,6 +2797,26 @@ public actor SQLiteStore {
         return run
     }
 
+    // No partial discussion or late result may advance a paused workflow.
+    func commitDiscussionStep(_ next: RelayRunRecord, previous: RelayRunRecord,
+                              messages: [MessageRecord], records: [RunRecord]) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        try Self.exec(db, sql: "BEGIN IMMEDIATE")
+        do {
+            guard let live = try getActiveRelayRun(threadID: previous.threadID), live.id == previous.id,
+                  live.generation == previous.generation, live.currentRound == previous.currentRound else {
+                throw CancellationError()
+            }
+            for message in messages { _ = try insertMessage(message) }
+            for record in records { try finishRun(id: record.id, status: .completed, exitCode: 0, errorMessage: nil) }
+            try updateRelayRun(next)
+            try Self.exec(db, sql: "COMMIT")
+        } catch {
+            try? Self.exec(db, sql: "ROLLBACK")
+            throw error
+        }
+    }
+
     // A desktop and a CLI resume can both observe the same paused generation.
     func commitRelayResume(_ run: RelayRunRecord, prompt: String?) throws {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }

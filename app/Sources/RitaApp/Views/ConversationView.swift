@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
@@ -122,6 +123,7 @@ struct ConversationView: View {
                                     message: message,
                                     customAvatar: msgAvatar,
                                     isLatest: message.id == latestID,
+                                    streaming: store.isStreaming && message.id == latestID,
                                     onQuote: { store.quotedMessage = message },
                                     onQuoteFile: { path in store.attachFile(path: path) },
                                     onHandoff: { target in store.handoffMessage(message, to: target) },
@@ -193,6 +195,19 @@ struct ConversationView: View {
             VStack(spacing: 10) {
                 if let threadID = groupThreadID, !store.isStreaming, activityRelay == nil {
                     WorkflowDraft(store: store, threadID: threadID).id(threadID)
+                }
+
+                if let id = store.selectedThreadID, store.planning.contains(id) {
+                    ProgressView().controlSize(.small).accessibilityLabel(L10n.pick("正在分工", "Assigning"))
+                }
+                if let id = store.selectedThreadID, store.plannerWarnings.contains(id) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(RitaPalette.statusWarning)
+                        Text(L10n.pick("智能分工不可用，已切换到内置调度", "Planner unavailable. Using local routing."))
+                        RitaIconButton("xmark", help: L10n.pick("关闭提示", "Dismiss")) { store.plannerWarnings.remove(id) }
+                    }
+                    .font(.callout).padding(.horizontal, 10).padding(.vertical, 4)
+                    .ritaGlass(in: Capsule(), interactive: false)
                 }
 
                 if let err = store.currentThreadError, !err.isEmpty {
@@ -287,7 +302,8 @@ struct ConversationView: View {
         .accessibilityValue(names)
         .help(names)
         .popover(isPresented: $showInvitePopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
-            RitaMenuList(width: 258 * scale) {
+            RitaMenuList(width: 316 * scale) {
+                RoomOffice(store: store, threadID: threadID)
                 HStack {
                     RitaMenuSectionHeader(title)
                     Spacer()
@@ -461,7 +477,8 @@ struct ConversationView: View {
     private func decisionRow(_ raw: String, relay: RelayRunRecord) -> some View {
         let summary = Self.documentDecision(raw)
         let yes = summary == nil ? L10n.pick("是", "Yes") : "同意写入这份项目文档，不更改或绕过权限。"
-        let placeholder = L10n.pick("输入其他答复", "Type another answer")
+        let name = relay.activeParticipant?.engineID?.displayName ?? relay.activeParticipant?.displayName ?? "Rita"
+        let placeholder = L10n.pick("回复 \(name)", "Reply to \(name)")
         let submit: () -> Void = {
             let answer = decisionReply
             Task { await store.answerDecision(relay, answer: answer) }
@@ -1122,6 +1139,7 @@ private struct AgentActivity: View {
                 .accessibilityLabel(title)
                 .accessibilityValue(active.map(\.name).joined(separator: ", "))
                 if expanded {
+                    RoomOffice(store: store, threadID: threadID)
                     ForEach(members) { bot in
                         HStack(spacing: 9) {
                             EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
@@ -1135,7 +1153,7 @@ private struct AgentActivity: View {
             }
             .padding(.horizontal, expanded ? 14 : 10)
             .padding(.vertical, expanded ? 8 : 3)
-            .frame(width: expanded ? 236 * scale : nil)
+            .frame(width: expanded ? 316 * scale : nil)
             .ritaGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), elevated: true)
         }
     }
@@ -1170,7 +1188,23 @@ private struct WorkflowPrediction: View {
     var body: some View {
         let route = store.collaborationRoute(text, in: threadID)
         if let plan = route.plan {
-            if plan.mode == .discussion {
+            if let flow = RoundWorkflow(plan.participants) {
+                let online = store.orderedOnlineEngines(in: threadID)
+                HStack(spacing: 8) {
+                    ForEach([flow.readers, flow.writers], id: \.first?.id) { group in
+                        let read = group == flow.readers
+                        if !read { Image(systemName: "arrow.right").foregroundStyle(.tertiary) }
+                        ForEach(group) { member in
+                            EngineIconView(engine: member.engineID, size: RitaTokens.Icon.sm).help(member.displayName)
+                            if member.engineID.map(online.contains) != true {
+                                Image(systemName: "exclamationmark.triangle").foregroundStyle(RitaPalette.statusWarning)
+                            }
+                        }
+                        Text(read ? L10n.pick("讨论 ×\(flow.discussions)", "Discuss ×\(flow.discussions)") :
+                                L10n.pick("开发 ×\(flow.builds)", "Build ×\(flow.builds)")).monospacedDigit()
+                    }
+                }.font(.callout).foregroundStyle(.secondary)
+            } else if plan.mode == .discussion {
                 let eligible = store.discussionMembers(plan)
                 WorkflowSteps(members: plan.participants,
                               mode: plan.participants.first?.openFloor == true ? .floor : .discussion,
@@ -1243,11 +1277,57 @@ private struct WorkflowSteps: View {
     }
 }
 
+struct ReplyDocument: View {
+    let text: String
+    let quote: (String) -> Void
+    @State private var expanded = false
+    @State private var attachment: MessageAttachment?
+
+    nonisolated static func materialize(_ text: String, filename: String, root: URL) throws -> String {
+        let directory = root.appendingPathComponent("app.rita.desktop/replies/\(SHA256.hash(data: Data(text.utf8)).description)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = directory.appendingPathComponent(filename)
+        if !FileManager.default.fileExists(atPath: file.path) {
+            try Data(text.utf8).write(to: file, options: .atomic)
+        }
+        return file.path
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if expanded {
+                RitaMarkdownView(markdown: text, onQuoteFile: quote)
+            } else {
+                RitaMarkdownView(markdown: String(text.prefix(320)), onQuoteFile: quote)
+                    .frame(maxHeight: 112, alignment: .top).clipped()
+            }
+            Button(expanded ? L10n.pick("收起", "Collapse") : L10n.pick("展开全文", "Show full reply")) {
+                expanded.toggle()
+            }.buttonStyle(.link)
+            if let attachment {
+                RitaAttachmentThumbnail(attachment: attachment, onQuoteToComposer: quote)
+            }
+        }
+        .task(id: text) {
+            let name = L10n.pick("回复全文.md", "Full reply.md")
+            let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            guard let root else { return }
+            let item = await Task.detached(priority: .utility) { () -> MessageAttachment? in
+                guard let path = try? Self.materialize(text, filename: name, root: root) else { return nil }
+                return MessageAttachment.from(path: path)
+            }.value
+            if !Task.isCancelled { attachment = item }
+        }
+    }
+}
+
 private struct MessageRowView: View, Equatable {
     @Environment(\.ritaScale) private var scale
     let message: PrototypeMessage
     let customAvatar: String?
     let isLatest: Bool
+    let streaming: Bool
     let onQuote: () -> Void
     let onQuoteFile: (String) -> Void
     let onHandoff: (EngineID) -> Void
@@ -1258,7 +1338,7 @@ private struct MessageRowView: View, Equatable {
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.message == rhs.message
             && lhs.customAvatar == rhs.customAvatar
-            && lhs.isLatest == rhs.isLatest
+            && lhs.isLatest == rhs.isLatest && lhs.streaming == rhs.streaming
     }
 
     @State private var isHovered = false
@@ -1406,7 +1486,11 @@ private struct MessageRowView: View, Equatable {
             }
 
             if !message.content.isEmpty {
-                RitaMarkdownView(markdown: message.content, onQuoteFile: onQuoteFile)
+                if !streaming && message.content.utf8.count > 3000 {
+                    ReplyDocument(text: message.content, quote: onQuoteFile)
+                } else {
+                    RitaMarkdownView(markdown: message.content, onQuoteFile: onQuoteFile)
+                }
             }
 
             if let errorText = message.errorText, !errorText.isEmpty {

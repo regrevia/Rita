@@ -8,6 +8,166 @@ import RitaRuntime
 
 @MainActor
 final class ConversationInteractionTests: XCTestCase {
+    func testAutomaticRoutingAndDismissibleFallback() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("planner")
+        let script = #"""
+        #!/bin/sh
+        case "$*" in
+          *"只返回英文逗号"*"两种观点"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude,codex"}}';;
+          *"只返回英文逗号"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude"}}';;
+          *"这份设计"*"两种观点"*)
+            echo '{"type":"item.completed","item":{"type":"agent_message","text":"with history"}}'
+            echo '{"type":"result","result":"with history"}';;
+          *) echo '{"type":"result","result":"fixture"}';;
+        esac
+        """#
+        try script.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let prober = EngineProber(environment: [EngineID.claude.envOverrideKey: url.path,
+                                               EngineID.codex.envOverrideKey: url.path], homeDirectory: root.path)
+        let core = try RitaRuntimeCore(config: config, prober: prober)
+        let project = try await core.createProject(CreateProjectRequest(name: "Test", rootPath: root.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        let store = AppStore(runtimeCore: core)
+        store.projects = [project]
+        store.threads = [thread]
+        store.selectedProjectID = project.id
+        store.selectedThreadID = thread.id
+        store.threadParticipants[thread.id] = ["codex", "claude"]
+        store.engines = [EngineID.codex, .claude].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready, executablePath: url.path)
+        }
+        let key = "rita.planner"
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        store.plannerRaw = "codex"
+        store.composerText = "帮我看看这份设计有哪些不足"
+        await store.sendMessage()
+        for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertEqual(store.currentMessages.last?.engineID, .claude)
+        XCTAssertTrue(store.plannerWarnings.isEmpty)
+        store.composerText = "两种观点"
+        await store.sendMessage()
+        for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
+        let parallel = store.currentMessages.suffix(2)
+        XCTAssertEqual(Set(parallel.compactMap(\.engineID)), [.claude, .codex])
+        XCTAssertTrue(parallel.allSatisfy { $0.content.contains("with history") })
+        store.plannerRaw = "workbuddy"
+        store.composerText = "给我一些具体改进建议"
+        await store.sendMessage()
+        for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertTrue(store.plannerWarnings.contains(thread.id))
+        XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 4)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        try await press(L10n.pick("关闭提示", "Dismiss"))
+        XCTAssertTrue(store.plannerWarnings.isEmpty)
+        let roster = try await control(.button, label: L10n.pick("群聊成员", "Group Members"))
+        _ = roster.accessibilityPerformPress?()
+        try await Task.sleep(for: .milliseconds(350))
+        func containsOffice(_ view: NSView) -> Bool {
+            if let web = view as? WKWebView { return web.url?.lastPathComponent == "index.html" }
+            return view.subviews.contains { containsOffice($0) }
+        }
+        XCTAssertTrue(NSApp.windows.filter(\.isVisible).compactMap(\.contentView).contains { containsOffice($0) })
+    }
+
+    func testReplyFilePreservesMarkdown() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let text = String(repeating: "# 标题\n\n正文\n", count: 400)
+        let file = try ReplyDocument.materialize(text, filename: "Reply.md", root: root)
+        XCTAssertEqual(try String(contentsOfFile: file, encoding: .utf8), text)
+    }
+
+    func testRoundWorkflow() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tools: [(EngineID, String)] = [(.claude, "claude"), (.antigravity, "agy"), (.codex, "codex"), (.workbuddy, "codebuddy")]
+        var environment: [String: String] = [:]
+        let script = #"""
+        #!/bin/sh
+        case "${0##*/}" in
+          claude)
+            echo "$*" >> "$0.args"
+            sleep 0.3
+            printf '%s\n' '{"type":"result","result":"Claude notes\n[DONE]"}';;
+          agy)
+            case "$*" in *"--no-server --mode plan"*) ;; *) exit 2;; esac
+            if /usr/bin/touch "$0.forbidden" 2>/dev/null; then exit 3; fi
+            echo '{"event":"result","result":{"status":"SUCCESS","response":"Antigravity notes"}}';;
+          codex)
+            echo "$*" >> "$0.args"
+            printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Codex build\n[DONE]"}}';;
+          codebuddy)
+            echo "$*" >> "$0.args"
+            printf '%s\n' '{"type":"result","result":"WorkBuddy build\n[DONE]"}';;
+        esac
+        """#
+        for (engine, name) in tools {
+            let url = root.appendingPathComponent(name)
+            try script.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            environment[engine.envOverrideKey] = url.path
+        }
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let core = try RitaRuntimeCore(config: config, prober: EngineProber(environment: environment, homeDirectory: root.path))
+        let project = try await core.createProject(CreateProjectRequest(name: "Test", rootPath: root.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Plan"))
+        let store = AppStore(runtimeCore: core)
+        store.projects = [project]
+        store.threads = [thread]
+        store.selectedThreadID = thread.id
+        store.threadParticipants[thread.id] = tools.map { $0.0.rawValue }
+        store.engines = tools.map { EngineRecord(id: $0.0, displayName: $0.1, status: .ready, executablePath: environment[$0.0.envOverrideKey]) }
+        store.composerText = "Claude 和 Antigravity 讨论文档三轮，GPT 和 WorkBuddy 开发两轮"
+        let plan = try XCTUnwrap(store.collaborationRoute(store.composerText, in: thread.id).plan)
+        XCTAssertEqual(plan.maxRounds, 7)
+        XCTAssertEqual(plan.participants.map(\.rounds), [3,3,2,2])
+        XCTAssertNil(RoundWorkflow.parse("Claude 和 Antigravity 讨论文档三轮，GPT 和 WorkBuddy 不要开发两轮"))
+        XCTAssertEqual(AppStore.assignment("claude,codex", candidates: [.codex, .claude]), [.claude, .codex])
+        XCTAssertNil(AppStore.assignment("claude,other", candidates: [.claude]))
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        _ = try await control(.staticText, label: L10n.pick("讨论 ×3", "Discuss ×3"))
+        _ = try await control(.staticText, label: L10n.pick("开发 ×2", "Build ×2"))
+        try await press(L10n.pick("发送", "Send"))
+        for _ in 0..<200 where store.isStreaming || !store.composerText.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertNil(store.currentThreadError)
+        XCTAssertEqual(store.currentThreadRelay?.status, .done)
+        let runs = try await core.store.listRuns(threadID: thread.id)
+        XCTAssertEqual(runs.count, 10)
+        for step in stride(from: 0, to: 6, by: 2) where runs.count == 10 {
+            let left = runs[step], right = runs[step + 1]
+            XCTAssertLessThan(max(left.startedAt, right.startedAt), min(try XCTUnwrap(left.finishedAt), try XCTUnwrap(right.finishedAt)))
+        }
+        XCTAssertEqual(runs.suffix(4).map(\.targetID), ["codex","workbuddy","codex","workbuddy"])
+        for offset in stride(from: 0, to: 6, by: 2) {
+            XCTAssertEqual(Set(runs.dropFirst(offset).prefix(2).map(\.targetID)), ["claude", "antigravity"])
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("agy.forbidden").path))
+        let args = try String(contentsOf: root.appendingPathComponent("codex.args"), encoding: .utf8)
+        XCTAssertTrue(args.contains("Antigravity notes") && args.contains("Claude notes") && args.contains("workspace-write"))
+        XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 10)
+    }
+
     func testSidebarStaysInsideWindowWithPendingDecision() async throws {
         _ = NSApplication.shared
         let store = AppStore()
@@ -346,7 +506,7 @@ final class ConversationInteractionTests: XCTestCase {
             XCTAssertEqual(store.currentThreadRelay?.id, run.id)
         }
         let prompt = "继续，直到达成共识，Codex 开发，Claude 审阅"
-        let placeholder = L10n.pick("输入其他答复", "Type another answer")
+        let placeholder = L10n.pick("回复 Claude Code", "Reply to Claude Code")
         try await enter(prompt, in: placeholder)
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
         editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))

@@ -31,6 +31,13 @@ struct APIBotSettingsView: View {
         VStack(spacing: 0) {
             Form {
                 Section(L10n.pick("群聊", "Group Chat")) {
+                    Picker(L10n.pick("Rita 分工", "Rita routing"), selection: $store.plannerRaw) {
+                        Text(L10n.pick("仅内置调度", "Local only")).tag("")
+                        Text("ChatGPT (Codex)").tag(EngineID.codex.rawValue)
+                        ForEach([EngineID.claude, .antigravity, .workbuddy]) { engine in
+                            Text(engine.displayName).tag(engine.rawValue)
+                        }
+                    }
                     Picker(L10n.pick("优先发言", "First speaker"), selection: $store.preferredCoordinatorRaw) {
                         Text(L10n.pick("自动（首个就绪 Agent）", "Auto (First Ready Agent)")).tag("")
                         ForEach(EngineID.allCases) { engine in

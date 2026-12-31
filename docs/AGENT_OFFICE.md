@@ -2,6 +2,8 @@
 
 Settings → Built-in Plugins → Agent Office toggles the native sidebar strip. Click a character to open its session or the building to view the room. Hover for a session title when available. A raised hand marks a pending decision. Reduce Motion keeps the static strip and session list.
 
+Click the member avatars at the top right of a group chat to see the current room. The expanded activity panel uses the same scene. With Reduce Motion enabled, use the member list for status.
+
 Desktop activity comes from Rita's live streams and relays. The interval applies to a local SQLite snapshot of other Rita runs, including CLI pipelines. It defaults to 5 seconds and supports 1, 2, 5, 10, 30 or 60 seconds. Changing the interval refreshes immediately. Hiding the strip cancels the timer. External activity includes the latest 100 running rows started within 24 hours. An interrupted process that never recorded completion can remain visible during that window. Independent vendor terminals are outside this scope.
 
 Only the open popover loads WebKit. It receives ephemeral identifiers, display names, engine types, animation states and jump availability. Session titles stay in SwiftUI. No external server, vendor logs, prompts or credentials are needed.
