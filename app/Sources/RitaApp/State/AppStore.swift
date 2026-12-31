@@ -2969,7 +2969,7 @@ final class AppStore {
                     }
 
                     currentRun = result.run
-                    let failed = (discussion && result.cleanedOutput.isEmpty) || result.run.stopReason == .engineError || result.run.stopReason == .timedOut
+                    let failed = (result.cleanedOutput.isEmpty && (discussion || result.run.stopReason == .needsUser)) || result.run.stopReason == .engineError || result.run.stopReason == .timedOut
                     await MainActor.run {
                         if !Task.isCancelled && result.action != .discardStale { self.activeRelayByThread[threadID] = result.run }
                         if result.action == .discardStale || result.cleanedOutput.isEmpty {

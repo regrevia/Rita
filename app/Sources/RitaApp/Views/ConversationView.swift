@@ -23,9 +23,21 @@ struct ConversationView: View {
     @State private var hasAnchoredBottom = false
 
     private var visibleMessages: [PrototypeMessage] {
-        let all = store.currentMessages
-        guard all.count > visibleMessageLimit else { return all }
-        return Array(all.suffix(visibleMessageLimit))
+        Self.collapsePauseNotices(store.currentMessages.suffix(visibleMessageLimit))
+    }
+
+    // Retain the most recent scroll target and leave the audit history intact.
+    static func collapsePauseNotices(_ messages: ArraySlice<PrototypeMessage>) -> [PrototypeMessage] {
+        var rows: [PrototypeMessage] = []
+        for message in messages {
+            if message.role == .system, rows.last?.role == .system,
+               message.content == rows.last?.content,
+               message.content.hasPrefix("↳ 接力已暂停") || message.content.hasPrefix("↳ Relay paused") {
+                rows.removeLast()
+            }
+            rows.append(message)
+        }
+        return rows
     }
 
     private func hasMoreAbove(in threadID: String) -> Bool {

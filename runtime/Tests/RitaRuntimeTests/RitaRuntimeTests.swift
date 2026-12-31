@@ -1940,6 +1940,25 @@ final class RitaRuntimeTests: XCTestCase {
         try? await core.removeWorktree(repoPath: repoDir.path, worktreePath: worker2.worktreePath, force: true)
     }
 
+    func testAntigravityNativeStream() {
+        func parse(_ line: String, emitted: Bool = false) -> [CLIStreamEvent] {
+            CLIRunner.extractStreamEvents(engine: .antigravity, line: line, alreadyEmittedText: emitted)
+        }
+        XCTAssertEqual(parse(#"{"event":"init","conversation_id":"c"}"#), [.sessionID("c")])
+        for kind in ["user_input", "thinking", "tool_result"] {
+            XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"\#(kind)","text_delta":"hidden"}}"#), [])
+        }
+        let delta = #"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"你好"}}"#
+        XCTAssertEqual(parse(delta), [.text("你好")])
+        XCTAssertEqual(parse(delta, emitted: true), [.text("你好")])
+        let final = #"{"event":"result","result":{"status":"SUCCESS","response":"你好"}}"#
+        XCTAssertEqual(parse(final), [.text("你好")])
+        XCTAssertEqual(parse(final, emitted: true), [])
+        guard case .error = parse(#"{"event":"result","result":{"status":"FAILED"}}"#).first else {
+            return XCTFail("Unsuccessful results cannot complete a relay")
+        }
+    }
+
     func testActivityStreamOnlyPublishesPhaseAndVisibleText() {
         func events(_ line: String, _ engine: EngineID = .claude) -> [CLIStreamEvent] {
             CLIRunner.extractStreamEvents(engine: engine, line: line, alreadyEmittedText: false)

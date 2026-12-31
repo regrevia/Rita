@@ -372,7 +372,7 @@ public enum RelayLifecycle {
             return .waitForUser(question: "多轮未检测到代码变化，请确认下一步。", stopReason: .pingPongGuard)
         }
         if !hasOutput || missingChange {
-            let question = missingChange ? "实现阶段未检测到代码变化，请确认是否继续。" : "本轮没有交付内容，请确认是否重试。"
+            let question = missingChange ? "实现阶段未检测到代码变化，请确认是否继续。" : "\(current.displayName) 未返回正文，点继续可重试该成员。"
             return .waitForUser(question: question, stopReason: .needsUser)
         }
 

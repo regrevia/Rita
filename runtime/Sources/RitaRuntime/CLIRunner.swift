@@ -497,6 +497,22 @@ public struct CLIRunner: Sendable {
             events.append(.sessionID(sid))
         }
 
+        // agy 1.6 emits event envelopes. Only agent_response contains public deltas.
+        if engine == .antigravity, let event = obj["event"] as? String {
+            if event == "step_update", let step = obj[event] as? [String: Any],
+               step["step_type"] as? String == "agent_response",
+               let delta = step["text_delta"] as? String, !delta.isEmpty {
+                events.append(.text(delta))
+            } else if event == "result", let result = obj[event] as? [String: Any] {
+                if let status = result["status"] as? String, status != "SUCCESS" {
+                    events.append(.error("Antigravity did not complete"))
+                } else if !alreadyEmittedText, let text = result["response"] as? String, !text.isEmpty {
+                    events.append(.text(text))
+                }
+            }
+            return events
+        }
+
         // Only publish lifecycle signals, never reasoning text, arguments or tool results.
         let type = obj["type"] as? String
         if engine == .codex, let item = obj["item"] as? [String: Any],

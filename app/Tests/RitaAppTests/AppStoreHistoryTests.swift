@@ -8,6 +8,15 @@ import XCTest
 
 @MainActor
 final class AppStoreHistoryTests: XCTestCase {
+    func testRepeatPauseNoticeKeepsLatestAnchor() {
+        let text = "↳ 接力已暂停等待你指示：需要确认"
+        let first = PrototypeMessage(role: .system, authorName: "Rita", content: text)
+        let last = PrototypeMessage(role: .system, authorName: "Rita", content: text)
+        let user = PrototypeMessage(role: .user, authorName: "", content: text)
+        let rows = ConversationView.collapsePauseNotices([first, last, user, first])
+        XCTAssertEqual(rows.map(\.id), [last.id, user.id, first.id])
+    }
+
     func testClipboardAttachmentsAndHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
