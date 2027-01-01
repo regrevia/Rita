@@ -87,6 +87,7 @@ public actor RitaRuntimeCore {
     @discardableResult
     public func recoverStaleRelays(staleThresholdSeconds: TimeInterval = 120, now: Date = Date()) async throws -> [RelayRunRecord] {
         _ = try? await store.recoverStalePipelines()
+        _ = try? await store.recoverOrphanRuns()
         return try await relayCoordinator.recoverStaleRelays(staleThresholdSeconds: staleThresholdSeconds, now: now)
     }
 

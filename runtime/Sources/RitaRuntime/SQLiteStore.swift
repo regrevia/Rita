@@ -290,6 +290,7 @@ public actor SQLiteStore {
         // Idempotent column migrations for existing databases
         for alterSQL in [
             "ALTER TABLE threads ADD COLUMN session_bindings_json TEXT NOT NULL DEFAULT '{}';",
+            "ALTER TABLE runs ADD COLUMN owner_pid INTEGER;",
             "ALTER TABLE threads ADD COLUMN bot_id TEXT;",
             "ALTER TABLE workspace_state ADD COLUMN lease_holder TEXT;",
             "ALTER TABLE workspace_state ADD COLUMN lease_expires_at TEXT;"
@@ -1318,8 +1319,42 @@ public actor SQLiteStore {
         return items
     }
 
+    // Never infer death from a slow request or EPERM. Older clients had no owner marker.
+    @discardableResult
+    func recoverOrphanRuns(now: Date = Date(), gone: (Int32) -> Bool = { kill($0, 0) == -1 && errno == ESRCH }) throws -> Int {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        var stmt: OpaquePointer?
+        let sql = "SELECT DISTINCT owner_pid FROM runs WHERE status = 'running' AND finished_at IS NULL"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        var dead: [Int32] = []
+        var legacy = false
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let pid = sqlite3_column_int(stmt, 0)
+            if pid > 0 && gone(pid) { dead.append(pid) }
+            if pid == 0 { legacy = true }
+        }
+        sqlite3_finalize(stmt)
+        guard legacy || !dead.isEmpty else { return 0 }
+        let update = """
+        UPDATE runs SET status='cancelled', exit_code=130, finished_at=?, error_message='运行进程已中断'
+        WHERE status='running' AND finished_at IS NULL AND
+        (owner_pid IN (\(dead.map(String.init).joined(separator: ","))) OR (owner_pid IS NULL AND started_at < ?))
+        """
+        guard sqlite3_prepare_v2(db, update, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, formatDate(now))
+        bindText(stmt, 2, formatDate(now.addingTimeInterval(-86400)))
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw SQLiteStoreError.stepFailed(lastError(db)) }
+        return Int(sqlite3_changes(db))
+    }
+
     /// Small cross-process snapshot. Never read message bodies or tool arguments.
     public func runningMembers(since: Date) throws -> [String: Set<String>] {
+        try recoverOrphanRuns()
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
         SELECT thread_id, CASE target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || target_id
@@ -1346,8 +1381,8 @@ public actor SQLiteStore {
     public func insertRun(_ run: RunRecord) throws -> RunRecord {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
-        INSERT INTO runs (id, thread_id, target_kind, target_id, status, exit_code, error_message, started_at, finished_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+        INSERT INTO runs (id, thread_id, target_kind, target_id, status, exit_code, error_message, started_at, finished_at, owner_pid)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -1367,6 +1402,7 @@ public actor SQLiteStore {
         bindOptionalText(stmt, 7, run.errorMessage)
         bindText(stmt, 8, formatDate(run.startedAt))
         bindOptionalText(stmt, 9, run.finishedAt.map(formatDate))
+        if run.status == .running { sqlite3_bind_int(stmt, 10, getpid()) }
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw SQLiteStoreError.stepFailed(lastError(db))
         }

@@ -399,6 +399,35 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertNil(absent)
     }
 
+    func testOrphanRecoveryPreservesSlowOwnersAndIsIdempotent() async throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))
+        let thread = try await store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        _ = try await store.insertRun(RunRecord(threadID: thread.id, targetKind: "engine", targetID: "codex",
+                                               status: .running, startedAt: .distantPast))
+        let live = try await store.recoverOrphanRuns()
+        let dead = try await store.recoverOrphanRuns { $0 == getpid() }
+        let repeated = try await store.recoverOrphanRuns { _ in true }
+        let latest = try await store.latestRun(threadID: thread.id)
+        XCTAssertEqual([live, dead, repeated], [0, 1, 0])
+        XCTAssertEqual(latest?.status, .cancelled)
+        XCTAssertNotNil(latest?.finishedAt)
+    }
+
+    func testNetworkDiagnosticsAndCancellation() async throws {
+        for reason in ["ENOTFOUND", "ECONNREFUSED", "ENETUNREACH", "connection reset"] {
+            let result = CLIRunner.formatCLIError(structuredErrors: [reason + " private.example"], rawStderr: "", engine: .claude)
+            XCTAssertFalse(result.contains("private.example"))
+            XCTAssertNotNil(CLIRetry.delay(reason, retry: 1, waited: 0, jitter: 1))
+            XCTAssertNil(CLIRetry.delay("401 " + reason, retry: 1, waited: 0, jitter: 1))
+        }
+        let task = Task { try await CLIRetry.backoff(30, message: "ENETUNREACH") }
+        try await Task.sleep(for: .milliseconds(30))
+        task.cancel()
+        do { try await task.value; XCTFail("Cancellation must stop retries") }
+        catch is CancellationError {}
+    }
+
     func testOfficeSnapshotFiltersFinishedAndStaleRuns() async throws {
         let store = try SQLiteStore(path: ":memory:")
         let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))
@@ -2429,7 +2458,7 @@ final class RitaRuntimeTests: XCTestCase {
           tool) echo '{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}' ;;
           partial) echo '{"type":"result","result":"part"}' ;;
         esac
-        echo 'HTTP 503' >&2
+        echo 'ENETUNREACH' >&2
         exit 1
         """#
         try script.write(to: file, atomically: true, encoding: .utf8)

@@ -1,5 +1,6 @@
 import Foundation
 import CFNetwork
+import Network
 import RitaProtocol
 
 public enum AgentPhase: Sendable, Equatable {
@@ -41,6 +42,46 @@ public enum CLIRunnerError: Error, LocalizedError, Sendable {
 
 /// Only retry transient failures before any observed work. One budget per CLI call.
 enum CLIRetry {
+    static func connectionHint(_ text: String) -> String? {
+        if text.contains("proxy") && text.contains("502") { return "代理返回 502，请检查代理和内网连接。" }
+        if ["enotfound", "eai_again", "could not resolve host", "getaddrinfo failed"].contains(where: text.contains) {
+            return "无法解析供应商地址，请检查 DNS 和 VPN。"
+        }
+        if ["connection refused", "econnrefused"].contains(where: text.contains) {
+            return "连接被拒绝，请检查供应商服务和代理设置。"
+        }
+        if ["timed out", "etimedout", "request timeout"].contains(where: text.contains) {
+            return "请求超时，请检查供应商连接。使用内网服务时请确认 VPN 已连接。"
+        }
+        if ["network is unreachable", "enetunreach", "no route to host", "internet connection appears to be offline",
+            "econnreset", "connection reset"].contains(where: text.contains) {
+            return "网络连接中断，请检查网络和 VPN。"
+        }
+        return nil
+    }
+
+    // A path change can wake a pending retry. Only the next CLI response proves reachability.
+    static func backoff(_ seconds: Double, message: String) async throws {
+        let text = message.lowercased()
+        guard connectionHint(text) != nil, !text.contains("retry-after"),
+              !["429", "rate_limit", "rate limit", "too many requests", "限流"].contains(where: text.contains)
+        else { return try await Task.sleep(for: .seconds(seconds)) }
+        let monitor = NWPathMonitor()
+        let (paths, sink) = AsyncStream.makeStream(of: NWPath.Status.self)
+        monitor.pathUpdateHandler = { sink.yield($0.status) }
+        monitor.start(queue: .global(qos: .utility))
+        defer { monitor.cancel(); sink.finish() }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await Task.sleep(for: .seconds(seconds)) }
+            group.addTask {
+                for await status in paths.dropFirst() where status == .satisfied { break }
+            }
+            defer { group.cancelAll() }
+            _ = try await group.next()
+        }
+        try Task.checkCancellation()
+    }
+
     static func delay(_ message: String, retry: Int, waited: Double, jitter: Double) -> Double? {
         guard (1...5).contains(retry) else { return nil }
         let text = message.lowercased()
@@ -53,7 +94,7 @@ enum CLIRetry {
         let transient = ["econnreset", "etimedout", "eai_again", "connection reset", "connection timed out",
                          "request timeout", "temporarily unavailable", "overloaded", "bad gateway", "网络超时",
                          "connection refused", "econnrefused", "network is unreachable", "upstream timed out"]
-        guard limited || transient.contains(where: text.contains)
+        guard limited || connectionHint(text) != nil || transient.contains(where: text.contains)
                 || text.range(of: #"\b(408|429|500|502|503|504|529)\b"#, options: .regularExpression) != nil else { return nil }
         var delay = Double(1 << (retry - 1)) * jitter
         if limited || text.contains("429") { delay = max(delay, 3) }
@@ -206,12 +247,12 @@ public struct CLIRunner: Sendable {
                                 continue
                             }
                             retry += 1
-                            let delay = CLIRetry.delay(failure.error.localizedDescription, retry: retry,
+                            let delay = CLIRetry.delay(failure.detail, retry: retry,
                                                        waited: waited, jitter: .random(in: 0.85...1.15))
                             if discussion { await capacity.release(engine, delay == nil ? .other : .transientFailure) }
                             guard let delay else { throw failure.error }
                             waited += delay
-                            try await Task.sleep(for: .seconds(delay))
+                            try await CLIRetry.backoff(delay, message: failure.detail)
                         } catch {
                             if discussion { await capacity.release(engine, .other) }
                             throw error
@@ -227,6 +268,7 @@ public struct CLIRunner: Sendable {
 
     private struct BeforeWork: Error {
         let error: CLIRunnerError
+        let detail: String
     }
 
     private func attempt(_ engine: EngineID, _ execPath: String, _ args: [String],
@@ -403,7 +445,8 @@ public struct CLIRunner: Sendable {
                 } else {
                     let error = CLIRunnerError.processFailed(exitCode: proc.terminationStatus, stderr: combinedError)
                     if beforeWork && proc.terminationReason == .exit {
-                        continuation.finish(throwing: BeforeWork(error: error))
+                        continuation.finish(throwing: BeforeWork(error: error,
+                            detail: structuredErrs.isEmpty ? finalErr : structuredErrs.joined(separator: "\n")))
                     } else {
                         continuation.finish(throwing: error)
                     }
@@ -753,14 +796,9 @@ public struct CLIRunner: Sendable {
            rawStderr.localizedCaseInsensitiveContains("provider") {
             return "DSH headless 未配置供应商凭据，请检查 DSH 的 headless 配置后重试。"
         }
-        if engine == .dsh, structuredErrors.isEmpty {
-            let detail = rawStderr.lowercased()
-            if detail.contains("proxy"), detail.contains("502") {
-                return "DSH 代理返回 502，请检查供应商地址和代理设置。"
-            }
-            if detail.contains("timed out") || detail.contains("etimedout") {
-                return "DSH 请求超时，请检查供应商连接。使用内网服务时请确认公司网络已连接。"
-            }
+        let detail = structuredErrors.isEmpty ? rawStderr : structuredErrors.joined(separator: "\n")
+        if let engine, let hint = CLIRetry.connectionHint(detail.lowercased()) {
+            return "\(engine.displayName) \(hint)"
         }
         let cleanedStderrLines = rawStderr
             .components(separatedBy: .newlines)
