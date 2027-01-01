@@ -327,13 +327,16 @@ struct InspectorView: View {
                 if usesQuickLook(url) {
                     FileQuickLook(url: url).id(url)
                 } else if AttachmentKind.detect(url) == .markdown {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            RitaMarkdownView(markdown: filePreviewContent)
-                            MarkdownAttachments(text: filePreviewContent, quote: { store.attachFile(path: $0) }, source: url)
-                        }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    GeometryReader { viewport in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                RitaMarkdownView(markdown: filePreviewContent)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                MarkdownAttachments(text: filePreviewContent, quote: { store.attachFile(path: $0) }, source: url)
+                            }
+                            .frame(width: max(1, viewport.size.width - 32), alignment: .leading)
                             .padding(16)
+                        }
                     }.id(url).background(Color(nsColor: .textBackgroundColor))
                 } else {
                     NativeCodeTextView(text: filePreviewContent, isDiff: false)

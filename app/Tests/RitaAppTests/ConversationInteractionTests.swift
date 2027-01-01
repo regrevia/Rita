@@ -63,6 +63,95 @@ final class ConversationInteractionTests: XCTestCase {
         }
     }
 
+    func testPlanActivityAndExplicitAssignments() async throws {
+        let store = AppStore()
+        let thread = ThreadRecord(projectID: "test", title: "Team")
+        store.threads = [thread]
+        store.selectedThreadID = thread.id
+        store.threadParticipants[thread.id] = ["codex", "claude", "dsh"]
+        let prompt = "直接完成修复 ok 吗 chatgpt 和 claude 你们 gpt 负责开发 claude 负责审阅 然后最后 deepseek harness 负责验收"
+        let route = try XCTUnwrap(store.collaborationRoute(prompt, in: thread.id).plan)
+        XCTAssertEqual(route.participants.map(\.engineID), [.codex, .claude, .dsh])
+        XCTAssertEqual(route.participants.map(\.role), ["开发实现", "代码审阅与静态检查", "测试验证"])
+        XCTAssertEqual(route.participants.map { $0.allowsEdits == true }, [true, false, false])
+        XCTAssertTrue(route.participants[1].isReadOnlyReviewer)
+        XCTAssertNil(RelayLifecycle.parseIntent(from: "mygpt 负责开发 Claude 负责审阅"))
+        XCTAssertEqual(RitaRuntimeCore.parseMentionedEngines(in: "@GPT @ChatGPT"), [.codex])
+
+        let input = #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TodoWrite","input":{"todos":[{"content":"检查文件","status":"in_progress"}]}},{"type":"tool_use","name":"Read","id":"a","input":{"file_path":"/private/sub/test.swift","other":"hidden"}}]}}"#
+        let events = CLIRunner.extractStreamEvents(engine: .claude, line: input, alreadyEmittedText: false)
+        for event in events {
+            switch event {
+            case .plan(let steps): store.updatePlan(steps, member: "engine:claude", thread: thread.id)
+            case .activity(let signal): store.recordTool(signal, member: "engine:claude", thread: thread.id)
+            case .text: XCTFail("Tool details leaked")
+            default: break
+            }
+        }
+        let key = "engine:claude"
+        XCTAssertEqual(store.turnPlans[thread.id]?[key]?.first?.status, .inProgress)
+        XCTAssertEqual(store.toolHistory[thread.id]?[key]?.first?.start.file, "test.swift")
+        let result = #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"hidden"}]}}"#
+        for case .activity(let signal) in CLIRunner.extractStreamEvents(engine: .claude, line: result, alreadyEmittedText: false) {
+            store.recordTool(signal, member: key, thread: thread.id)
+        }
+        XCTAssertNotNil(store.toolHistory[thread.id]?[key]?.first?.duration)
+        let codex = #"{"type":"item.updated","item":{"type":"todo_list","items":[{"text":"编译","completed":true}]}}"#
+        guard case .plan(let steps) = CLIRunner.extractStreamEvents(engine: .codex, line: codex, alreadyEmittedText: false).first else { return XCTFail() }
+        XCTAssertEqual(steps.first?.status, .completed)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: AgentActivity(store: store, threadID: thread.id, group: true)
+            .environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        let activity = L10n.pick("Agent 活动", "Agent activity")
+        try await press(activity)
+        _ = try await control(.staticText, label: "检查文件")
+        _ = try await control(.staticText, label: "test.swift")
+        try await press(activity)
+    }
+
+    func testSelectionAcrossScrollingReplies() async throws {
+        _ = NSApplication.shared
+        let group = TranscriptSelection()
+        group.order = ["a", "b", "c"]
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 170),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: ScrollView {
+            VStack(spacing: 96) {
+                RitaMarkdownView(markdown: "**开头**").environment(\.transcriptMessageID, "a")
+                SelectableReply(blocks: [], scale: 1, plain: "继续").environment(\.transcriptMessageID, "b")
+                RitaMarkdownView(markdown: "最后").environment(\.transcriptMessageID, "c")
+            }
+        }.environment(\.transcriptSelection, group))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(150))
+        let first = try XCTUnwrap(group.readers.allObjects.first { $0.key.message == "a" })
+        let last = try XCTUnwrap(group.readers.allObjects.first { $0.key.message == "c" })
+        let scroll = try XCTUnwrap(first.enclosingScrollView)
+        scroll.contentView.scroll(to: .zero)
+        func mouse(_ kind: NSEvent.EventType, _ location: NSPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: location, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        let origin = last.convert(NSPoint(x: last.bounds.width - 1, y: 5), to: nil)
+        let end = first.convert(NSPoint(x: 0, y: 4), to: nil)
+        NSApp.postEvent(try mouse(.leftMouseUp, end), atStart: true)
+        NSApp.postEvent(try mouse(.leftMouseDragged, end), atStart: true)
+        last.mouseDown(with: try mouse(.leftMouseDown, origin))
+        XCTAssertEqual(group.text, "开头\n\n继续\n\n最后")
+        group.clear()
+        XCTAssertTrue(group.text.isEmpty)
+        XCTAssertEqual(last.selectedRange().length, 0)
+    }
+
     func testFastMouseSelectionAcrossMarkdown() async throws {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 260),
@@ -323,6 +412,15 @@ final class ConversationInteractionTests: XCTestCase {
         }.environment(store).environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(380))
+        func checkWidth(_ view: NSView) -> Bool {
+            if let reader = view as? SelectableReply.Reader, reader.string.count > 300 {
+                XCTAssertGreaterThan(reader.bounds.width, 260)
+                XCTAssertEqual(reader.textContainer?.containerSize.width ?? 0, reader.bounds.width, accuracy: 1)
+                return true
+            }
+            return view.subviews.contains(where: checkWidth)
+        }
+        XCTAssertTrue(checkWidth(try XCTUnwrap(window.contentView)))
         try await press(L10n.t("inspector.quote_to_chat"))
         XCTAssertEqual(store.pendingAttachments.first?.path, url.path)
         try await press(L10n.pick("展开全文", "Show full reply"))

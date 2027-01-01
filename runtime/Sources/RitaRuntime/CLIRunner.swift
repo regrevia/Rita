@@ -9,6 +9,8 @@ public enum AgentPhase: Sendable, Equatable {
 
 public enum CLIStreamEvent: Sendable, Equatable {
     case phase(AgentPhase)
+    case plan([AgentStep])
+    case activity(ToolActivity)
     case sessionID(String)
     case text(String)
     case error(String)
@@ -332,6 +334,9 @@ public struct CLIRunner: Sendable {
                 )
                 for ev in events {
                     switch ev {
+                    case .plan, .activity:
+                        state.lastProgress = .now
+                        output.yield(ev)
                     case .phase(let phase):
                         if phase != .waiting { state.lastProgress = .now }
                         if state.phase != phase {
@@ -770,6 +775,10 @@ public struct CLIRunner: Sendable {
             return events
         }
 
+        events += ToolActivity.extract(engine, obj).map(CLIStreamEvent.activity)
+        if let plan = AgentStep.snapshot(engine: engine, envelope: obj) {
+            events.append(.plan(plan))
+        }
         // Only publish lifecycle signals, never reasoning text, arguments or tool results.
         let type = obj["type"] as? String
         if engine == .codex, let item = obj["item"] as? [String: Any],

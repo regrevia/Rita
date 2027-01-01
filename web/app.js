@@ -551,7 +551,7 @@ function parseMentionedTargets(prompt) {
   const targets = new Set(all ? ready : []);
   if (!all) {
     const aliases = new Map([['deepseek', 'dsh'], ['deepseekharness', 'dsh'],
-      ['claudecode', 'claude'], ['agy', 'antigravity']]);
+      ['gpt', 'codex'], ['chatgpt', 'codex'], ['claudecode', 'claude'], ['agy', 'antigravity']]);
     for (const match of prompt.matchAll(/(?<![\w.+@-])@([A-Za-z0-9_-]+)(?![\w.-])/g)) {
       const token = match[1].toLowerCase();
       const id = aliases.get(token) || token;

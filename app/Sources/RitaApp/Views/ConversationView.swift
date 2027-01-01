@@ -54,6 +54,7 @@ struct ConversationView: View {
     @State private var savingMembers = false
     @State private var isLoadingOlderMessages = false
     @State private var dropFeedback = DropFeedback()
+    @State private var transcriptSelection = TranscriptSelection()
     @State private var visibleMessageLimit = 30
     @State private var hasAnchoredBottom = false
 
@@ -164,6 +165,7 @@ struct ConversationView: View {
                                     onHandoff: { target in store.handoffMessage(message, to: target) }
                                 )
                                 .equatable()
+                                .environment(\.transcriptMessageID, message.id)
                                 .background(store.searchTargetID == message.id ? Color.yellow.opacity(0.15) : Color.clear)
                                 .id(message.id)
                                 if let relay = store.currentThreadRelay, relay.isDiscussion, !relay.isOpenFloor, relay.status == .done,
@@ -182,9 +184,11 @@ struct ConversationView: View {
                     }
                     .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth, alignment: .leading)
                     .padding(.horizontal, 32)
-                    .padding(.top, store.runningMemberIDs.isEmpty ? 20 : 20 + 34 * scale)
+                    .padding(.top, store.runningMemberIDs.isEmpty && store.turnPlans[store.selectedThreadID ?? ""]?.isEmpty != false && store.toolHistory[store.selectedThreadID ?? ""] == nil ? 20 : 20 + 34 * scale)
                     .frame(maxWidth: .infinity)
                 }
+                .environment(\.transcriptSelection, transcriptSelection)
+                .onChange(of: visibleMessages.map(\.id), initial: true) { _, ids in transcriptSelection.order = ids }
                 .clipped()
                 .defaultScrollAnchor(.bottom)
                 .defaultScrollAnchor(.top, for: .alignment)
@@ -200,6 +204,7 @@ struct ConversationView: View {
                     if !Task.isCancelled && store.searchTargetID == id { store.searchTargetID = nil }
                 }
                 .task(id: store.selectedThreadID) {
+                    transcriptSelection.clear()
                     guard store.searchTargetID == nil else { hasAnchoredBottom = true; return }
                     hasAnchoredBottom = false
                     visibleMessageLimit = 30
@@ -210,7 +215,7 @@ struct ConversationView: View {
                     hasAnchoredBottom = true
                 }
                 .onChange(of: store.currentMessages.last?.id) { _, newID in
-                    guard store.searchTargetID == nil, newID != nil, !isLoadingOlderMessages else { return }
+                    guard !transcriptSelection.active, store.searchTargetID == nil, newID != nil, !isLoadingOlderMessages else { return }
                     if hasAnchoredBottom {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
@@ -220,7 +225,7 @@ struct ConversationView: View {
                     }
                 }
                 .onChange(of: store.currentMessages.last?.content.utf8.count ?? 0) { _, newLen in
-                    guard store.searchTargetID == nil, store.isStreaming, newLen > 0 else { return }
+                    guard !transcriptSelection.active, store.searchTargetID == nil, store.isStreaming, newLen > 0 else { return }
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
@@ -1219,25 +1224,34 @@ private struct ActivityLabel: View {
     }
 }
 
-private struct AgentActivity: View {
+struct AgentActivity: View {
     let store: AppStore
     let threadID: String
     let group: Bool
     @Environment(\.ritaScale) private var scale
-    @State private var expanded = false
+    @State private var pinned = false
+    @State private var hovering = false
+    @State private var preview = false
+    private var expanded: Bool { pinned || preview }
 
     var body: some View {
         let running = store.runningMemberIDs
-        if expanded || !running.isEmpty {
+        let history = store.toolHistory[threadID] ?? [:]
+        let plans = store.turnPlans[threadID] ?? [:]
+        if expanded || !running.isEmpty || !plans.isEmpty || !history.isEmpty {
             let room = group ? store.roomMembers(for: threadID) : []
-            let members = store.roomBots.filter { running.contains($0.id) || $0.engineID.map(room.contains) == true }
+            let members = store.roomBots.filter { running.contains($0.id) || plans[$0.id] != nil || history[$0.id] != nil || $0.engineID.map(room.contains) == true }
             let active = members.filter { running.contains($0.id) }
+            let reporting = members.filter { !running.contains($0.id) && (plans[$0.id] != nil || history[$0.id] != nil) }
+            let idle = members.filter { !running.contains($0.id) && plans[$0.id] == nil && history[$0.id] == nil }
+            let steps = members.flatMap { plans[$0.id] ?? [] }
+            let done = steps.filter { $0.status == .completed }.count
             let title = L10n.pick("Agent 活动", "Agent activity")
             VStack(spacing: 0) {
-                Button { expanded.toggle() } label: {
+                Button { pinned.toggle(); preview = false } label: {
                     HStack(spacing: 8) {
                         if expanded {
-                            Text(title).font(.system(size: 12 * scale, weight: .semibold))
+                            Text(steps.isEmpty ? title : L10n.pick("任务单", "Tasks")).font(.system(size: 12 * scale, weight: .semibold))
                             Spacer()
                         } else {
                             HStack(spacing: -4) {
@@ -1245,9 +1259,19 @@ private struct AgentActivity: View {
                                     EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
                                 }
                             }
-                            ActivityLabel(running: true)
                         }
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        if !steps.isEmpty {
+                            Image(systemName: "checklist").foregroundStyle(.secondary)
+                            Text(L10n.pick("已完成 \(done) 项，共 \(steps.count) 项", "\(done) of \(steps.count) done"))
+                                .font(.caption.monospacedDigit()).fixedSize()
+                        } else if !expanded, active.count == 1, let bot = active.first {
+                            status(bot)
+                        } else if !expanded {
+                            if active.isEmpty {
+                                Label(L10n.pick("执行记录", "Activity"), systemImage: "list.bullet").font(.caption)
+                            } else { ActivityLabel(running: true) }
+                        }
+                        Image(systemName: pinned ? "pin.fill" : expanded ? "pin" : "chevron.down")
                             .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                     }
                     .frame(height: 28 * scale).contentShape(Rectangle())
@@ -1256,24 +1280,90 @@ private struct AgentActivity: View {
                 .accessibilityLabel(title)
                 .accessibilityValue(active.map(\.name).joined(separator: ", "))
                 if expanded {
-                    RoomOffice(store: store, threadID: threadID)
-                    ForEach(members) { bot in
-                        HStack(spacing: 9) {
-                            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
-                            Text(bot.name).font(.system(size: 12 * scale)).lineLimit(1)
-                            Spacer()
-                            ActivityLabel(running: running.contains(bot.id))
+                    let content = VStack(spacing: 4) {
+                        ForEach(active + reporting + idle) { bot in
+                            HStack(spacing: 9) {
+                                EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+                                Text(bot.name).font(.system(size: 12 * scale)).lineLimit(1)
+                                Spacer()
+                                status(bot)
+                            }
+                            .frame(height: 28 * scale)
+                            if let items = plans[bot.id] {
+                                AgentChecklist(items: items, running: running.contains(bot.id))
+                            }
+                            if let rows = history[bot.id] {
+                                ToolTimeline(rows: rows, running: running.contains(bot.id))
+                            }
                         }
-                        .frame(height: 30 * scale)
+                    }
+                    if plans.isEmpty && history.isEmpty {
+                        content
+                        RoomOffice(store: store, threadID: threadID)
+                    } else {
+                        if steps.count + history.values.reduce(0, { $0 + $1.count }) > 5 {
+                            ScrollView { content }.frame(height: 320 * scale)
+                        } else {
+                            content
+                        }
                     }
                 }
             }
             .padding(.horizontal, expanded ? 14 : 10)
             .padding(.vertical, expanded ? 8 : 3)
             .frame(width: expanded ? 316 * scale : nil)
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+            .task(id: hovering) {
+                do { try await Task.sleep(for: .milliseconds(hovering ? 220 : 140)) } catch { return }
+                preview = hovering && !pinned
+            }
             .ritaGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), elevated: true)
         }
     }
+
+    @ViewBuilder private func status(_ bot: RitaBotProfile) -> some View {
+        let running = store.runningMemberIDs.contains(bot.id)
+        if running, let clock = store.memberClocks[threadID]?[bot.id] {
+            ReplyClock(phase: store.replyPhases[clock.id] ?? .waiting, started: clock.start)
+        } else {
+            ActivityLabel(running: running)
+        }
+    }
+}
+
+private struct AgentChecklist: View {
+    let items: [AgentStep]
+    let running: Bool
+    @State private var unfolded = false
+
+    var body: some View {
+        let prefix = items.prefix { $0.status == .completed }.count
+        let hiddenCount = items.count > 8 && !unfolded ? max(0, prefix - 1) : 0
+        VStack(alignment: .leading, spacing: 7) {
+            if hiddenCount > 0 {
+                Button(L10n.pick("展开已完成的 \(hiddenCount) 项", "Show \(hiddenCount) completed")) { unfolded = true }
+                    .buttonStyle(.link)
+            }
+            ForEach(hiddenCount..<items.count, id: \.self) { index in
+                let item = items[index]
+                let done = item.status == .completed
+                let current = running && item.status == .inProgress
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: done ? "checkmark.circle.fill" : current ? "circle.inset.filled" : "circle")
+                        .foregroundStyle(done ? RitaPalette.statusReady : current ? Color.accentColor : Color.secondary)
+                        .accessibilityLabel(done ? L10n.pick("已完成", "Done") : current ? L10n.pick("进行中", "In progress") : L10n.pick("未完成", "Incomplete"))
+                    Text(verbatim: item.title).fontWeight(current ? .medium : .regular)
+                        .foregroundStyle(done ? .secondary : .primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 4).padding(.bottom, 8)
+    }
+
 }
 
 private struct WorkflowDraft: View {
@@ -1577,11 +1667,7 @@ private struct MessageRowView: View, Equatable {
                 }
 
                 if !message.content.isEmpty {
-                    Text(MentionHighlighter.attributedString(for: message.content))
-                        .font(.system(size: 14 * scale))
-                        .foregroundStyle(.primary)
-                        .lineSpacing(5 * scale)
-                        .textSelection(.enabled)
+                    SelectableReply(blocks: [], scale: scale, plain: message.content)
                         .padding(.horizontal, 16 * scale)
                         .padding(.vertical, 11 * scale)
                         .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -1633,10 +1719,7 @@ private struct MessageRowView: View, Equatable {
                 if !streaming && message.content.utf8.count > 3000 {
                     ReplyDocument(text: message.content, quote: onQuoteFile)
                 } else if streaming, let tail = ReplyDocument.liveTail(message.content) {
-                    Text(verbatim: tail)
-                        .font(.system(size: 14 * scale))
-                        .lineSpacing(4 * scale)
-                        .textSelection(.enabled)
+                    SelectableReply(blocks: [], scale: scale, plain: tail)
                 } else {
                     RitaMarkdownView(markdown: message.content)
                 }
@@ -1675,9 +1758,9 @@ private struct MessageRowView: View, Equatable {
 }
 
 /// Highlights recognized `@mention` tokens in both the live composer and user message bubbles.
-private enum MentionHighlighter {
+enum MentionHighlighter {
     static let regex = try? NSRegularExpression(
-        pattern: #"(?<![A-Za-z0-9_.+@-])(?:@所有人|@全体|@全部|@(?:All|Claude\s+Code|DeepSeek\s+Harness|Claude|Codex|DSH|Antigravity|Agy|WorkBuddy|DeepSeek|Opus|Sonnet|Haiku|GPT-5(?:\.4)?)\b)"#,
+        pattern: #"(?<![A-Za-z0-9_.+@-])(?:@所有人|@全体|@全部|@(?:All|GPT|ChatGPT|Claude\s+Code|DeepSeek\s+Harness|Claude|Codex|DSH|Antigravity|Agy|WorkBuddy|DeepSeek|Opus|Sonnet|Haiku|GPT-5(?:\.4)?)\b)"#,
         options: [.caseInsensitive]
     )
 

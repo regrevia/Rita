@@ -735,7 +735,7 @@ public actor RitaRuntimeCore {
         let aliases: [String: EngineID] = [
             "claude": .claude, "claudecode": .claude,
             "dsh": .dsh, "deepseek": .dsh, "deepseekharness": .dsh,
-            "codex": .codex,
+            "codex": .codex, "chatgpt": .codex, "gpt": .codex,
             "antigravity": .antigravity, "agy": .antigravity,
             "workbuddy": .workbuddy
         ]

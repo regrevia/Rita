@@ -19,6 +19,8 @@ assert.deepEqual(ids('@所有人 请报数'), ['claude', 'dsh']);
 assert.deepEqual(ids('@WorkBuddy'), ['workbuddy']); // Explicit invitation only.
 assert.throws(() => parse('@DSH @Codex'));
 assert.throws(() => parse('@未知'));
+state.engines.push({ id: 'codex', status: 'ready' });
+assert.deepEqual(ids('@GPT @ChatGPT @Codex'), ['codex']);
 state.workspace.threads[0].worktree_path = '__direct_bot__';
 assert.deepEqual(ids('@all'), []);
 state.workspace.threads[0].worktree_path = null;

@@ -93,7 +93,8 @@ public enum RelayLifecycle {
             (.codex, [
                 ("@codex", nil), ("codex", nil),
                 ("@gpt-5.4", "gpt-5.4"), ("gpt-5.4", "gpt-5.4"),
-                ("@gpt-5", "gpt-5"), ("gpt-5", "gpt-5")
+                ("@gpt-5", "gpt-5"), ("gpt-5", "gpt-5"),
+                ("chatgpt", nil), ("gpt", nil)
             ]),
             (.dsh, [("deepseek harness", nil), ("deepseek", nil), ("@dsh", nil), ("dsh", nil)]),
             (.antigravity, [("@antigravity", nil), ("@agy", nil), ("antigravity", nil), ("agy", nil)]),
@@ -112,11 +113,19 @@ public enum RelayLifecycle {
             for (engine, aliases) in engineAliases {
                 guard availableEngines.contains(engine) else { continue }
                 var earliest: (range: Range<String.Index>, modelHint: String?)?
+                var assigned = false
                 for entry in aliases {
-                    if let range = lowered.range(of: entry.alias) {
-                        if earliest == nil || range.lowerBound < earliest!.range.lowerBound {
+                    guard lowered.contains(entry.alias) else { continue }
+                    let pattern = #"(?<![a-z0-9_.+-])"# + NSRegularExpression.escapedPattern(for: entry.alias) + #"(?![a-z0-9_-])"#
+                    var remaining = lowered.startIndex..<lowered.endIndex
+                    while let range = lowered.range(of: pattern, options: .regularExpression, range: remaining) {
+                        let explicit = lowered[range.upperBound...].drop(while: \.isWhitespace).hasPrefix("负责")
+                        if earliest == nil || (explicit && !assigned) ||
+                            (assigned == explicit && range.lowerBound < earliest!.range.lowerBound) {
                             earliest = (range, entry.modelHint)
+                            assigned = explicit
                         }
+                        remaining = range.upperBound..<lowered.endIndex
                     }
                 }
                 if let hit = earliest {

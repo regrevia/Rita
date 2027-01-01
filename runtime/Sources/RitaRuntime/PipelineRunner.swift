@@ -584,7 +584,7 @@ public enum PipelineRunner {
                         ))
                     case .error(let message):
                         throw PipelineError.stepFailed(step: label, message: message)
-                    case .phase: break
+                    case .phase, .plan, .activity: break
                     case .sessionID(let sid):
                         sessionID = sid
                     }

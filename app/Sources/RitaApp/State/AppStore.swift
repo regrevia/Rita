@@ -468,6 +468,27 @@ final class AppStore {
     }
 
     // Ephemeral state belongs to a specific reply, never to the last row of a thread.
+    private(set) var toolHistory: [String: [String: [ToolLine]]] = [:]
+    func recordTool(_ signal: ToolActivity, member: String, thread: String) {
+        var rows = toolHistory[thread]?[member] ?? []
+        if let index = rows.lastIndex(where: { $0.start.id == signal.id }) {
+            guard signal.ended, rows[index].end == nil else { return }
+            rows[index].end = signal
+        } else {
+            rows.append(ToolLine(start: signal, end: signal.ended ? signal : nil))
+            if rows.count > 32 { rows.removeFirst() }
+        }
+        toolHistory[thread, default: [:]][member] = rows
+    }
+
+    private(set) var turnPlans: [String: [String: [AgentStep]]] = [:]
+    private(set) var memberClocks: [String: [String: (id: String, start: Date)]] = [:]
+
+    func updatePlan(_ steps: [AgentStep], member: String, thread: String) {
+        guard turnPlans[thread]?[member] != steps else { return }
+        turnPlans[thread, default: [:]][member] = steps.isEmpty ? nil : steps
+    }
+
     private(set) var replyPhases: [String: AgentPhase] = [:]
 
     var typingAgentsByThread: [String: [EngineID]] = [:]
@@ -1652,6 +1673,9 @@ final class AppStore {
             for tid in removedThreadIDs {
                 drafts[tid] = nil
                 roomCards[tid] = nil
+                turnPlans[tid] = nil
+                toolHistory[tid] = nil
+                memberClocks[tid] = nil
                 nextTurns[tid] = nil
                 historyRequests[tid] = nil
                 olderMessageCursors[tid] = nil
@@ -1805,6 +1829,9 @@ final class AppStore {
             threads.removeAll { $0.id == id }
             drafts[id] = nil
             roomCards[id] = nil
+            turnPlans[id] = nil
+            toolHistory[id] = nil
+            memberClocks[id] = nil
             nextTurns[id] = nil
             historyRequests[id] = nil
             olderMessageCursors[id] = nil
@@ -2179,10 +2206,14 @@ final class AppStore {
     @discardableResult
     private func startStream(_ threadID: String, singleMember: String? = nil, operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
         let id = UUID()
+        turnPlans[threadID] = nil
+        toolHistory[threadID] = nil
+        memberClocks[threadID] = nil
         let task = Task {
             await operation()
             if let core = runtimeCore { lastWorkBuddyCost = await core.cliRunner.lastWorkBuddyCost }
             guard streams[threadID]?.id == id else { return }
+            memberClocks[threadID] = nil
             let speaker = takeSpeaker(in: threadID, stream: id)
             let tail = speakerChoices.removeValue(forKey: threadID)?.botIDs ?? []
             streams[threadID] = nil
@@ -2418,6 +2449,7 @@ final class AppStore {
             clearTyping(workItem.engine, in: threadID)
         }
         let participantKey = "engine:\(workItem.engine.rawValue)"
+        memberClocks[threadID, default: [:]][participantKey] = (workItem.messageID, Date())
         let memberPrompt = RitaRuntimeCore.groupPrompt(roomInstruction(workItem.engine, in: threadID) + rawPrompt, member: roomName(workItem.engine, in: threadID))
         let effectivePrompt = gitTruth.map { "\($0)\n\n\(memberPrompt)" } ?? memberPrompt
         var accumulated = ""
@@ -2438,6 +2470,8 @@ final class AppStore {
             for try await event in stream {
                 if Task.isCancelled { break }
                 switch event {
+                case .activity(let signal): recordTool(signal, member: participantKey, thread: threadID)
+                case .plan(let steps): updatePlan(steps, member: participantKey, thread: threadID)
                 case .phase(let phase): replyPhases[workItem.messageID] = phase
                 case .text(let chunk):
                     if accumulated.isEmpty {
@@ -2847,6 +2881,7 @@ final class AppStore {
 
         startStream(threadID, singleMember: participantKey) {
             let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: assistantMsgID)
+            self.memberClocks[threadID, default: [:]][participantKey] = (assistantMsgID, startedAt)
             self.replyPhases[assistantMsgID] = .waiting
             defer {
                 self.streamingBatcher.flush(streamKey)
@@ -2922,6 +2957,8 @@ final class AppStore {
                     for try await event in stream {
                         if Task.isCancelled { break }
                         switch event {
+                        case .activity(let signal): self.recordTool(signal, member: participantKey, thread: threadID)
+                        case .plan(let steps): self.updatePlan(steps, member: participantKey, thread: threadID)
                         case .phase(let phase): self.replyPhases[assistantMsgID] = phase
                         case .sessionID(let sid):
                             capturedSessionID = sid
@@ -3450,6 +3487,9 @@ final class AppStore {
                 let runRecordID = UUID().uuidString
                 let placeholderID = UUID().uuidString
                 let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: placeholderID)
+                let planMember = "engine:" + engineID.rawValue
+                self.memberClocks[threadID, default: [:]][planMember] = (placeholderID, Date())
+                self.turnPlans[threadID]?[planMember] = nil
                 self.replyPhases[placeholderID] = .waiting
                 defer {
                     self.streamingBatcher.flush(streamKey)
@@ -3529,6 +3569,20 @@ final class AppStore {
                                 throw CLIRunnerError.processFailed(exitCode: 1, stderr: message)
                             }
                             progress.record(event)
+                            if case .activity(let signal) = event {
+                                await MainActor.run {
+                                    if self.streams[threadID]?.id == streamID {
+                                        self.recordTool(signal, member: planMember, thread: threadID)
+                                    }
+                                }
+                            }
+                            if case .plan(let steps) = event {
+                                await MainActor.run {
+                                    if self.streams[threadID]?.id == streamID {
+                                        self.updatePlan(steps, member: planMember, thread: threadID)
+                                    }
+                                }
+                            }
                             if case .phase(let phase) = event {
                                 await MainActor.run {
                                     if self.replyPhases[placeholderID] != nil { self.replyPhases[placeholderID] = phase }
