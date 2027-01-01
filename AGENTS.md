@@ -18,3 +18,4 @@ API Key、Token、Webhook URL 禁入聊天、CLI 参数、日志和报错。仅�
 
 ## 云端发布
 每次推送 main 由 Rita CI 完成检查、测试、离线冒烟和 macOS arm64 打包，通过后发布 GitHub Release v0.3.<run_number>。PR 只读验证。失败先查日志定位根因，修复后核对 tag 对应提交、下载包和 SHA256SUMS.txt，不能把排队或本地通过当成云端发布成功。重跑保留已发布包。
+备用节点可在 Rita CI 的 Run workflow 选 main 并勾选 local_mac，仅做检查和生成构建产物。日常推送和 PR 使用托管节点，禁止批准请求调用本机节点的外部 PR 工作流。

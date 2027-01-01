@@ -1,6 +1,12 @@
 name: Rita CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      local_mac:
+        description: "Use the dedicated Rita Mac (main only, build artifacts only)"
+        type: boolean
+        default: false
   push:
     branches: [ main ]
   pull_request:
@@ -11,9 +17,17 @@ permissions:
 
 jobs:
   verify:
-    runs-on: macos-26
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.local_mac && github.repository == 'regrevia/Rita' && 'rita-mac-arm64' || 'macos-26' }}
     timeout-minutes: 45
     steps:
+      - name: Isolate build settings
+        run: |
+          echo "::add-mask::$HOME"
+          mkdir -p "$RUNNER_TEMP/rita-home"
+          echo "HOME=$RUNNER_TEMP/rita-home" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/rita-home/.gitconfig" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -57,13 +71,13 @@ jobs:
         run: python3 scripts/check-pipeline.py "$(swift build --show-bin-path)/rita"
 
       - name: Build and verify macOS archives
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           RITA_BUILD_NUMBER: ${{ github.run_number }}
         run: ./scripts/deploy-local.sh --package=dist
 
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           name: macos-arm64
           path: dist/
