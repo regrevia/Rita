@@ -80,3 +80,64 @@ final class RoomReplyTests: XCTestCase {
         }
     }
 }
+
+extension RoomReplyTests {
+    func testProjectSnapshot() throws {
+        XCTAssertTrue(ProjectBrief.requested("你们看看这个项目"))
+        XCTAssertFalse(ProjectBrief.requested("不要读取这个项目"))
+        XCTAssertFalse(ProjectBrief.requested("你好"))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for file in ["Package.swift", ".env", "secret.txt"] {
+            try "sensitive".write(to: root.appendingPathComponent(file), atomically: true, encoding: .utf8)
+        }
+        let brief = ProjectBrief.snapshot(root.path)
+        XCTAssertTrue(brief.contains("Package.swift"))
+        for value in ["secret", ".env", "sensitive", root.path] { XCTAssertFalse(brief.contains(value)) }
+    }
+
+    func testSharedGoalLifecycle() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try RitaRuntimeCore(config: RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("db").path,
+                                                            socketPath: nil, tcpAddress: nil, authToken: "offline"))
+        let project = try await core.store.createProject(ProjectRecord(name: "Demo", rootPath: root.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        let relay = await core.relayCoordinator
+        func begin(_ edits: Bool = false) async throws -> RelayRunRecord {
+            try await relay.beginRelay(threadID: thread.id, projectID: project.id, repoPath: root.path,
+                                       plan: .sharedGoal("初稿", engines: [.codex, .claude], cycles: 1, allowEdits: edits))
+        }
+        func step(_ run: RelayRunRecord, _ output: String) async throws -> RelayRunRecord {
+            try await relay.executeSerializedRound(runID: run.id, threadID: thread.id) { _, _ in output }.run
+        }
+        do { _ = try await begin(true); XCTFail("Must require worktree") } catch { XCTAssertTrue(error.localizedDescription.contains("工作树")) }
+        let first = try await begin()
+        XCTAssertNil(first.worktreePath)
+        XCTAssertTrue(first.nextCandidates.isEmpty)
+        let next = try await step(first, "成果\n[DONE]")
+        XCTAssertEqual(next.activeParticipant?.engineID, .claude)
+        let limit = try await step(next, "缺少依据")
+        XCTAssertEqual(limit.stopReason, .maxRounds)
+        XCTAssertNotEqual(limit.status, .done)
+        let second = try await begin()
+        let blocked = try await step(second, "[NEEDS_USER: 是否验收？]")
+        XCTAssertTrue(blocked.canResume)
+        let edited = try await relay.changeGoal(blocked, objective: "新目标")
+        XCTAssertEqual(edited.sharedGoal, "新目标")
+        let resumed = try await core.resumeRelay(threadID: thread.id, humanPrompt: "用样本")
+        let prompt = RelayLifecycle.buildRelayPromptHarness(run: resumed, participant: resumed.participants[0], deltaContext: "", gitDiffStat: nil)
+        XCTAssertTrue(prompt.contains("新目标") && prompt.contains("用样本"))
+        let paused = try await core.interruptRelay(threadID: thread.id)
+        XCTAssertEqual(paused?.status, .waitingUser)
+        let again = try await core.resumeRelay(threadID: thread.id)
+        let review = try await step(again, "交付")
+        let done = try await step(review, "样本符合条件\n[DONE]")
+        XCTAssertEqual(done.status, .done)
+        _ = try await relay.changeGoal(done, objective: nil)
+        let latest = try await relay.latestRelay(threadID: thread.id)
+        XCTAssertNil(latest?.sharedGoal)
+    }
+}

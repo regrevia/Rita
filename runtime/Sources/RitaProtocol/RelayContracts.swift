@@ -71,6 +71,8 @@ public struct RelayParticipant: Codable, Sendable, Equatable, Identifiable {
     /// Planner-selected steps run in the same isolated mode as independent replies.
     public var isolatedReply: Bool?
     public var turns: [DiscussionTurn]?
+    /// Like revisions, the shared objective lives on the first member of the persisted roster.
+    public var sharedGoal: String?
     public var revisions: [String]?
     public var moderatorKey: String?
     public var rounds: Int?
@@ -215,6 +217,8 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
         return reason.hasPrefix("本轮没有交付内容") || reason.hasSuffix("未返回正文，发送「继续」可重试该成员。")
     }
 
+    public var sharedGoal: String? { participants.first?.sharedGoal }
+
     public var canResume: Bool {
         status == .waitingUser || (status == .aborted &&
             (stopReason == .staleRecovered || stopReason == .timedOut || stopReason == .engineError))
@@ -222,7 +226,7 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
 
     // Only the unstarted suffix can move. The first member owns revisions and moderation.
     public var nextCandidates: ArraySlice<RelayParticipant> {
-        guard status == .running, currentRound < maxRounds, currentRound > 0 else { return [] }
+        guard sharedGoal == nil, status == .running, currentRound < maxRounds, currentRound > 0 else { return [] }
         if let flow = RoundWorkflow(participants) {
             return currentRound <= flow.discussions ? participants.suffix(flow.writers.count) : []
         }
@@ -267,6 +271,18 @@ public struct RelayIntentPlan: Codable, Sendable, Equatable {
     public let goal: String
     public let participants: [RelayParticipant]
     public let maxRounds: Int
+
+    public static func sharedGoal(_ objective: String, engines: [EngineID], cycles: Int, allowEdits: Bool) -> Self {
+        let members = engines.enumerated().map { index, engine in
+            let reviewer = index == engines.count - 1
+            var member = RelayParticipant(engineID: engine, role: reviewer ? "目标验收" : "目标推进",
+                                          allowsEdits: allowEdits && !reviewer, isReadOnlyReviewer: reviewer)
+            member.isolatedReply = !allowEdits
+            if index == 0 { member.sharedGoal = objective }
+            return member
+        }
+        return Self(goal: objective, participants: members, maxRounds: members.count * min(10, max(1, cycles)))
+    }
 
     public init(goal: String, participants: [RelayParticipant], maxRounds: Int = 6) {
         self.goal = goal

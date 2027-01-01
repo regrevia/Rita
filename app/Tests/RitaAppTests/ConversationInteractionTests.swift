@@ -782,6 +782,67 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertNil(ConversationView.documentDecision("修改 permissions.allow 并删除现有文档？"))
     }
 
+    func testSharedGoalInComposer() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let engine = root.appendingPathComponent("claude")
+        let script = """
+        #!/bin/sh
+        case "$*" in
+          *"新目标"*) echo '{"type":"result","result":"交付"}'
+                       printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"验收有依据\\n[DONE]"}}';;
+          *) sleep 5;;
+        esac
+        """
+        try script.write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+        let prober = EngineProber(environment: [EngineID.claude.envOverrideKey: engine.path,
+                                                EngineID.codex.envOverrideKey: engine.path], homeDirectory: root.path)
+        let core = try RitaRuntimeCore(config: config, prober: prober)
+        let project = try await core.createProject(CreateProjectRequest(name: "Test", rootPath: root.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Chat"))
+        let store = AppStore(runtimeCore: core)
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.threads = [thread]
+        store.selectedThreadID = thread.id
+        store.threadParticipants[thread.id] = ["claude", "codex"]
+        store.engines = [EngineID.claude, .codex].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready, executablePath: "/fixture/codebuddy")
+        }
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 520),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        await store.startGoal("初始目标", cycles: 2, allowEdits: false)
+        let pause = try await control(.button, label: "暂停目标")
+        _ = pause.accessibilityPerformPress?()
+        for _ in 0..<120 where store.isSending || store.isStreaming || store.currentThreadRelay?.status == .running {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let paused = try XCTUnwrap(store.currentThreadRelay)
+        XCTAssertEqual(paused.status, .waitingUser)
+        await store.changeGoal(paused, objective: "新目标")
+        XCTAssertEqual(store.currentThreadRelay?.sharedGoal, "新目标")
+        let resume = try await control(.button, label: "继续目标")
+        _ = resume.accessibilityPerformPress?()
+        for _ in 0..<150 where store.currentThreadRelay?.status != .done {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let completed = try XCTUnwrap(store.currentThreadRelay)
+        XCTAssertEqual(completed.status, .done)
+        XCTAssertEqual(completed.currentRound, 2)
+        await store.changeGoal(completed, objective: nil)
+        XCTAssertNil(store.currentThreadRelay?.sharedGoal)
+        XCTAssertTrue(store.currentMessages.contains { $0.content.contains("验收有依据") })
+    }
+
     func testNaturalWorkflowPreviewAndSend() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

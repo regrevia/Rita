@@ -2317,6 +2317,22 @@ final class AppStore {
         text.range(of: #"^(?:请|麻烦|告诉我)?(?:你们|大家|全体|所有人|各位)?(?:请|都|各自|分别|每人|依次|来)*(?:报(?:个)?数|报到|签到|报一下(?:模型|名字)|(?:是|用的(?:是)?)(?:啥|什么)模型)"#, options: .regularExpression) != nil
     }
 
+    private func nameNewThread(_ threadID: String, from trimmed: String) {
+        guard let thread = threads.first(where: { $0.id == threadID }) else { return }
+        if !trimmed.isEmpty,
+           (thread.title == "新会话" || thread.title == "New Chat") {
+            let firstLine = trimmed
+                .components(separatedBy: .newlines)
+                .first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !firstLine.isEmpty {
+                let autoTitle = firstLine.count > 26 ? String(firstLine.prefix(26)) + "…" : firstLine
+                Task { await self.renameThread(id: threadID, newTitle: autoTitle) }
+            }
+        }
+
+    }
+
     private func startParallel(_ userMsg: PrototypeMessage, targets: [(EngineID, String?)], readOnly: Bool,
                                required: Bool, needsGitContext: Bool, workingDir: String?, replyToID: String?,
                                threadID: String, core: RitaRuntimeCore) async -> Bool {
@@ -2349,9 +2365,12 @@ final class AppStore {
         catch { errorByThread[threadID] = L10n.pick("无法保存会话，请重试", "Could not save the conversation. Try again."); return false }
         messagesByThread[threadID, default: []].append(userMsg)
         errorByThread.removeValue(forKey: threadID)
+        nameNewThread(threadID, from: userMsg.content)
         for eng in targetEngines { markTyping(eng, in: threadID) }
 
         startStream(threadID) {
+            let brief = readOnly && ProjectBrief.requested(userMsg.content)
+                ? await Task.detached { ProjectBrief.snapshot(workingDir) }.value : ""
             let gitTruth = needsGitContext ? await Task.detached {
                 workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
             }.value : nil
@@ -2361,7 +2380,7 @@ final class AppStore {
                     group.addTask {
                         await self.runParallelMentionedResponse(
                             workItem: item, readOnly: readOnly, required: required,
-                            rawPrompt: taskPrompt,
+                            rawPrompt: brief + taskPrompt,
                             priorMessages: histories[item.engine] ?? [],
                             gitTruth: gitTruth,
                             workingDirectory: workingDir,
@@ -2601,7 +2620,7 @@ final class AppStore {
         }
 
         let continuing = currentThreadRelay?.canResume == true && pluginCommand == nil &&
-            (rawTrimmed.hasPrefix("继续") || rawTrimmed.hasPrefix("重试") ||
+            (currentThreadRelay?.sharedGoal != nil || rawTrimmed.hasPrefix("继续") || rawTrimmed.hasPrefix("重试") ||
              ["continue", "resume", "retry"].contains(String(rawTrimmed.prefix(while: { $0.isLetter })).lowercased()))
         let route = collaborationRoute(rawTrimmed, in: threadID)
         let relayPlan = route.plan
@@ -2796,19 +2815,6 @@ final class AppStore {
         let trimmed = userMsg.content
         let targetName = selectedBot?.name ?? roomName(selectedEngine, in: threadID)
         let participantKey = selectedBot.map { "api:\($0.id)" } ?? "engine:\(selectedEngine.rawValue)"
-        // Auto-title blank "新会话" / "New Chat" threads from the first user message
-        if !trimmed.isEmpty,
-           (thread.title == "新会话" || thread.title == "New Chat") {
-            let firstLine = trimmed
-                .components(separatedBy: .newlines)
-                .first?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !firstLine.isEmpty {
-                let autoTitle = firstLine.count > 26 ? String(firstLine.prefix(26)) + "…" : firstLine
-                Task { await self.renameThread(id: threadID, newTitle: autoTitle) }
-            }
-        }
-
         let record = MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: trimmed,
                                    replyToID: replyToID, attachmentPaths: userMsg.attachments.map(\.path))
         let runID = UUID().uuidString
@@ -2827,6 +2833,7 @@ final class AppStore {
         errorByThread.removeValue(forKey: threadID)
         messagesByThread[threadID, default: []].append(userMsg)
 
+        nameNewThread(threadID, from: trimmed)
         let assistantMsgID = UUID().uuidString
         let placeholder = PrototypeMessage(
             id: assistantMsgID,
@@ -3255,6 +3262,31 @@ final class AppStore {
         return streams[id] != nil
     }
 
+    func startGoal(_ objective: String, cycles: Int, allowEdits: Bool) async {
+        guard let id = selectedThreadID, let core = runtimeCore, !objective.isEmpty,
+              !isSending, !canQueue, currentThreadRelay?.status != .running, currentThreadRelay?.canResume != true,
+              preparingTurns.insert(id).inserted else { return }
+        defer { preparingTurns.remove(id) }
+        let members = orderedOnlineEngines(in: id)
+        let plan = RelayIntentPlan.sharedGoal(objective, engines: members, cycles: cycles, allowEdits: allowEdits)
+        guard members.count >= 2, discussionMembers(plan).count == members.count else {
+            errorByThread[id] = "目标需要至少两位在线成员，且所有参与者需支持隔离执行。"
+            return
+        }
+        await runNaturalLanguageRelay(plan: plan, rawPrompt: objective, threadID: id, core: core, external: true)
+    }
+
+    func changeGoal(_ run: RelayRunRecord, objective: String?) async {
+        let id = run.threadID
+        guard let core = runtimeCore, currentThreadRelay?.id == run.id, preparingTurns.insert(id).inserted else { return }
+        defer { preparingTurns.remove(id) }
+        if currentThreadRelay?.status == .running { await pauseCurrentRelay() }
+        guard let latest = activeRelayByThread[id], latest.id == run.id else { return }
+        do {
+            activeRelayByThread[id] = try await core.relayCoordinator.changeGoal(latest, objective: objective)
+        } catch { errorByThread[id] = error.localizedDescription }
+    }
+
     private func runNaturalLanguageRelay(
         plan: RelayIntentPlan,
         rawPrompt: String,
@@ -3290,6 +3322,7 @@ final class AppStore {
                 plan: plan,
                 createIsolatedWorktree: needsWorktree
             )
+            nameNewThread(threadID, from: rawPrompt)
             activeRelayByThread[threadID] = relay
             executeRelayLoop(initialRun: relay, threadID: threadID, core: core)
         } catch {
@@ -3440,17 +3473,23 @@ final class AppStore {
                 }
 
                 let discussion = currentRun.isDiscussion
-                let isolated = discussion || participant.isolatedReply == true
+                let goal = currentRun.sharedGoal
+                let isolated = discussion || participant.isolatedReply == true || (goal != nil && participant.isReadOnlyReviewer)
+                let root = self.projects.first { $0.id == currentRun.projectID }?.rootPath
+                let evidenceDir = currentRun.worktreePath ?? root
+                let brief = isolated && goal != nil ? await Task.detached { ProjectBrief.snapshot(evidenceDir) }.value : ""
                 let workDir = isolated ? nil : currentRun.worktreePath ?? self.projects.first { $0.id == currentRun.projectID }?.rootPath
-                let gitDiff = isolated ? nil : await Task.detached {
-                    workDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
+                let evidence = goal != nil && isolated ? currentRun.worktreePath : workDir
+                let gitDiff = await Task.detached {
+                    evidence.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
                 }.value
                 // Share only public replies from this execution, never unrelated room history.
+                let handoffCount = goal == nil ? 2 : currentRun.participants.count
                 let priorMsgs = discussion ? "" : (self.messagesByThread[threadID] ?? []).suffix(8).filter {
                     $0.role == .assistant && $0.errorText == nil && !$0.content.isEmpty && $0.timestamp >= currentRun.createdAt
-                }.suffix(2).map { "\($0.authorName): \($0.content.prefix(1800))" }.joined(separator: "\n")
+                }.suffix(handoffCount).map { "\($0.authorName): \($0.content.prefix(1800))" }.joined(separator: "\n")
 
-                let relayPrompt = self.roomInstruction(engineID, in: threadID) + RelayLifecycle.buildRelayPromptHarness(
+                let relayPrompt = self.roomInstruction(engineID, in: threadID) + brief + RelayLifecycle.buildRelayPromptHarness(
                     run: currentRun,
                     participant: participant,
                     deltaContext: priorMsgs,
@@ -3469,6 +3508,11 @@ final class AppStore {
                         messageID: placeholderID,
                         model: roundModel, nextSpeaker: nextSpeaker
                     ) { _, _, progress in
+                        if goal != nil && !isolated {
+                            guard let workDir, let root, RelayCoordinator.isGoalWorktree(workDir, repo: root) else {
+                                throw NSError(domain: "RitaRelay", code: 409, userInfo: [NSLocalizedDescriptionKey: "目标工作树已失效"])
+                            }
+                        }
                         let scratch = isolated ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
                         if let scratch { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false) }
                         defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }

@@ -47,6 +47,8 @@ struct ConversationView: View {
     @State private var editingMember: EngineID?
     @State private var showInvitePopover = false
     @State private var showTokenPie = false
+    @State private var showAdd = false
+    @State private var showGoal = false
     @State private var showModels = false
     @State private var decisionReply = ""
     @State private var savingMembers = false
@@ -175,16 +177,17 @@ struct ConversationView: View {
                         }
 
                         Color.clear
-                            .frame(height: 168)
+                            .frame(height: store.currentThreadRelay?.sharedGoal == nil ? 168 : 212)
                             .id("bottom-anchor")
                     }
                     .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth, alignment: .leading)
                     .padding(.horizontal, 32)
-                    .padding(.top, 20)
+                    .padding(.top, store.runningMemberIDs.isEmpty ? 20 : 20 + 34 * scale)
                     .frame(maxWidth: .infinity)
                 }
                 .clipped()
                 .defaultScrollAnchor(.bottom)
+                .defaultScrollAnchor(.top, for: .alignment)
                 .ritaSoftScrollEdge()
                 .task(id: store.searchTargetID) {
                     guard let id = store.searchTargetID,
@@ -256,6 +259,9 @@ struct ConversationView: View {
                     mentionSuggestionBar(query: query.lowercased())
                 }
 
+                if let run = store.currentThreadRelay, run.sharedGoal != nil {
+                    SharedGoalBar(store: store, run: run) { showGoal = true }.id(run.id)
+                }
                 floatingComposer
             }
             .frame(maxWidth: RitaTokens.Layout.composerMaxWidth)
@@ -271,6 +277,14 @@ struct ConversationView: View {
             }
         }
         .environment(store)
+        .sheet(isPresented: $showGoal) {
+            if let id = groupThreadID {
+                let run = store.currentThreadRelay
+                SharedGoalEditor(store: store, threadID: id,
+                                 run: run?.sharedGoal != nil && (run?.canResume == true || run?.status == .running) ? run : nil,
+                                 objective: run?.sharedGoal ?? "")
+            }
+        }
         .onDrop(of: pendingQuestion != nil ? [] : (groupThreadID == nil ? [UTType.fileURL] : [.fileURL, .json]),
                 isTargeted: $feedback.targeted, perform: receiveDrop)
         .onDisappear { dropFeedback.targeted = false }
@@ -774,18 +788,35 @@ struct ConversationView: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    // Attach file / image button
-                    Button {
-                        pickAttachments()
-                    } label: {
-                        Image(systemName: "paperclip")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                    Button { showAdd.toggle() } label: {
+                        Image(systemName: "plus")
+                            .font(.body.weight(.medium))
                             .frame(width: 26, height: 24)
                     }
                     .buttonStyle(.plain)
                     .ritaGlassCapsule(interactive: true)
-                    .help(L10n.t("composer.attach"))
+                    .accessibilityLabel("添加")
+                    .help("添加")
+                    .background {
+                        Button("文件和文件夹", action: pickAttachments)
+                            .keyboardShortcut("u", modifiers: .command).frame(width: 0, height: 0).opacity(0)
+                    }
+                    .popover(isPresented: $showAdd, arrowEdge: .bottom) {
+                        RitaMenuList(width: 266 * scale) {
+                            RitaMenuRow(title: "文件和文件夹") {
+                                showAdd = false
+                                DispatchQueue.main.async { pickAttachments() }
+                            } leading: { Image(systemName: "paperclip") }
+                              trailing: { Text("⌘U").font(.caption).foregroundStyle(.secondary) }
+                            if groupThreadID != nil {
+                                RitaMenuRow(title: "目标") {
+                                    showAdd = false
+                                    DispatchQueue.main.async { showGoal = true }
+                                } leading: { Image(systemName: "target") }
+                                  trailing: { Text("设置要持续追求的目标").font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }
+                    }
                     // Quick @Mention button (replaces legacy single-chat Agent dropdown)
                     Button {
                         if store.mentionQuery == nil {
@@ -864,12 +895,14 @@ struct ConversationView: View {
 
     private func pickAttachments() {
         let panel = NSOpenPanel()
-        panel.title = L10n.pick("选择图片或文件", "Choose Images or Files")
+        panel.title = L10n.pick("文件和文件夹", "Files and Folders")
         panel.prompt = L10n.pick("添加附件", "Add Attachments")
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        if panel.runModal() == .OK {
+        let threadID = store.selectedThreadID
+        panel.begin { response in
+            guard response == .OK, threadID == store.selectedThreadID else { return }
             for url in panel.urls {
                 store.attachFile(path: url.path)
             }

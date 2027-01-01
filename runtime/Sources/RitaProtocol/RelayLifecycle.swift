@@ -350,6 +350,14 @@ public enum RelayLifecycle {
         guard let index = run.participants.firstIndex(where: { $0.participantKey == run.activeParticipantKey }) else {
             return .waitForUser(question: "找不到当前成员，请确认分工。", stopReason: .engineError)
         }
+        if run.sharedGoal != nil {
+            guard hasOutput else { return .waitForUser(question: "缺少交付或验收依据，请补充后继续。", stopReason: .engineError) }
+            let next = (index + 1) % run.participants.count
+            if next == 0 && signal == .done { return .complete(stopReason: .done) }
+            guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
+            let member = run.participants[next]
+            return .dispatch(participantKey: member.participantKey, nextRound: run.currentRound + 1, handoffReason: member.role)
+        }
         if let workflow = RoundWorkflow(run.participants) {
             guard hasOutput else { return .waitForUser(question: "本轮没有交付内容", stopReason: .engineError) }
             let next = run.currentRound + 1
@@ -451,6 +459,20 @@ public enum RelayLifecycle {
         gitDiffStat: String?
     ) -> String {
         let language = "Rita 群聊成员 \(participant.displayName)。沿用用户语言。"
+        if let objective = run.sharedGoal {
+            let assignment = participant.isReadOnlyReviewer
+                ? "逐项核对验收条件并列出证据。只有全部满足才在末行单独写 [DONE]，否则说明缺口和下一步。"
+                : "继续推进尚未完成的部分，给出成果、验证证据和下一步，交给下一位。不可宣布完成。"
+            return """
+            \(language)群共享目标：\(objective)
+            第 \(run.currentRound) 步，共最多 \(run.maxRounds) 步。\(assignment)
+            \(participant.allowsEdits == true ? "仅在当前独立工作树修改并验证。" : "只读，依据所给材料核实，不可声称运行过未执行的检查。")
+            用户补充：\(run.participants.first?.revisions?.joined(separator: "\n") ?? "")
+            公开交接：\(deltaContext.suffix(6000))
+            \(gitDiffStat ?? "")
+            遇阻需用户输入时末行单独写 [NEEDS_USER: 具体问题]。
+            """
+        }
         if let flow = RoundWorkflow(run.participants) {
             let phase = run.currentRound <= flow.discussions
                 ? "只读讨论，回应上轮观点，给出可执行建议。"

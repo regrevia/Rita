@@ -118,6 +118,12 @@ public actor RelayCoordinator {
             try await store.setThreadWorktreePath(threadID: threadID, worktreePath: info.path)
         }
 
+        if plan.participants.first?.sharedGoal != nil && plan.participants.contains(where: { $0.allowsEdits == true }) {
+            guard let pinnedWorktree, let repoPath,
+                  Self.isGoalWorktree(pinnedWorktree, repo: repoPath) else {
+                throw NSError(domain: "RitaRelay", code: 422, userInfo: [NSLocalizedDescriptionKey: "无法建立独立工作树，请使用 Git 项目或只读目标。"])
+            }
+        }
         let initialHash = pinnedWorktree.map { worktreeManager.computeProgressHash(in: $0) }
         let now = Date()
         let run = RelayRunRecord(
@@ -399,7 +405,7 @@ public actor RelayCoordinator {
                 fresh.status = stopReason == .done ? .done : .aborted
                 fresh.stopReason = stopReason
                 // Lazy cleanup: if worktree has zero changes (pure discussion), clean it quietly
-                if !fresh.isDiscussion, fresh.status == .done, let wt = fresh.worktreePath,
+                if fresh.sharedGoal == nil, !fresh.isDiscussion, fresh.status == .done, let wt = fresh.worktreePath,
                    worktreeManager.isWorkingTreeClean(in: wt),
                    let project = try? await store.listProjects().first(where: { $0.id == fresh.projectID }) {
                     try? worktreeManager.removeWorktree(repoPath: project.rootPath, worktreePath: wt, force: true)
@@ -409,7 +415,8 @@ public actor RelayCoordinator {
                 }
                 try await store.updateRelayRun(fresh)
                 if !fresh.isOpenFloor {
-                    let doneNotice = Self.humanReadableStopNotice(stopReason: stopReason, rounds: fresh.currentRound, maxRounds: fresh.maxRounds)
+                    let size = fresh.sharedGoal == nil ? 1 : max(1, fresh.participants.count)
+                    let doneNotice = Self.humanReadableStopNotice(stopReason: stopReason, rounds: fresh.currentRound / size, maxRounds: fresh.maxRounds / size)
                     _ = try? await store.insertMessage(MessageRecord(threadID: threadID, role: .system, content: doneNotice))
                 }
                 await self.publishRelayEvent(fresh)
@@ -479,6 +486,34 @@ public actor RelayCoordinator {
         interruptedTask?.cancel()
         await publishRelayEvent(paused)
         return paused
+    }
+
+    public static func isGoalWorktree(_ path: String, repo: String) -> Bool {
+        let dir = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        var directory: ObjCBool = false
+        return dir != URL(fileURLWithPath: repo).resolvingSymlinksInPath()
+            && FileManager.default.fileExists(atPath: dir.appendingPathComponent(".git").path, isDirectory: &directory)
+            && !directory.boolValue
+    }
+
+    public func changeGoal(_ original: RelayRunRecord, objective: String?) async throws -> RelayRunRecord {
+        try await turnSerializer.withLock(key: "relay:\(original.id)") { [store] in
+            guard var run = try await store.getLatestRelayRun(threadID: original.threadID),
+                  run.id == original.id, run.generation == original.generation, run.sharedGoal != nil,
+                  run.status != .running, objective == nil || (run.canResume && objective?.isEmpty == false) else {
+                throw NSError(domain: "RitaRelay", code: 409, userInfo: [NSLocalizedDescriptionKey: "目标状态已变化，请刷新后重试。"])
+            }
+            run.participants[0].sharedGoal = objective
+            if objective == nil {
+                run.status = .aborted
+                run.stopReason = .humanInterrupt
+                run.lastHandoffReason = nil
+            }
+            run.generation += 1
+            run.updatedAt = Date()
+            try await store.updateRelayRun(run)
+            return run
+        }
     }
 
     /// P0-3 / R15: Resumes a waiting relay after human chime-in without consuming `maxRounds`,
