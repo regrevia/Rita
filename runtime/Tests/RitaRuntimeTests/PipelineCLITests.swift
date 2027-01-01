@@ -579,6 +579,49 @@ final class PipelineCLITests: XCTestCase {
         XCTAssertTrue((min(2, ceiling)...ceiling).contains(peak), "Peak \(peak), ceiling \(ceiling)")
     }
 
+    func testPanelDisableStopsRunningProcessAndSurvivesRestart() async throws {
+        let dir = try makeTempDir()
+        let folder = try PluginInstaller.createProjectPlugin(id: "slow", projectRoot: dir.path)
+        let pidFile = folder.appendingPathComponent("pid")
+        try """
+        import os, signal, subprocess, sys, time
+        sys.stdin.read()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        child = subprocess.Popen(['/bin/sleep', '8'])
+        with open('pid', 'w') as f:
+            f.write(str(os.getpid()) + ' ' + str(child.pid))
+        time.sleep(8)
+        """.write(to: folder.appendingPathComponent("run.py"), atomically: true, encoding: .utf8)
+        let path = dir.appendingPathComponent("test.db").path
+        let host = PluginHost(store: try SQLiteStore(path: path), homeDirectory: dir.path)
+        _ = await host.discover(projectRoot: dir.path)
+        let plugin = try await host.setPluginEnabled(id: "slow", enabled: true)
+        let pending = Task { try await host.previewPanel(plugin, panelID: nil, projectRoot: dir.path) }
+        for _ in 0..<200 {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8), text.split(separator: " ").count == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let pids = try String(contentsOf: pidFile, encoding: .utf8).split(separator: " ").compactMap { Int32($0) }
+        XCTAssertEqual(pids.count, 2)
+        let start = ContinuousClock.now
+        _ = try await host.setPluginEnabled(id: plugin.id, enabled: false)
+        do {
+            _ = try await pending.value
+            XCTFail("Disabled panel returned stale output")
+        } catch is CancellationError {}
+        XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        for pid in pids {
+            for _ in 0..<50 where kill(pid, 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+            let result = kill(pid, 0)
+            let code = errno
+            XCTAssertEqual(result, -1)
+            XCTAssertEqual(code, ESRCH)
+        }
+        let restarted = PluginHost(store: try SQLiteStore(path: path), homeDirectory: dir.path)
+        let plugins = await restarted.discover(projectRoot: dir.path)
+        XCTAssertEqual(plugins.first { $0.id == plugin.id }?.enabled, false)
+    }
+
     func testPanelReadsShareOnlyConcurrentIdenticalRequests() async throws {
         let dir = try makeTempDir()
         let folder = try PluginInstaller.createProjectPlugin(id: "counter", projectRoot: dir.path)

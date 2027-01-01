@@ -634,11 +634,15 @@ struct PluginMainCanvasView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .task(id: "\(pluginID):\(panelID)") {
+        .task(id: "\(pluginID):\(panelID):\(store.pluginRevision)") {
+            descriptor = nil
+            errorMessage = nil
             do {
-                descriptor = try await store.renderPluginPanel(pluginID: pluginID, panelID: panelID)
-                errorMessage = nil
+                let result = try await store.renderPluginPanel(pluginID: pluginID, panelID: panelID)
+                try Task.checkCancellation()
+                descriptor = result
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
         }

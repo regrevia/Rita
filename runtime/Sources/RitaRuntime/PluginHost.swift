@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Synchronization
 import RitaProtocol
 
 public enum PluginHostError: Error, LocalizedError, Sendable, Equatable {
@@ -55,9 +56,12 @@ public actor PluginHost {
     }
 
     private var discoveryGeneration = 0
-    private var revisions: [String: UUID] = [:]
+    private final class Revision: Sendable {
+        let invalidated = Mutex(false)
+    }
+    private var revisions: [String: Revision] = [:]
     private struct PanelRead: Hashable {
-        let revision: UUID
+        let revision: ObjectIdentifier
         let discovery: Int
         let panel: String
         let root: String?
@@ -65,7 +69,8 @@ public actor PluginHost {
     private var panelReads: [PanelRead: Task<UIElementDescriptor, Error>] = [:]
 
     private func invalidate(_ id: String) {
-        revisions[id] = UUID()
+        revisions[id]?.invalidated.withLock { $0 = true }
+        revisions[id] = Revision()
         consecutiveFailures[id] = nil
         quarantineUntil[id] = nil
     }
@@ -115,9 +120,8 @@ public actor PluginHost {
         guard generation == discoveryGeneration else { return listPlugins() }
         for (id, plugin) in discovered where plugin != pluginsByID[id] { invalidate(id) }
         for id in pluginsByID.keys where discovered[id] == nil {
+            invalidate(id)
             revisions[id] = nil
-            consecutiveFailures[id] = nil
-            quarantineUntil[id] = nil
         }
         self.pluginsByID = discovered
         return listPlugins()
@@ -300,16 +304,16 @@ public actor PluginHost {
                 entrypointPath: entryPath,
                 workingDirectory: plugin.directoryPath,
                 stdinData: payloadWithNewline,
-                panelResponse: method == "ui/renderPanel",
+                panelRevision: method == "ui/renderPanel" ? revision : nil,
                 verifyResponse: plugin.manifest.tools.contains { $0.pipelineVerifier == true && method == "tool/" + $0.name },
                 timeoutSeconds: timeoutSeconds
             )
-            guard revisions[pluginID] == revision else { throw CancellationError() }
+            guard revisions[pluginID] === revision else { throw CancellationError() }
             consecutiveFailures[pluginID] = 0
             quarantineUntil.removeValue(forKey: pluginID)
             return value
         } catch {
-            guard revisions[pluginID] == revision else { throw CancellationError() }
+            guard revisions[pluginID] === revision else { throw CancellationError() }
             let next = (consecutiveFailures[pluginID] ?? 0) + 1
             consecutiveFailures[pluginID] = next
             if next >= Self.maxConsecutiveFailures {
@@ -378,7 +382,7 @@ public actor PluginHost {
         try Task.checkCancellation()
         guard let revision = revisions[pluginID] else { throw PluginHostError.pluginNotFound(pluginID) }
         // An explicit refresh can follow an entrypoint edit with an unchanged manifest.
-        let key = PanelRead(revision: revision, discovery: discoveryGeneration, panel: panelID, root: projectRoot)
+        let key = PanelRead(revision: ObjectIdentifier(revision), discovery: discoveryGeneration, panel: panelID, root: projectRoot)
         // Only overlapping renders share work. A later refresh must re-read live data.
         let task: Task<UIElementDescriptor, Error>
         if let pending = panelReads[key] {
@@ -386,7 +390,7 @@ public actor PluginHost {
         } else {
             task = Task {
                 defer { panelReads[key] = nil }
-                guard revisions[pluginID] == revision else { throw CancellationError() }
+                guard revisions[pluginID] === revision else { throw CancellationError() }
                 let params: JSONValue = .object([
                     "panel_id": .string(panelID),
                     "project_root": projectRoot.map(JSONValue.string) ?? .null
@@ -399,7 +403,7 @@ public actor PluginHost {
         }
         let panel = try await task.value
         try Task.checkCancellation()
-        guard revisions[pluginID] == revision else { throw CancellationError() }
+        guard revisions[pluginID] === revision else { throw CancellationError() }
         return panel
     }
 
@@ -410,12 +414,13 @@ public actor PluginHost {
         entrypointPath: String,
         workingDirectory: String,
         stdinData: Data,
-        panelResponse: Bool,
+        panelRevision: Revision?,
         verifyResponse: Bool,
         timeoutSeconds: TimeInterval
     ) async throws -> JSONValue {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async { [homeDirectory] in
+                let panelResponse = panelRevision != nil
                 let process = Process()
                 if entrypointPath.hasSuffix(".py") {
                     process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -451,11 +456,29 @@ public actor PluginHost {
                 process.standardOutput = outPipe
                 process.standardError = errPipe
 
+                guard panelRevision?.invalidated.withLock({ $0 }) != true else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 do {
                     try process.run()
                 } catch {
                     continuation.resume(throwing: PluginHostError.rpcFailed(error.localizedDescription))
                     return
+                }
+
+                // Signal a group only when Foundation created a dedicated group for this child.
+                let pid = process.processIdentifier
+                let ownsGroup = pid > 1 && getpgid(pid) == pid && pid != getpgrp()
+                func stopProcess() {
+                    if ownsGroup { _ = killpg(pid, SIGTERM) }
+                    else if process.isRunning { process.terminate() }
+                    let grace = Date().addingTimeInterval(0.2)
+                    while Date() < grace && (process.isRunning || (ownsGroup && killpg(pid, 0) == 0)) {
+                        Thread.sleep(forTimeInterval: 0.01)
+                    }
+                    if ownsGroup { _ = killpg(pid, SIGKILL) }
+                    else if process.isRunning { _ = kill(pid, SIGKILL) }
                 }
 
                 // Drain stdout and stderr concurrently BEFORE waiting for exit to prevent 64KB pipe buffer deadlock
@@ -494,18 +517,20 @@ public actor PluginHost {
                 try? inPipe.fileHandleForWriting.close()
 
                 let deadline = Date().addingTimeInterval(timeoutSeconds)
-                while process.isRunning && Date() < deadline {
+                while process.isRunning && Date() < deadline && panelRevision?.invalidated.withLock({ $0 }) != true {
                     Thread.sleep(forTimeInterval: 0.02)
                 }
 
-                if process.isRunning {
-                    process.terminate()
-                    _ = ioGroup.wait(timeout: .now() + 0.5)
-                    continuation.resume(throwing: PluginHostError.timedOut(pluginID))
-                    return
+                // Descendants may retain the pipes even after the entrypoint exits.
+                let drainDeadline = Date().addingTimeInterval(2)
+                while !process.isRunning && Date() < drainDeadline &&
+                      panelRevision?.invalidated.withLock({ $0 }) != true {
+                    if ioGroup.wait(timeout: .now() + 0.02) == .success { break }
                 }
-
-                guard ioGroup.wait(timeout: .now() + 2.0) == .success else {
+                if process.isRunning || panelRevision?.invalidated.withLock({ $0 }) == true ||
+                    ioGroup.wait(timeout: .now()) != .success {
+                    stopProcess()
+                    _ = ioGroup.wait(timeout: .now() + 0.5)
                     continuation.resume(throwing: PluginHostError.timedOut(pluginID))
                     return
                 }

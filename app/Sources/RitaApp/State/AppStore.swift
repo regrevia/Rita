@@ -2468,7 +2468,7 @@ final class AppStore {
                     let instruction = """
                     群内点名，独立并行工作，你是第\(index+1)位，共\(targets.count)位。按明确分工执行，未分工时按序号分担不同子任务。每人都要在群内回复实际结果、证据和未完成项，不等待他人。
                     \(isolated ? "只在当前独立工作树完成自己的改动，回报路径和验证结果。" : "")
-                    不合并、不推送、不发版，统一收尾由负责人另行执行。
+                    本次仅回报自己的工作，不代他人发言，不做临时汇总，不合并、不推送、不发版。即使你是负责人，也会在所有成员结束后另行收到收尾任务。
                     """
                     group.addTask {
                         let ok = await self.runParallelMentionedResponse(
