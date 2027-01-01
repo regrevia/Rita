@@ -23,16 +23,17 @@ async function run() {
   if (action === 'context') {
     const view = await import(pathToFileURL(path.join(source, 'view.js')));
     const cards = [];
+    const explicit = /记忆|回忆|memory/i.test(text);
     for (const [scope, layer] of Object.entries(layers)) {
       if (!enabled(layer)) continue;
       const entries = db.loadIndex(layer, {readOnly:true}).entries.filter(e => !db.isExperimentalRecord(e) && !e.learning && e.kind !== 'credential_hint');
       const matches = view.recallRank(entries, text, {limit:1, context:{projectRoot:root}});
-      for (const {record} of matches) cards.push({scope,title:record.title,summary:record.summary});
+      for (const {record} of matches) cards.push({scope,title:record.title,summary:explicit && record.body && Buffer.byteLength(record.body) <= 3600 && !db.detectSecret(record.body) ? record.body : record.summary});
     }
     let result = '';
     for (const card of cards.slice(0,3)) {
       const line = JSON.stringify([card.scope, card.title, card.summary]) + '\n';
-      if (!db.detectSecret(line) && Buffer.byteLength(result + line) <= 1200) result += line;
+      if (!db.detectSecret(line) && Buffer.byteLength(result + line) <= (explicit ? 12288 : 1200)) result += line;
     }
     return result;
   }

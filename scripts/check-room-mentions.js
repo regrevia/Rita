@@ -12,7 +12,7 @@ const parse = require('node:vm').runInNewContext(
   source.slice(source.indexOf('const ENGINE_ORDER ='), source.indexOf('function renderRoomParticipants(')) +
   '\nparseMentionedTargets', { state });
 const ids = text => Array.from(parse(text), t => t.engine_id);
-assert.deepEqual(ids('联系 a@example.com'), []);
+assert.deepEqual(ids('联系 a@example.com'), ['claude']);
 assert.deepEqual(ids('你是啥模型@DeepSeek Harness @Claude @DSH'), ['dsh', 'claude']);
 assert.equal(parse('@DSH')[0].model, 'chosen');
 assert.deepEqual(ids('@所有人 请报数'), ['claude', 'dsh']);
@@ -21,6 +21,8 @@ assert.throws(() => parse('@DSH @Codex'));
 assert.throws(() => parse('@未知'));
 state.engines.push({ id: 'codex', status: 'ready' });
 assert.deepEqual(ids('@GPT @ChatGPT @Codex'), ['codex']);
+state.workspace.thread_participants.room = ['antigravity', 'dsh', 'codex'];
+assert.deepEqual(ids('按记忆发版'), ['dsh']);
 state.workspace.threads[0].worktree_path = '__direct_bot__';
 assert.deepEqual(ids('@all'), []);
 state.workspace.threads[0].worktree_path = null;

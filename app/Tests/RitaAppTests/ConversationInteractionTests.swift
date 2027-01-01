@@ -266,7 +266,7 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual((view.string as NSString).substring(with: view.selectedRange()), "标题\n第一段 重点\n第二段内容")
     }
 
-    func testFreeSpeechAndOffice() async throws {
+    func testFirstOnlineAndExplicitGroupRepliesAndOffice() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -285,7 +285,7 @@ final class ConversationInteractionTests: XCTestCase {
           received) echo '{"type":"item.completed","item":{"type":"agent_message","text":"received"}}'
                          echo '{"type":"result","result":"received"}';;
           *"只返回 ID"* ) exit 1;;
-          *"群内点名"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'
+          *"群内点名"*|*"@所有人 都报数"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'
                          echo '{"type":"result","result":"second"}';;
           *"两种观点"*) sleep 1
                          echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'
@@ -315,13 +315,29 @@ final class ConversationInteractionTests: XCTestCase {
         store.engines = [EngineID.codex, .claude].map {
             EngineRecord(id: $0, displayName: $0.displayName, status: .ready, executablePath: url.path)
         }
+        let assignment = "上面说的性能问题 你们也每个人领取一两个任务 完成优化吧"
+        let plan = try XCTUnwrap(store.collaborationRoute(assignment, in: thread.id).plan)
+        XCTAssertEqual(plan.participants.compactMap(\.engineID), [.codex, .claude])
+        var failed = try await core.relayCoordinator.beginRelay(threadID: thread.id, projectID: project.id,
+            repoPath: nil, plan: plan, createIsolatedWorktree: false)
+        failed.status = .waitingUser
+        failed.stopReason = .engineError
+        failed.participants[0].revisions = [assignment]
+        try await core.store.updateRelayRun(failed)
+        store.activeRelayByThread[thread.id] = failed
+        store.messagesByThread[thread.id] = [PrototypeMessage(role: .user, authorName: "You", content: assignment)]
+        XCTAssertEqual(store.recoverableAssignment, assignment)
+        XCTAssertTrue(store.resumesRelay("继续"))
+        XCTAssertFalse(store.resumesRelay(assignment))
+        store.messagesByThread[thread.id] = []
         store.composerText = "帮我看看这份设计有哪些不足"
         await store.sendMessage()
         for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
-        XCTAssertEqual(store.currentMessages.last?.engineID, .claude)
+        XCTAssertEqual(store.currentMessages.last?.engineID, .codex)
+        XCTAssertEqual(store.currentThreadRelay?.status, .aborted)
         XCTAssertEqual(store.currentMessages.count, 2)
         let runs = try await core.listRuns(threadID: thread.id)
-        XCTAssertEqual(runs.count, 2)
+        XCTAssertEqual(runs.count, 1)
         XCTAssertTrue(runs.allSatisfy { $0.status == .completed })
         store.composerText = "@Unknown hello"
         await store.sendMessage()
@@ -341,18 +357,18 @@ final class ConversationInteractionTests: XCTestCase {
         _ = queue.accessibilityPerformPress?()
         for _ in 0..<30 where store.queuedPreview == nil { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(store.queuedPreview, "告诉我你们是啥模型")
-        for prompt in ["discard", "你们都报数"] {
+        for prompt in ["discard", "@所有人 都报数"] {
             store.composerText = prompt
             await store.sendMessage()
         }
         store.cancelNextTurn(at: 1)
-        XCTAssertEqual(store.queuedPreviews, ["告诉我你们是啥模型", "你们都报数"])
+        XCTAssertEqual(store.queuedPreviews, ["告诉我你们是啥模型", "@所有人 都报数"])
         for _ in 0..<200 where store.isStreaming || store.isSending || store.queuedPreview != nil {
             try await Task.sleep(for: .milliseconds(30))
         }
         let allRuns = try await core.listRuns(threadID: thread.id)
-        XCTAssertEqual(allRuns.count, 8)
-        XCTAssertEqual(store.currentMessages.filter { $0.role == .user }.suffix(2).map(\.content), ["告诉我你们是啥模型", "你们都报数"])
+        XCTAssertEqual(allRuns.count, 5)
+        XCTAssertEqual(store.currentMessages.filter { $0.role == .user }.suffix(2).map(\.content), ["告诉我你们是啥模型", "@所有人 都报数"])
         let parallel = store.currentMessages.suffix(2)
         XCTAssertEqual(Set(parallel.compactMap(\.engineID)), [.claude, .codex])
         XCTAssertEqual(Set(parallel.map(\.content)), ["first", "second"])
@@ -361,7 +377,7 @@ final class ConversationInteractionTests: XCTestCase {
             store.composerText = question
             await store.sendMessage()
             for _ in 0..<150 where store.isStreaming || store.isSending { try await Task.sleep(for: .milliseconds(30)) }
-            XCTAssertEqual(store.currentMessages.suffix(2).map(\.content), [reply, reply])
+            XCTAssertEqual(store.currentMessages.last?.content, reply)
             try FileManager.default.removeItem(at: root.appendingPathComponent(file))
         }
         let roster = try await control(.button, label: L10n.pick("群聊成员", "Group Members"))

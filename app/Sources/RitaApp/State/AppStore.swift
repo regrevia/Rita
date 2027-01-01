@@ -1611,7 +1611,7 @@ final class AppStore {
                 ),
                 members: EngineID.allCases
             )
-            threadParticipants[created.id] = EngineID.allCases.map(\.rawValue).sorted()
+            threadParticipants[created.id] = EngineID.allCases.map(\.rawValue)
             selectedProjectID = targetProjectID
             collapsedProjectIDs.remove(targetProjectID)
             threads.insert(created, at: 0)
@@ -1727,7 +1727,8 @@ final class AppStore {
         let order: [EngineID] = [.claude, .antigravity, .dsh, .codex, .workbuddy]
         // Only legacy rooms without an explicit roster infer members from history.
         if let saved = threadParticipants[threadID] {
-            let members = order.filter { saved.contains($0.rawValue) }
+            var seen = Set<EngineID>()
+            let members = saved.compactMap(EngineID.init(rawValue:)).filter { seen.insert($0).inserted }
             if !members.isEmpty { return members }
         }
         var set = Set<EngineID>()
@@ -1756,26 +1757,35 @@ final class AppStore {
     }
 
     func toggleRoomMember(_ engine: EngineID, in threadID: String) async {
-        var members = Set(roomMembers(for: threadID))
-        if !members.insert(engine).inserted { members.remove(engine) }
+        var members = roomMembers(for: threadID)
+        if members.contains(engine) { members.removeAll { $0 == engine } }
+        else { members.append(engine) }
         guard !members.isEmpty else { return }
         await saveRoomMembers(members, in: threadID)
     }
 
     func ensureRoomMembers(_ enginesToAdd: [EngineID], in threadID: String) async {
-        let members = Set(roomMembers(for: threadID))
-        let updated = members.union(enginesToAdd)
-        guard updated != members else { return }
-        await saveRoomMembers(updated, in: threadID)
+        var members = roomMembers(for: threadID)
+        let count = members.count
+        for engine in enginesToAdd where !members.contains(engine) { members.append(engine) }
+        if members.count != count { await saveRoomMembers(members, in: threadID) }
     }
 
-    private func saveRoomMembers(_ members: Set<EngineID>, in threadID: String) async {
-        let sorted = members.map(\.rawValue).sorted()
+    func moveMember(_ engine: EngineID, onto target: EngineID, in threadID: String) async {
+        var members = roomMembers(for: threadID)
+        guard engine != target, let index = members.firstIndex(of: target), members.contains(engine) else { return }
+        members.removeAll { $0 == engine }
+        members.insert(engine, at: index)
+        await saveRoomMembers(members, in: threadID)
+    }
+
+    private func saveRoomMembers(_ members: [EngineID], in threadID: String) async {
+        let roster = members.map(\.rawValue)
         let ok = await mutateUIState(changedFields: ["thread_participants"]) { payload in
-            payload.threadParticipants[threadID] = sorted
+            payload.threadParticipants[threadID] = roster
         }
         if ok {
-            threadParticipants[threadID] = sorted
+            threadParticipants[threadID] = roster
             selectRemainingMember(in: threadID)
         }
     }
@@ -2081,10 +2091,10 @@ final class AppStore {
         self.marketplaceEntries = await core.pluginInstaller.fetchMarketplaceRegistry()
     }
 
-    func installPlugin(source: String) async -> PluginInstallResult? {
+    func installPlugin(source: String, expected: PluginRegistryEntry? = nil) async -> PluginInstallResult? {
         guard let core = runtimeCore else { return nil }
         do {
-            let result = try await core.pluginInstaller.install(source: source, projectRoot: selectedProject?.rootPath)
+            let result = try await core.pluginInstaller.install(source: source, projectRoot: selectedProject?.rootPath, expected: expected)
             await loadPlugins()
             lastErrorMessage = nil
             return result
@@ -2602,6 +2612,26 @@ final class AppStore {
         }
     }
 
+    private func rankedPlan(_ text: String, online: [EngineID]) -> RelayIntentPlan? {
+        let team: [EngineID]
+        if text.range(of: #"(?:每个人|每人|每位成员|各自)\s*(?:都|分别|去)?\s*(?:领取|认领|分担|接手|负责)"#, options: .regularExpression) != nil {
+            team = online
+        } else {
+            guard let match = text.firstMatch(of: /^(?:请|让|请让|麻烦)?(?:你们|在线的?)?\s*前\s*([一二两三四五1-5])\s*(?:个(?:人|成员|助手|[Aa]gent)?|位|名|人)/),
+                  let n = Int(match.1) ?? ["一":1,"二":2,"两":2,"三":3,"四":4,"五":5][String(match.1)] else { return nil }
+            team = Array(online.prefix(n))
+        }
+        guard team.count > 1 else { return nil }
+        let names = team.map(\.displayName).joined(separator: "、")
+        let editing = text.range(of: "修复|修改|实现|开发|写代码|重构|优化|发版|部署|发布", options: .regularExpression) != nil
+        let participants = team.enumerated().map { i, engine in
+            let job = i == 0 ? "先在群里给每人分工，完成自己的部分并交接" :
+                (i == team.count - 1 ? "接续分工完成自己的部分，核对并汇总结果" : "根据群内分工完成自己的部分并交接")
+            return RelayParticipant(engineID: engine, role: "按顺序由\(names)协作。\(job)。已完成的操作不要重复", allowsEdits: editing)
+        }
+        return RelayIntentPlan(goal: text, participants: participants, maxRounds: team.count)
+    }
+
     func collaborationRoute(_ text: String, in threadID: String) -> (plan: RelayIntentPlan?, parallel: [EngineID]) {
         guard !text.isEmpty, !ChatPlugin.matches(text) else { return (nil, []) }
         let text = canonicalMentions(text, in: threadID)
@@ -2617,11 +2647,53 @@ final class AppStore {
            !RelayLifecycle.requiresSequence(text), !text.contains("讨论"), !text.contains("聊会天"), !text.contains("圆桌") {
             return (nil, online)
         }
-        if let plan = RelayLifecycle.parseIntent(from: text, availableEngines: invited, allowImplicitDiscussion: !direct) {
+        if !direct, mentioned.isEmpty, let plan = rankedPlan(text, online: online) { return (plan, []) }
+        if let plan = RelayLifecycle.parseIntent(from: text, availableEngines: invited,
+                                                  allowImplicitDiscussion: !direct && (RelayLifecycle.explicitlyRequestsDiscussion(text) || text.contains("轮") || text.contains("圆桌") || text.contains("讨论"))) {
             return (plan, [])
         }
         guard !online.isEmpty || !RitaRuntimeCore.containsAllMention(in: text) else { return (nil, []) }
+        if !direct, mentioned.isEmpty, !text.hasPrefix("@"), !text.hasPrefix("/"),
+           activeAPIBotID == nil, MemoryDraft.parse(text, thread: threadID) == nil {
+            return (nil, Array(online.prefix(1)))
+        }
         return (nil, mentioned)
+    }
+
+    func resumesRelay(_ rawTrimmed: String) -> Bool {
+        guard let relay = currentThreadRelay, relay.canResume else { return false }
+        if relay.sharedGoal != nil { return true }
+        if relay.status == .waitingUser, !relay.hasEmptyReplyNotice,
+           [.needsUser, .pingPongGuard, .maxRounds].contains(relay.stopReason),
+           let id = selectedThreadID, collaborationRoute(rawTrimmed, in: id).plan == nil { return true }
+        return ["继续", "继续接力", "重试", "重试当前成员", "继续吧"].contains(rawTrimmed) ||
+            ["continue", "resume", "retry"].contains(String(rawTrimmed.prefix(while: { $0.isLetter })).lowercased())
+    }
+
+    // Older builds recorded fresh assignments as revisions of the failed turn.
+    var recoverableAssignment: String? {
+        guard let relay = currentThreadRelay, relay.sharedGoal == nil, relay.canResume,
+              relay.stopReason == .engineError || relay.stopReason == .timedOut,
+              let text = relay.participants.first?.revisions?.last,
+              let last = currentMessages.last(where: { $0.errorText == nil && !$0.content.isEmpty }),
+              last.role == .user, last.content == text,
+              rankedPlan(text, online: orderedOnlineEngines(in: relay.threadID)) != nil else { return nil }
+        return text
+    }
+
+    private func closePausedRelay(_ id: String, core: RitaRuntimeCore) async -> Bool {
+        guard activeRelayByThread[id]?.status == .waitingUser else { return true }
+        do {
+            guard let closed = try await core.relayCoordinator.abortRelay(threadID: id, stopReason: .humanInterrupt, message: "") else {
+                lastErrorMessage = L10n.pick("接力状态已更新，请刷新", "Refresh the relay status")
+                return false
+            }
+            activeRelayByThread[id] = closed
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
     }
 
     func sendMessage() async {
@@ -2681,41 +2753,20 @@ final class AppStore {
             }
         }
 
-        let continuing = currentThreadRelay?.canResume == true && pluginCommand == nil &&
-            (currentThreadRelay?.sharedGoal != nil || rawTrimmed.hasPrefix("继续") || rawTrimmed.hasPrefix("重试") ||
-             ["continue", "resume", "retry"].contains(String(rawTrimmed.prefix(while: { $0.isLetter })).lowercased()))
+        let continuing = pluginCommand == nil && resumesRelay(rawTrimmed)
         let route = collaborationRoute(rawTrimmed, in: threadID)
         let relayPlan = route.plan
         let multiMentionedEngines = route.parallel
 
         if !pendingAttachments.isEmpty,
-           continuing || relayPlan?.mode == .discussion || currentThreadRelay?.status == .running || currentThreadRelay?.status == .waitingUser {
+           continuing || relayPlan?.mode == .discussion || currentThreadRelay?.status == .running {
             lastErrorMessage = L10n.pick("讨论或接力进行中，请直接粘贴内容。", "Paste the contents directly during discussions or active relays.")
             return
         }
 
-        // P0-1 / P0-3 / R5 / R15: Human chime-in while a relay is running OR waiting_user resumes deterministically.
-        // If a previous session had a paused `waiting_user` relay and the user starts a brand-new relay plan,
-        // close the old waiting relay first so the new relay runs cleanly.
-        if let activeRelay = currentThreadRelay,
-           activeRelay.status == .waitingUser || (continuing && activeRelay.status != .running) {
-            if !continuing, activeRelay.status == .waitingUser, relayPlan != nil {
-                if let closed = try? await core.relayCoordinator.abortRelay(
-                    threadID: threadID,
-                    stopReason: .humanInterrupt,
-                    message: ""
-                ) {
-                    activeRelayByThread[threadID] = closed
-                }
-            } else {
-                await interruptAndResumeRelay(
-                    humanPrompt: rawTrimmed,
-                    wasRunning: activeRelay.status == .running,
-                    threadID: threadID,
-                    core: core
-                )
-                return
-            }
+        if continuing {
+            await interruptAndResumeRelay(humanPrompt: rawTrimmed, wasRunning: false, threadID: threadID, core: core)
+            return
         }
 
         guard streams[threadID]?.task.isCancelled != true else { return }
@@ -2769,30 +2820,23 @@ final class AppStore {
                 let goal = promptWithContext(PrototypeMessage(role: .user, authorName: "", content: relayPlan.goal, attachments: pendingAttachments))
                 relayPlan = RelayIntentPlan(goal: goal, participants: relayPlan.participants, maxRounds: relayPlan.maxRounds)
             }
+            guard await closePausedRelay(threadID, core: core) else { return }
             await runNaturalLanguageRelay(plan: relayPlan, rawPrompt: rawTrimmed, threadID: threadID, core: core)
             return
         }
 
-        let online = orderedOnlineEngines(in: threadID)
-        let groupText = pluginCommand == nil && activeAPIBotID == nil &&
-            selectedThread.map { !isDirectBotThread($0) } == true && pendingAttachments.isEmpty &&
-            quotedMessage == nil && !rawTrimmed.hasPrefix("/") && roomMembers(for: threadID).count > 1
-        if groupText && multiMentionedEngines.isEmpty && resolveMentionTarget(from: rawTrimmed).bot == nil {
+        if multiMentionedEngines.isEmpty, pluginCommand == nil, activeAPIBotID == nil,
+           selectedThread.map({ !isDirectBotThread($0) }) == true, resolveMentionTarget(from: rawTrimmed).bot == nil {
             if rawTrimmed.hasPrefix("@") {
                 lastErrorMessage = L10n.pick("未找到点名的成员", "Mentioned member not found")
                 return
             }
-            let listeners = online.filter { id in
-                engines.contains { $0.id == id && CLIRunner.supportsDiscussion(id, path: $0.executablePath ?? "") }
-            }
-            guard !listeners.isEmpty else {
-                lastErrorMessage = L10n.pick("暂无可只读发言的成员，请点名", "No read-only speakers available. Mention a member.")
+            if !engines.isEmpty && orderedOnlineEngines(in: threadID).isEmpty {
+                lastErrorMessage = L10n.pick("群内暂无在线成员", "No online members in this chat")
                 return
             }
-            await sendParallelMentionedMessage(rawPrompt: rawTrimmed, engines: listeners, readOnly: true,
-                                               threadID: threadID, core: core)
-            return
         }
+        guard await closePausedRelay(threadID, core: core) else { return }
         if multiMentionedEngines.count > 1 {
             await sendParallelMentionedMessage(
                 rawPrompt: rawTrimmed,
@@ -2814,7 +2858,8 @@ final class AppStore {
         }
 
         let selectedBot = (mentionedBot == nil && !multiMentionedEngines.isEmpty ? nil : activeAPIBotID).flatMap { id in apiBots.first(where: { $0.id == id }) }
-        let selectedEngine = mentionedBot?.engineID ?? multiMentionedEngines.first ?? activeEngineID
+        let firstOnline = selectedThread.flatMap { isDirectBotThread($0) ? nil : orderedOnlineEngines(in: $0.id).first }
+        let selectedEngine = mentionedBot?.engineID ?? multiMentionedEngines.first ?? firstOnline ?? activeEngineID
         let workingDir = RitaRuntimeCore.effectiveWorkingDirectory(
             projectRoot: selectedProject?.rootPath,
             threadWorktreePath: selectedThread?.worktreePath
@@ -3553,11 +3598,13 @@ final class AppStore {
                 let gitDiff = await Task.detached {
                     evidence.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
                 }.value
-                // Share only public replies from this execution, never unrelated room history.
-                let handoffCount = goal == nil ? 2 : currentRun.participants.count
+                // Include earlier public replies only for an explicit reference in this room.
+                let referencesHistory = currentRun.currentRound == 0 && goal == nil &&
+                    currentRun.goal.range(of: "上面说的|上述|上文|刚才提到的", options: .regularExpression) != nil
+                let handoffCount = referencesHistory ? 5 : (goal == nil ? 2 : currentRun.participants.count)
                 let priorMsgs = discussion ? "" : (self.messagesByThread[threadID] ?? []).suffix(8).filter {
-                    $0.role == .assistant && $0.errorText == nil && !$0.content.isEmpty && $0.timestamp >= currentRun.createdAt
-                }.suffix(handoffCount).map { "\($0.authorName): \($0.content.prefix(1800))" }.joined(separator: "\n")
+                    $0.role == .assistant && $0.errorText == nil && !$0.content.isEmpty && (referencesHistory || $0.timestamp >= currentRun.createdAt)
+                }.suffix(handoffCount).map { "\($0.authorName): \($0.content.prefix(referencesHistory ? 650 : 1800))" }.joined(separator: "\n")
 
                 let relayPrompt = memory + self.browserHint(threadID) + self.roomInstruction(engineID, in: threadID) + RelayLifecycle.buildRelayPromptHarness(
                     run: currentRun,
@@ -3765,7 +3812,7 @@ extension AppStore {
                                               engineID: nil, apiBotID: nil)
             guard let created = try? await core.createThread(request, members: EngineID.allCases) else { return false }
             id = created.id
-            threadParticipants[id] = EngineID.allCases.map(\.rawValue).sorted()
+            threadParticipants[id] = EngineID.allCases.map(\.rawValue)
             if !threads.contains(where: { $0.id == id }) { threads.insert(created, at: 0) }
             messagesByThread[id] = []
         } else {
@@ -3788,6 +3835,7 @@ extension AppStore {
             if !targets.isEmpty || text.hasPrefix("@") {
                 return targets.allSatisfy(online.contains) ? targets : []
             }
+            return Array(online.prefix(1))
         }
         return online.filter { $0.displayName == command.engine }
     }
@@ -3823,6 +3871,14 @@ extension AppStore {
                   let thread = threads.first(where: { $0.id == id }),
                   let project = projects.first(where: { $0.id == thread.projectID }) else {
                 await pushPhone(error: true)
+                return
+            }
+            if !isDirectBotThread(thread), !text.contains("@"), let plan = rankedPlan(text, online: phoneAgents(id)) {
+                preparingTurns.insert(id)
+                await runNaturalLanguageRelay(plan: plan, rawPrompt: text, threadID: id, core: core, external: true)
+                preparingTurns.remove(id)
+                phoneStreams[id] = streams[id]?.id
+                await pushPhone(error: streams[id] == nil)
                 return
             }
             let targets = phoneTargets(command, in: thread)

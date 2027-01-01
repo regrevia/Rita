@@ -8,7 +8,11 @@ struct PhonePairingView: View {
     var body: some View {
         VStack(spacing: 12) {
             Text(L10n.pick("连接 iPhone", "Connect iPhone")).font(.headline)
-            if store.phone.problem {
+            if store.phone.needsUnlock {
+                Button(L10n.pick("恢复已有配对", "Restore existing pairing")) {
+                    Task { await store.phone.restoreFromDisk(interactive: true) }
+                }
+            } else if store.phone.problem {
                 Text(L10n.pick("无法保存配对，请检查钥匙串", "Check Keychain access")).foregroundStyle(.red)
             } else if store.phone.connected {
                 Label(L10n.pick("已连接", "Connected"), systemImage: "checkmark.circle")
@@ -36,8 +40,9 @@ struct PhonePairingView: View {
             }
         }
         .padding(18).frame(width: 280)
-        .onAppear {
-            if let key = store.bindPhone() {
+        .task {
+            await store.phone.restoreFromDisk()
+            if !Task.isCancelled, !store.phone.needsUnlock, let key = store.bindPhone() {
                 let qr = CIFilter.qrCodeGenerator()
                 qr.message = Data(key.code.utf8)
                 if let image = qr.outputImage, let cg = CIContext().createCGImage(image, from: image.extent) {

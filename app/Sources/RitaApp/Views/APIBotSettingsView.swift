@@ -18,6 +18,7 @@ struct APIBotSettingsView: View {
     @State private var apiKey = ""
     @State private var discoveredModels: [String] = []
     @State private var isProbingModels = false
+    @State private var savingAgent = false
     @State private var validationError: String?
     @State private var customOpeners: [CustomFileOpener] = RitaFileActionHelper.customOpeners()
     @AppStorage("rita.builtin.office") private var officeEnabled = true
@@ -136,7 +137,7 @@ struct APIBotSettingsView: View {
                         Text("Chat Completions").tag(APIBotProtocol.chatCompletions)
                         Text("Responses").tag(APIBotProtocol.responses)
                     }
-                    SecureField("API Key", text: $apiKey, prompt: Text(L10n.pick("存入 macOS Keychain", "Stored in macOS Keychain")))
+                    SecureField("API Key", text: $apiKey, prompt: Text(L10n.pick("仅用于此 Agent", "For this agent only")))
                         .disabled(isProbingModels)
                         .onChange(of: apiKey) { discoveredModels = [] }
 
@@ -161,6 +162,12 @@ struct APIBotSettingsView: View {
                             }
                         }
                     }
+                    if let validationError {
+                        Text(validationError).font(.caption).foregroundStyle(RitaPalette.statusError)
+                    }
+                    Button(L10n.pick("添加 Agent", "Add Agent")) {
+                        Task { await saveBot() }
+                    }.disabled(isProbingModels || savingAgent)
                 }
 
                 if !store.apiBots.isEmpty {
@@ -188,28 +195,14 @@ struct APIBotSettingsView: View {
                     }
                 }
 
-                if let validationError {
-                    Section {
-                        Text(validationError)
-                            .font(.caption)
-                            .foregroundStyle(RitaPalette.statusError)
-                    }
-                }
             }
             .formStyle(.grouped)
 
             Divider()
-
             HStack {
                 Spacer()
-                Button(L10n.t("sidebar.cancel")) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button(L10n.pick("保存到 Keychain", "Save to Keychain")) {
-                    Task { await saveBot() }
-                }
+                Button(L10n.pick("保存", "Save")) { dismiss() }
+                    .disabled(savingAgent)
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
             }
@@ -277,6 +270,9 @@ struct APIBotSettingsView: View {
             return
         }
         validationError = nil
+        guard !savingAgent else { return }
+        savingAgent = true
+        defer { savingAgent = false }
         let ok = await store.createAPIBot(
             name: trimmedName,
             baseURL: trimmedURL,
@@ -287,7 +283,11 @@ struct APIBotSettingsView: View {
             avatar: selectedAvatar
         )
         if ok {
-            dismiss()
+            apiKey = ""
+            name = ""
+            defaultModel = ""
+            discoveredModels = []
+            selectedAvatar = "sparkles"
         } else {
             validationError = store.lastErrorMessage ?? L10n.pick("保存失败", "Failed to save")
         }

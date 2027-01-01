@@ -9,7 +9,7 @@ enum MarketplacePanels {
         entry("lite-memory", "Lite Memory", "查看当前项目的记忆和候选条数。", "记忆与上下文", "brain"),
         entry("parallel-agents", "Parallel Agents", "查看 Git 工作树、租约和合并队列。", "多智能体", "arrow.triangle.branch", ["git", "fs.read"]),
         entry("adb-mobile-use", "ADB 设备", "查看本机 ADB 服务已连接的设备数量。", "设备与预览", "iphone.gen3", ["loopback.adb"]),
-        entry("envoy-distill", "Envoy", "通过本机 Envoy 查看素材和缓存占用。", "知识处理", "doc.text.magnifyingglass", ["process.envoy"])
+        entry("envoy-distill", "Envoy", "提取链接、视频与文件内容。优先使用 Agent 自带的 Envoy。", "知识处理", "doc.text.magnifyingglass", ["process.envoy"])
     ]
 
     private static func entry(_ id: String, _ name: String, _ summary: String, _ category: String,

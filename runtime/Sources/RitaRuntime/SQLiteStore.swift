@@ -572,7 +572,7 @@ public actor SQLiteStore {
                 if !members.isEmpty { fields.append("thread_participants") }
                 try bumpRevisionLocked(db, actor: actor, action: "create_thread", fields: fields) { payload in
                     if !members.isEmpty {
-                        payload.threadParticipants[thread.id] = members.map(\.rawValue).sorted()
+                        payload.threadParticipants[thread.id] = members.map(\.rawValue)
                     }
                 }
             }
@@ -2408,7 +2408,9 @@ public actor SQLiteStore {
                     if val is NSNull {
                         nextPayload.threadParticipants.removeValue(forKey: tid)
                     } else if let arr = val as? [String] {
-                        let cleaned = Array(Set(arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+                        var seen = Set<String>()
+                        let cleaned = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty && seen.insert($0).inserted }
                         if cleaned.isEmpty {
                             nextPayload.threadParticipants.removeValue(forKey: tid)
                         } else {

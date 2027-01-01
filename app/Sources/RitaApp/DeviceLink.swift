@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Security
+import LocalAuthentication
 import Observation
 
 struct MobileLine: Codable, Identifiable, Equatable {
@@ -88,13 +89,21 @@ struct Pairing {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: "device-link-v1",
          kSecAttrService as String: "app.rita.desktop"]
     }
-    static func load() -> Pairing? {
+    static func load(interactive: Bool) -> (key: Pairing?, blocked: Bool) {
         var q = query
         q[kSecReturnData as String] = true
+        #if os(macOS)
+        if !interactive {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            q[kSecUseAuthenticationContext as String] = context
+        }
+        #endif
         var result: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-              let bytes = result as? Data, let code = String(data: bytes, encoding: .utf8) else { return nil }
-        return Pairing(code: code.replacingOccurrences(of: "rita-pair:1:", with: "rita-pair:2:"))
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let bytes = result as? Data, let code = String(data: bytes, encoding: .utf8) else { return (nil, status != errSecItemNotFound) }
+        return (Pairing(code: code.replacingOccurrences(of: "rita-pair:1:", with: "rita-pair:2:")), false)
     }
     static func save(_ key: Pairing?) -> Bool {
         guard let key else {
@@ -146,11 +155,15 @@ final class DeviceLink {
     }
     private var responding = false
 
-    func restoreFromDisk() async {
+    private(set) var needsUnlock = false
+
+    func restoreFromDisk(interactive: Bool = false) async {
         guard key == nil else { restore(); return }
-        let saved = await Task.detached(priority: .utility) { Pairing.load() }.value
-        guard !Task.isCancelled, key == nil, let saved else { return }
-        key = saved
+        let saved = await Task.detached(priority: .utility) { Pairing.load(interactive: interactive) }.value
+        guard !Task.isCancelled, key == nil else { return }
+        needsUnlock = saved.blocked
+        guard let restored = saved.key else { return }
+        key = restored
         restore()
     }
 

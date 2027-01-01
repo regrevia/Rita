@@ -237,7 +237,7 @@ struct ConversationView: View {
             .overlay { DropDimmer(feedback: dropFeedback) }
 
             VStack(spacing: 10) {
-                if let threadID = groupThreadID, !store.isStreaming, activityRelay == nil {
+                if let threadID = groupThreadID, !store.isStreaming, activityRelay?.sharedGoal == nil {
                     WorkflowDraft(store: store, threadID: threadID).id(threadID)
                 }
 
@@ -365,9 +365,15 @@ struct ConversationView: View {
                         .padding(.trailing, 8)
                         .disabled(members.count == EngineID.allCases.count)
                     }
-                    ForEach(EngineID.allCases) { engine in
+                    ForEach(members + EngineID.allCases.filter { !members.contains($0) }) { engine in
                         let inRoom = members.contains(engine)
                         HStack(spacing: 2) {
+                            if inRoom {
+                                Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary)
+                                    .frame(width: 22, height: 26).contentShape(Rectangle())
+                                    .draggable(threadID + ":" + engine.rawValue)
+                                    .help(L10n.pick("拖动排序", "Drag to reorder"))
+                            }
                             RitaMenuRow(title: store.roomName(engine, in: threadID), isSelected: inRoom) {
                                 editMembers { await store.toggleRoomMember(engine, in: threadID) }
                             } leading: {
@@ -384,6 +390,12 @@ struct ConversationView: View {
                                     editingMember = engine
                                 }.disabled(store.isStreaming || store.isSending || store.queuedPreview != nil)
                             }
+                        }
+                        .dropDestination(for: String.self) { values, _ in
+                            guard inRoom, let item = values.first,
+                                  let source = members.first(where: { threadID + ":" + $0.rawValue == item }) else { return false }
+                            editMembers { await store.moveMember(source, onto: engine, in: threadID) }
+                            return true
                         }
                     }
                 }
@@ -757,7 +769,15 @@ struct ConversationView: View {
                     let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && store.pendingAttachments.isEmpty
                     if (!runningRelay && !store.canQueue) || (store.canQueue && !isEmptyInput) {
-                        if isEmptyInput, let relay = activityRelay, relay.canResume {
+                        if isEmptyInput, let assignment = store.recoverableAssignment {
+                            Button { store.composerText = assignment } label: {
+                                Image(systemName: "pencil").frame(width: 30, height: 30)
+                            }
+                            .buttonStyle(.plain)
+                            .ritaGlass(in: Circle(), interactive: true)
+                            .help(L10n.pick("重新编辑上条任务", "Edit last task"))
+                            .accessibilityLabel(L10n.pick("重新编辑上条任务", "Edit last task"))
+                        } else if isEmptyInput, let relay = activityRelay, relay.canResume {
                             let paused = relay.stopReason == .humanInterrupt
                             let action = paused ? L10n.pick("继续接力", "Resume relay") : L10n.pick("重试当前成员", "Retry current agent")
                             let name = relay.activeParticipant?.displayName ?? ""
@@ -1380,7 +1400,7 @@ private struct WorkflowDraft: View {
     var body: some View {
         let text = store.composerText
         VStack(alignment: .leading, spacing: 0) {
-            if !settled.isEmpty, !text.isEmpty {
+            if !settled.isEmpty, !text.isEmpty, !store.resumesRelay(settled) {
                 WorkflowPrediction(store: store, threadID: threadID, text: settled)
             }
         }
@@ -1427,6 +1447,12 @@ private struct WorkflowPrediction: View {
                 WorkflowSteps(members: plan.participants, mode: .relay,
                               unavailable: plan.participants.filter { $0.engineID.map(online.contains) != true })
             }
+        } else if route.parallel.count == 1, let engine = route.parallel.first,
+                  store.orderedOnlineEngines(in: threadID).contains(engine), !text.contains("@") {
+            HStack(spacing: 5) {
+                EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
+                Text(store.roomName(engine, in: threadID)).lineLimit(1)
+            }.font(.caption).foregroundStyle(.secondary)
         } else if route.parallel.count > 1 {
             WorkflowSteps(members: route.parallel.map { RelayParticipant(engineID: $0, role: "") }, mode: .parallel)
         }

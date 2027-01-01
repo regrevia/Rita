@@ -5,6 +5,7 @@ import RitaRuntime
 
 struct PluginMarketplaceView: View {
     @Bindable var store: AppStore
+    private static let registry = URL(string: "https://github.com/regrevia/rita-market")!
     @State private var selectedTab: Int = 0 // 0 = 插件市场, 1 = 已安装
     @State private var selectedCategory: String = ""
     @State private var searchQuery: String = ""
@@ -150,7 +151,15 @@ struct PluginMarketplaceView: View {
             .padding(.horizontal, 10).padding(.vertical, 6)
             .frame(minWidth: 150, maxWidth: 220)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            Link(destination: Self.registry) {
+                Label(L10n.pick("插件仓库", "Registry"), systemImage: "arrow.up.right.square")
+            }.fixedSize()
             Menu {
+                Link(destination: Self.registry.appendingPathComponent("edit/main/registry.json")) {
+                    Label(L10n.pick("提交插件", "Submit plugin"), systemImage: "square.and.arrow.up")
+                }
+                Button(L10n.pick("刷新市场", "Refresh market")) { Task { await store.loadMarketplace() } }
+                Divider()
                 Button(L10n.t("plugins.import_local")) { chooseFolder(checkOnly: false) }
                 Divider()
                 Toggle(L10n.pick("开发者模式", "Developer Mode"), isOn: $developer)
@@ -275,6 +284,7 @@ struct PluginMarketplaceView: View {
                 || entry.name.lowercased().contains(q)
                 || entry.summary.lowercased().contains(q)
                 || entry.id.lowercased().contains(q)
+                || entry.author.lowercased().contains(q)
                 || entry.category.lowercased().contains(q)
             return catOK && queryOK
         }
@@ -296,6 +306,14 @@ struct PluginMarketplaceView: View {
                             Text("v\(entry.version)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            if entry.id == "envoy-distill" {
+                                Link("regrevia/Envoy", destination: URL(string: "https://github.com/regrevia/Envoy")!)
+                                    .font(.caption)
+                            } else if entry.repoURL.hasPrefix("https://"), let url = URL(string: entry.repoURL) {
+                                Link(entry.author, destination: url).font(.caption).lineLimit(1)
+                            } else {
+                                Text(entry.author).font(.caption).foregroundStyle(.secondary)
+                            }
                             Text(entry.category)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -324,9 +342,11 @@ struct PluginMarketplaceView: View {
                         ProgressView()
                             .controlSize(.small)
                             .padding(.trailing, 8)
-                    } else if PluginInstaller.defaultRegistryEntries.contains(entry) {
+                    } else if entry.id == "envoy-distill" {
+                        Link(L10n.pick("接入指南", "Setup"), destination: URL(string: "https://github.com/regrevia/Envoy#安装")!)
+                    } else if PluginInstaller.defaultRegistryEntries.contains(entry) || PluginInstaller.communitySource(entry.repoURL) {
                         Button(L10n.t("plugins.install")) {
-                            install(entry.repoURL, id: entry.id)
+                            install(entry.repoURL, entry: entry)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -427,11 +447,11 @@ struct PluginMarketplaceView: View {
         }
     }
 
-    private func install(_ source: String, id: String? = nil) {
+    private func install(_ source: String, entry: PluginRegistryEntry? = nil) {
         perform {
-            installingID = id
+            installingID = entry?.id
             defer { installingID = nil }
-            if let result = await store.installPlugin(source: source) {
+            if let result = await store.installPlugin(source: source, expected: entry) {
                 selectedTab = 1
                 searchQuery = ""
                 let name = result.plugin.manifest.name

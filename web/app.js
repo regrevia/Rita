@@ -524,7 +524,7 @@ function getRoomMembers(threadId) {
   if (!threadId) return [];
   const persisted = state.workspace?.thread_participants?.[threadId] || [];
   const set = new Set(persisted.filter((id) => ENGINE_ORDER.includes(id)));
-  if (set.size) return ENGINE_ORDER.filter((id) => set.has(id));
+  if (set.size) return Array.from(set);
   const thread = state.workspace?.threads?.find((t) => t.id === threadId);
   if (thread?.engine_id) set.add(thread.engine_id);
   for (const m of state.messages || []) {
@@ -538,13 +538,13 @@ function getRoomMembers(threadId) {
 
 async function persistRoomMembers(threadId, membersArray) {
   if (!threadId) return;
-  const cleaned = Array.from(new Set(membersArray)).sort();
+  const cleaned = Array.from(new Set(membersArray));
   await patchState({ thread_participants: { [threadId]: cleaned } });
 }
 
 function parseMentionedTargets(prompt) {
   const thread = state.workspace?.threads?.find((t) => t.id === state.activeThreadId);
-  if (!prompt.includes('@') || (thread && isDirectBotThread(thread))) return [];
+  if (!thread || isDirectBotThread(thread)) return [];
   const members = getRoomMembers(state.activeThreadId);
   const ready = members.filter((id) => state.engines.some((e) => e.id === id && e.status === 'ready'));
   const all = /(?<![A-Za-z0-9_.+@-])(?:@所有人|@全体|@全部|@all\b)/i.test(prompt);
@@ -561,6 +561,10 @@ function parseMentionedTargets(prompt) {
     }
   }
   if (!targets.size && (all || prompt.trimStart().startsWith('@'))) throw new Error('未找到在线的群成员');
+  if (!targets.size && !state.activeApiBotId) {
+    if (!ready.length) throw new Error('群内暂无在线成员');
+    targets.add(ready[0]);
+  }
   return Array.from(targets, (id) => ({
     engine_id: id, api_bot_id: null,
     model: state.modelChoices.get(JSON.stringify([state.activeThreadId, null, id])) || null,

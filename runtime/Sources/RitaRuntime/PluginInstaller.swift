@@ -164,12 +164,20 @@ public actor PluginInstaller {
 
     // MARK: - Install & Uninstall
 
-    public func install(source: String, projectRoot: String? = nil) async throws -> PluginInstallResult {
+    public static func communitySource(_ source: String) -> Bool {
+        source.wholeMatch(of: /https:\/\/github\.com\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/?/) != nil
+    }
+
+    public func install(source: String, projectRoot: String? = nil, expected: PluginRegistryEntry? = nil) async throws -> PluginInstallResult {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else {
             throw PluginInstallerError.invalidSource(source)
         }
 
+        if let expected {
+            guard trimmed == expected.repoURL, Self.defaultRegistryEntries.contains(expected) || Self.communitySource(trimmed)
+            else { throw PluginInstallerError.blocked("插件来源不匹配") }
+        }
         let fm = FileManager.default
         var tempCloneDir: URL?
         defer {
@@ -222,9 +230,15 @@ public actor PluginInstaller {
             throw PluginInstallerError.manifestMissing(sourceDir.path)
         }
         let manifest = try RitaJSON.makeDecoder().decode(PluginManifest.self, from: data)
+        if let expected, manifest.id != expected.id || manifest.version != expected.version {
+            throw PluginInstallerError.blocked("插件标识或版本与市场不符")
+        }
         try fm.createDirectory(at: userPluginsDir, withIntermediateDirectories: true)
         let destDir = try validatedDestinationDir(for: manifest.id)
 
+        if expected != nil && fm.fileExists(atPath: destDir.path) {
+            throw PluginInstallerError.alreadyExists(destDir.path)
+        }
         let report = await pluginHost.preflightCheck(manifest: manifest, directoryPath: sourceDir.path)
         if let problem = report.conflicts.first(where: { $0.severity == "error" }) {
             throw PluginInstallerError.blocked(problem.message)
@@ -243,7 +257,7 @@ public actor PluginInstaller {
             }
             _ = try PluginHost.resolveSafeEntrypoint(pluginDir: staging.path, entrypoint: manifest.entrypoint)
             try await pluginHost.disableForInstallation(id: manifest.id)
-            if !trimmed.hasPrefix("builtin://"), fm.fileExists(atPath: destDir.path) {
+            if expected == nil, !trimmed.hasPrefix("builtin://"), fm.fileExists(atPath: destDir.path) {
                 _ = try fm.replaceItemAt(destDir, withItemAt: staging)
             } else {
                 try fm.moveItem(at: staging, to: destDir)
@@ -272,15 +286,13 @@ public actor PluginInstaller {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         proc.arguments = ["clone", "--depth", "1", "--", url, destination.path]
         proc.standardInput = FileHandle.nullDevice
-        let errPipe = Pipe()
+        proc.environment = ["PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": "/dev/null"]
         proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = errPipe
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
-            throw PluginInstallerError.gitCloneFailed(errText)
+            throw PluginInstallerError.gitCloneFailed("git exit \(proc.terminationStatus)")
         }
     }
 }
