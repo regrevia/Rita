@@ -8,16 +8,17 @@ public enum APIBotRunnerError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidURL(let url):
-            return "无效的 API 地址：\(url)"
+        case .invalidURL:
+            return "请检查 API 地址"
         case .missingModel:
             return "请先配置默认模型或点击探测模型"
-        case .httpError(let code, let body):
-            let snippet = body.trimmingCharacters(in: .whitespacesAndNewlines)
-            if snippet.isEmpty {
-                return "API 请求失败（HTTP \(code)）"
+        case .httpError(let code, _):
+            switch code {
+            case 401, 403: return "供应商拒绝访问，请检查授权（HTTP \(code)）"
+            case 429: return "请检查供应商额度和请求频率（HTTP 429）"
+            case 502...504: return "供应商网关不可用，请检查服务和代理（HTTP \(code)）"
+            default: return "API 请求失败（HTTP \(code)）"
             }
-            return "HTTP \(code)：\(String(snippet.prefix(240)))"
         }
     }
 }
@@ -37,10 +38,18 @@ public struct ChatTurn: Sendable {
 public struct APIBotRunner: Sendable {
     public init() {}
 
+    // Only model discovery waits for connectivity. Never replay a submitted generation.
+    private static let discoverySession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForResource = 15
+        return URLSession(configuration: config)
+    }()
+
     public func probeModels(baseURL: String, apiKey: String?) async throws -> [String] {
         let normalized = Self.normalizeBaseURL(baseURL)
         guard let url = URL(string: "\(normalized)/models") else {
-            throw APIBotRunnerError.invalidURL(baseURL)
+            throw APIBotRunnerError.invalidURL("")
         }
 
         var request = URLRequest(url: url)
@@ -50,13 +59,12 @@ public struct APIBotRunner: Sendable {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.discoverySession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIBotRunnerError.httpError(statusCode: 0, body: "无效响应")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw APIBotRunnerError.httpError(statusCode: http.statusCode, body: body)
+            throw APIBotRunnerError.httpError(statusCode: http.statusCode, body: "")
         }
 
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -83,7 +91,7 @@ public struct APIBotRunner: Sendable {
 
                     let endpointPath = (bot.apiProtocol == .responses) ? "/responses" : "/chat/completions"
                     guard let url = URL(string: normalized + endpointPath) else {
-                        throw APIBotRunnerError.invalidURL(bot.baseURL)
+                        throw APIBotRunnerError.invalidURL("")
                     }
 
                     var request = URLRequest(url: url)
@@ -117,12 +125,8 @@ public struct APIBotRunner: Sendable {
                         throw APIBotRunnerError.httpError(statusCode: 0, body: "无效响应")
                     }
                     guard (200..<300).contains(http.statusCode) else {
-                        var errText = ""
-                        for try await line in bytes.lines {
-                            errText.append(line)
-                            if errText.count > 512 { break }
-                        }
-                        throw APIBotRunnerError.httpError(statusCode: http.statusCode, body: errText)
+                        bytes.task.cancel()
+                        throw APIBotRunnerError.httpError(statusCode: http.statusCode, body: "")
                     }
 
                     for try await line in bytes.lines {

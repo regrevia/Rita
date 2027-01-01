@@ -415,6 +415,11 @@ final class RitaRuntimeTests: XCTestCase {
     }
 
     func testNetworkDiagnosticsAndCancellation() async throws {
+        for code in [401, 403, 429, 502, 503, 504] {
+            let hint = APIBotRunnerError.httpError(statusCode: code, body: "private.example").localizedDescription
+            XCTAssertTrue(hint.contains(String(code)))
+            XCTAssertFalse(hint.contains("private.example"))
+        }
         for reason in ["ENOTFOUND", "ECONNREFUSED", "ENETUNREACH", "connection reset"] {
             let result = CLIRunner.formatCLIError(structuredErrors: [reason + " private.example"], rawStderr: "", engine: .claude)
             XCTAssertFalse(result.contains("private.example"))
