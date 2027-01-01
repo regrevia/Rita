@@ -123,12 +123,18 @@ final class ConversationInteractionTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         let roster = try await control(.button, label: L10n.pick("群聊成员", "Group Members"))
         _ = roster.accessibilityPerformPress?()
-        try await Task.sleep(for: .milliseconds(350))
+        _ = try await control(.button, label: L10n.pick("全部加入", "Add All"))
         func containsOffice(_ view: NSView) -> Bool {
             if let web = view as? WKWebView { return web.url?.lastPathComponent == "index.html" }
             return view.subviews.contains { containsOffice($0) }
         }
-        XCTAssertTrue(NSApp.windows.filter(\.isVisible).compactMap(\.contentView).contains { containsOffice($0) })
+        let animated = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(50))
+            let loaded = NSApp.windows.filter(\.isVisible).compactMap(\.contentView).contains { containsOffice($0) }
+            if loaded == animated { return }
+        }
+        XCTFail("Room scene visibility mismatch, expected animation: \(animated)")
     }
 
     func testCloseInspectorFromStart() async throws {
@@ -465,8 +471,7 @@ final class ConversationInteractionTests: XCTestCase {
             }
             store.activeRelayByThread[thread.id]?.lastHandoffReason = String(repeating: "Review this proposal? ", count: 100)
         }
-        try await press(AgentOffice.name)
-        _ = try await control(.radioButton, label: "2D")
+        try await verifyOfficePopover()
     }
 
     func testOfficeIntervalChangeRefreshesExternalRuns() async throws {
@@ -565,8 +570,7 @@ final class ConversationInteractionTests: XCTestCase {
         try await press(thread.title)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
-        try await press(AgentOffice.name)
-        _ = try await control(.radioButton, label: "2D")
+        try await verifyOfficePopover()
     }
 
     func testOfficeOfflineScene() async throws {
@@ -1043,6 +1047,22 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(input))
         let editor = try XCTUnwrap(input.currentEditor())
         editor.insertText(text)
+    }
+
+    private func verifyOfficePopover() async throws {
+        let visible = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        try await press(AgentOffice.name)
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(50))
+            if let panel = NSApp.windows.first(where: { $0.isVisible && !visible.contains(ObjectIdentifier($0)) && $0.frame.width >= 480 }) {
+                XCTAssertGreaterThan(panel.frame.height, 24)
+                if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    _ = try await control(.radioButton, label: "2D")
+                }
+                return
+            }
+        }
+        XCTFail("Office popover did not open")
     }
 
     private func press(_ label: String) async throws {

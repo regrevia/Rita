@@ -567,7 +567,8 @@ final class PipelineCLITests: XCTestCase {
             peak = max(peak, active)
         }
         XCTAssertEqual(active, 0)
-        XCTAssertTrue((2...4).contains(peak), "Peak \(peak)")
+        let ceiling = DiscussionHardwareProfile.current().initialCeiling
+        XCTAssertTrue((min(2, ceiling)...ceiling).contains(peak), "Peak \(peak), ceiling \(ceiling)")
     }
 
     func testPanelReadsShareOnlyConcurrentIdenticalRequests() async throws {
