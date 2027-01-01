@@ -21,6 +21,14 @@ private final class LockedEvents: @unchecked Sendable {
 }
 
 final class PipelineCLITests: XCTestCase {
+    func testExistingResultsDoNotImplyHandoff() {
+        let request = "@Claude Code @DeepSeek Harness @Codex @Antigravity @WorkBuddy 新版已实测开关、复用面板、清理标签，已补测同名面板和重启用。根据这些结果，各给出一条后续优先事项，限30字。只读，不调用工具。"
+        XCTAssertNil(RelayLifecycle.parseIntent(from: request))
+        XCTAssertNil(RelayLifecycle.parseIntent(from: "@Codex @Claude 根据上述测试结果，各给一条建议"))
+        XCTAssertTrue(RelayLifecycle.requiresSequence("Claude 根据 Codex 结果复核"))
+        XCTAssertTrue(RelayLifecycle.requiresSequence("根据这些结果先修改再验收"))
+    }
+
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("rita-pipeline-tests-\(UUID().uuidString)", isDirectory: true)

@@ -9,12 +9,12 @@ import Foundation
 public enum RelayLifecycle {
     /// Words that indicate a parallel comparison rather than a sequential relay workflow (R1).
     private static let comparisonExclusionKeywords: [String] = [
-        "比较", "对比", "各自", "分别", "独立分析", "并行分析", "独立回答", "并行回答", "independently", "in parallel", "评价", "谁更好", "哪个更好",
+        "比较", "对比", "各自", "各给", "各提", "各答", "分别", "独立分析", "并行分析", "独立回答", "并行回答", "independently", "in parallel", "评价", "谁更好", "哪个更好",
         "compare", "comparison", "versus", " vs ", "each of you", "side by side"
     ]
 
     public static func requiresSequence(_ text: String) -> Bool {
-        text.range(of: #"然后|接着|再由|再让|依次|交给|接力|基于上一步|根据.{0,8}结果|先.{1,100}再|→|->|\b(?:then|afterwards|handoff|followed by)\b"#,
+        text.range(of: #"然后|接着|再由|再让|依次|交给|接力|基于上一步|根据(?!这些|上述|已有|以下|当前|现有|以上|该|此)[^，。！？,]{0,8}结果|先.{1,100}再|→|->|\b(?:then|afterwards|handoff|followed by)\b"#,
                    options: [.regularExpression, .caseInsensitive]) != nil
     }
 
