@@ -74,8 +74,14 @@ enum InspectorWorkspaceIO {
         maximumLines: Int? = nil
     ) -> (text: String, truncated: Bool)? {
         guard maximumBytes > 0, maximumLines.map({ $0 > 0 }) ?? true,
-              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+              url.isFileURL else { return nil }
+        // Opening a FIFO for reading can otherwise block before we can check its type.
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        var metadata = stat()
+        guard fstat(fd, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG else { return nil }
         guard var data = try? handle.read(upToCount: maximumBytes), !data.isEmpty else { return nil }
         let truncatedBytes: Bool
         if data.count == maximumBytes {

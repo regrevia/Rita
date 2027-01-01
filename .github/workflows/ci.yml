@@ -25,6 +25,9 @@ jobs:
             exit 1
           fi
 
+      - name: Check interleaved streaming output
+        run: ./scripts/check-streaming.sh
+
       - name: Swift Test
         run: swift test
 

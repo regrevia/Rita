@@ -17,6 +17,14 @@ final class InspectorWorkspaceIOTests: XCTestCase {
         XCTAssertEqual(files.map(\.lastPathComponent), ["a.swift", "b.swift"])
     }
 
+    func testPreviewSkipsNamedPipeWithoutWaitingForWriter() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        guard mkfifo(url.path, 0o600) == 0 else { return XCTFail("mkfifo") }
+        defer { try? FileManager.default.removeItem(at: url) }
+        let preview = InspectorWorkspaceIO.readFilePreview(url: url)
+        XCTAssertEqual(preview, InspectorWorkspaceIO.readFilePreview(url: url.appendingPathExtension("missing")))
+    }
+
     func testByteLimitedPreviewDoesNotSplitUnicodeScalar() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rita-unicode-\(UUID().uuidString).txt")
         defer { try? FileManager.default.removeItem(at: url) }

@@ -110,7 +110,7 @@ final class DeviceLink {
     private var responding = false
 
     func restoreFromDisk() async {
-        guard key == nil else { return }
+        guard key == nil else { restore(); return }
         let saved = await Task.detached(priority: .utility) { Pairing.load() }.value
         guard key == nil, let saved else { return }
         key = saved

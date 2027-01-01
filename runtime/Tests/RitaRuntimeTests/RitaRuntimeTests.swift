@@ -383,6 +383,22 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(quota?.formattedResetCountdown, "3天2小时后重置")
     }
 
+    func testLatestRunIsScopedAndStableForEqualTimestamps() async throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))
+        let thread = try await store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        let date = Date()
+        for id in ["first", "second"] {
+            _ = try await store.insertRun(RunRecord(threadID: thread.id, targetKind: "engine", targetID: id, status: .completed, startedAt: date))
+        }
+        let latest = try await store.latestRun(threadID: thread.id)
+        let history = try await store.listRuns(threadID: thread.id)
+        let absent = try await store.latestRun(threadID: "absent")
+        XCTAssertEqual(latest?.targetID, "second")
+        XCTAssertEqual(history.last?.id, latest?.id)
+        XCTAssertNil(absent)
+    }
+
     func testOfficeSnapshotFiltersFinishedAndStaleRuns() async throws {
         let store = try SQLiteStore(path: ":memory:")
         let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))

@@ -2,6 +2,15 @@ import XCTest
 @testable import RitaApp
 
 final class MarkdownParserTests: XCTestCase {
+    func testLongLiveReplyUsesBoundedUnicodeTail() throws {
+        XCTAssertNil(ReplyDocument.liveTail("short"))
+        let text = "```diff\n" + String(repeating: "+更新🌍", count: 10_000)
+        let preview = try XCTUnwrap(ReplyDocument.liveTail(text))
+        XCTAssertLessThanOrEqual(preview.utf8.count, 4100)
+        XCTAssertTrue(text.hasSuffix(String(preview.dropFirst(2))))
+        XCTAssertFalse(preview.contains("�"))
+    }
+
     func testStreamingTableMatchesFullParseAtEveryCharacter() {
         let parser = MarkdownParser()
         var input = ""
@@ -18,6 +27,15 @@ final class MarkdownParserTests: XCTestCase {
                                 .paragraph(id: 3, text: "后续")])
     }
 
+
+    func testOversizedSparseTablePreservesSourceWithoutBuildingGrid() {
+        let header = String(repeating: "| x ", count: 32) + "|"
+        let input = header + "\n|---|---|" + String(repeating: "\n| 1 |", count: 1000)
+        let parser = MarkdownParser()
+        XCTAssertEqual(parser.blocks(for: input + "\n"), [.code(id: 0, language: "markdown", code: input)])
+        let appended = input + "\n| next |"
+        XCTAssertEqual(parser.blocks(for: appended), MarkdownParser().blocks(for: appended))
+    }
 
     func testTablePreservesPipes() {
         let blocks = MarkdownParser().blocks(for: "| Key | Value |\n| --- | --- |\n| a\\|b | `x|y` |")

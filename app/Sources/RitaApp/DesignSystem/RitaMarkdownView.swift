@@ -432,7 +432,7 @@ struct RitaMarkdownView: View {
             }
 
         case .code(_, let lang, let code):
-            CodeBlockCard(language: lang, code: code)
+            CodeBlockCard(language: lang, code: code).equatable()
 
         case .bullet(_, let text), .numbered(_, _, let text):
             let marker = text.prefix(4).lowercased()
@@ -483,7 +483,7 @@ struct RitaMarkdownView: View {
                 .padding(.vertical, 6)
 
         case .table(_, let headers, let rows):
-            MarkdownTableView(headers: headers, rows: rows)
+            MarkdownTableView(headers: headers, rows: rows).equatable()
                 .padding(.vertical, 5)
 
         case .paragraph(_, let text):
@@ -575,8 +575,11 @@ final class MarkdownParser {
             offset += line.utf8.count + 1
             // Until the line ends, it can still acquire a pipe and extend the table.
             let mutableTable: Bool
-            if case .table? = blocks.last { mutableTable = idx == lines.count - 1 }
-            else { mutableTable = false }
+            switch blocks.last {
+            case .table?, .code(_, "markdown", _)?:
+                mutableTable = idx == lines.count - 1
+            default: mutableTable = false
+            }
             if paragraphBuffer.isEmpty && !mutableTable {
                 stableBytes = lineStart
                 stableCount = blocks.count
@@ -628,6 +631,7 @@ final class MarkdownParser {
                 if nextTrimmed.contains("|") && nextTrimmed.contains("-") &&
                    nextTrimmed.allSatisfy({ "|-: ".contains($0) }) {
                     flushParagraph()
+                    let start = idx
                     let headers = Self.splitTableRow(trimmed)
                     offset += lines[idx + 1].utf8.count + 1
                     idx += 2
@@ -639,7 +643,12 @@ final class MarkdownParser {
                         tableRows.append(Self.splitTableRow(rowTrimmed))
                         idx += 1
                     }
-                    blocks.append(.table(id: blockID, headers: headers, rows: tableRows))
+                    // A wide header and many sparse rows can multiply into millions of views.
+                    if headers.count > 32 || tableRows.count + 1 > 512 / headers.count {
+                        blocks.append(.code(id: blockID, language: "markdown", code: lines[start..<idx].joined(separator: "\n")))
+                    } else {
+                        blocks.append(.table(id: blockID, headers: headers, rows: tableRows))
+                    }
                     blockID += 1
                     continue
                 }
@@ -716,7 +725,11 @@ final class MarkdownParser {
     }
 }
 
-private struct MarkdownTableView: View {
+private struct MarkdownTableView: View, Equatable {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.headers == rhs.headers && lhs.rows == rhs.rows
+    }
+
     @Environment(\.ritaScale) private var scale
     let headers: [String]
     let rows: [[String]]
@@ -773,7 +786,11 @@ private struct MarkdownTableView: View {
     }
 }
 
-private struct CodeBlockCard: View {
+private struct CodeBlockCard: View, Equatable {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.language == rhs.language && lhs.code == rhs.code
+    }
+
     @Environment(\.ritaScale) private var scale
     let language: String?
     let code: String
@@ -838,6 +855,7 @@ private struct CodeBlockCard: View {
         var result = AttributedString(code)
         result.foregroundColor = .primary
 
+        guard code.utf8.count <= 24_000, language != "markdown" else { return result }
         // Fast diff tinting when language is `diff`
         if language?.lowercased() == "diff" {
             var cursor = code.startIndex
@@ -857,7 +875,6 @@ private struct CodeBlockCard: View {
             return result
         }
 
-        guard code.utf8.count <= 24_000 else { return result }
         let nsRange = NSRange(code.startIndex..<code.endIndex, in: code)
 
         func apply(_ regex: NSRegularExpression, color: Color) {

@@ -135,6 +135,11 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertEqual(Set(messages.map(\.id)).count, 185)
         XCTAssertEqual(messages.first?.content, "fixture 0")
         XCTAssertEqual(messages.last?.content, "fixture 184")
+        _ = try await core.insertMessage(MessageRecord(
+            id: "message-185", threadID: thread.id, role: .assistant, content: "fixture 185", createdAt: timestamp
+        ))
+        await store.reloadThreadMessages(threadID: thread.id)
+        XCTAssertEqual(store.messagesByThread[thread.id]?.map(\.content), (0...185).map { "fixture \($0)" })
         XCTAssertFalse(store.hasOlderMessages(threadID: thread.id))
     }
 

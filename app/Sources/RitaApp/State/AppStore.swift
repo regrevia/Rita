@@ -266,6 +266,8 @@ final class AppStore {
     private var backgroundProbeTask: Task<Void, Never>?
     private var hasBootstrapped = false
     private var olderMessageCursors: [String: MessageHistoryCursor] = [:]
+    @ObservationIgnored private var historyRequests: [String: UUID] = [:]
+    @ObservationIgnored private var loadingOlder: Set<String> = []
     private static let initialMessageLimit = 160
     @ObservationIgnored private lazy var streamingBatcher = StreamingMessageBatcher { [weak self] key, text in
         if let self, self.replyPhases[key.messageID] != .replying {
@@ -1316,18 +1318,19 @@ final class AppStore {
     }
 
     func reloadThreadMessages(threadID: String) async {
-        guard let core = runtimeCore else { return }
-        if let page = try? await core.listMessagePage(threadID: threadID, limit: Self.initialMessageLimit) {
+        guard let core = runtimeCore, streams[threadID] == nil, !preparingTurns.contains(threadID) else { return }
+        let request = UUID()
+        historyRequests[threadID] = request
+        defer { if historyRequests[threadID] == request { historyRequests[threadID] = nil } }
+        if let page = try? await core.listMessagePage(threadID: threadID, limit: Self.initialMessageLimit),
+           historyRequests[threadID] == request {
             // A parallel sibling can finish before other placeholders reach SQLite.
             guard streams[threadID] == nil, !preparingTurns.contains(threadID) else { return }
-            let retainedOlderCount = max(0, (messagesByThread[threadID]?.count ?? 0) - Self.initialMessageLimit)
-            if retainedOlderCount == 0 { olderMessageCursors[threadID] = page.olderCursor }
-            let retainedOlder = (messagesByThread[threadID] ?? []).prefix(retainedOlderCount)
-            var combined = Array(retainedOlder) + page.messages.map { rec in
+            var combined = page.messages.map { rec in
                 prototypeMessage(rec, in: threadID)
             }
             if combined.last?.role == .user,
-               let lastRun = (try? await core.listRuns(threadID: threadID))?.last,
+               let lastRun = try? await core.store.latestRun(threadID: threadID),
                lastRun.status == .failed,
                let err = lastRun.errorMessage, !err.isEmpty {
                 let engine = lastRun.targetKind == "engine" ? EngineID(rawValue: lastRun.targetID) : nil
@@ -1346,6 +1349,15 @@ final class AppStore {
                 ))
             }
             guard streams[threadID] == nil, !preparingTurns.contains(threadID) else { return }
+            guard historyRequests[threadID] == request else { return }
+            // The newest page moves as replies arrive. Retain only a contiguous prefix.
+            if let boundary = page.olderCursor, let existing = messagesByThread[threadID],
+               existing.count > Self.initialMessageLimit,
+               let index = existing.lastIndex(where: { $0.id == boundary.id }) {
+                combined.insert(contentsOf: existing[..<index], at: 0)
+            } else {
+                olderMessageCursors[threadID] = page.olderCursor
+            }
             messagesByThread[threadID] = combined
         }
     }
@@ -1397,15 +1409,17 @@ final class AppStore {
     }
 
     func loadOlderMessages(threadID: String) async {
-        guard let core = runtimeCore, let cursor = olderMessageCursors[threadID] else { return }
-        olderMessageCursors.removeValue(forKey: threadID) // Do not launch duplicate cursor loads.
+        guard let core = runtimeCore, let cursor = olderMessageCursors[threadID],
+              loadingOlder.insert(threadID).inserted else { return }
+        defer { loadingOlder.remove(threadID) }
         do {
             let page = try await core.listMessagePage(threadID: threadID, before: cursor)
+            guard olderMessageCursors[threadID] == cursor else { return }
             let older = page.messages.map { prototypeMessage($0, in: threadID) }
             messagesByThread[threadID] = older + (messagesByThread[threadID] ?? [])
             olderMessageCursors[threadID] = page.olderCursor
         } catch {
-            olderMessageCursors[threadID] = cursor // A transient database error must remain retryable.
+            guard olderMessageCursors[threadID] == cursor else { return }
             lastErrorMessage = error.localizedDescription
         }
     }
@@ -1558,6 +1572,8 @@ final class AppStore {
             for tid in removedThreadIDs {
                 drafts[tid] = nil
                 nextTurns[tid] = nil
+                historyRequests[tid] = nil
+                olderMessageCursors[tid] = nil
                 messagesByThread.removeValue(forKey: tid)
                 pinnedThreadIDs.remove(tid)
             }
@@ -1708,6 +1724,8 @@ final class AppStore {
             threads.removeAll { $0.id == id }
             drafts[id] = nil
             nextTurns[id] = nil
+            historyRequests[id] = nil
+            olderMessageCursors[id] = nil
             messagesByThread.removeValue(forKey: id)
             pinnedThreadIDs.remove(id)
             threadParticipants.removeValue(forKey: id)
@@ -1740,6 +1758,7 @@ final class AppStore {
         do {
             try await core.clearMessages(threadID: threadID)
             nextTurns[threadID] = nil
+            historyRequests[threadID] = nil
             olderMessageCursors[threadID] = nil
             errorByThread[threadID] = nil
             activeRelayByThread[threadID] = nil
@@ -2286,7 +2305,7 @@ final class AppStore {
                         ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, engine: workItem.engine)
                     }
                     accumulated.append(chunk)
-                    streamingBatcher.submit(accumulated, for: streamKey)
+                    streamingBatcher.append(chunk, for: streamKey)
                 case .error(let errorMessage):
                     throw CLIRunnerError.processFailed(exitCode: 1, stderr: errorMessage)
                 case .sessionID(let sessionID):
@@ -2800,7 +2819,7 @@ final class AppStore {
                     for try await chunk in stream {
                         if Task.isCancelled { break }
                         accumulated.append(chunk)
-                        self.streamingBatcher.submit(accumulated, for: streamKey)
+                        self.streamingBatcher.append(chunk, for: streamKey)
                     }
                 } else {
                     let stream = await core.chatEvents(threadID: threadID, engine: selectedEngine,
@@ -2814,7 +2833,7 @@ final class AppStore {
                             capturedSessionID = sid
                         case .text(let chunk):
                             accumulated.append(chunk)
-                            self.streamingBatcher.submit(accumulated, for: streamKey)
+                            self.streamingBatcher.append(chunk, for: streamKey)
                         case .error(let errMsg):
                             throw CLIRunnerError.processFailed(exitCode: 1, stderr: errMsg)
                         }
@@ -2984,10 +3003,8 @@ final class AppStore {
         messageID: String,
         mutate: (inout PrototypeMessage) -> Void
     ) {
-        guard var list = messagesByThread[threadID],
-              let idx = list.firstIndex(where: { $0.id == messageID }) else { return }
-        mutate(&list[idx])
-        messagesByThread[threadID] = list
+        guard let idx = messagesByThread[threadID]?.lastIndex(where: { $0.id == messageID }) else { return }
+        mutate(&messagesByThread[threadID, default: []][idx])
     }
 
     func refreshLeaseState() async {
@@ -3442,9 +3459,8 @@ final class AppStore {
                             }
                             if case .text(let chunk) = event {
                                 acc.append(chunk)
-                                let snap = acc
                                 await MainActor.run {
-                                    self.streamingBatcher.submit(snap, for: streamKey)
+                                    self.streamingBatcher.append(chunk, for: streamKey)
                                 }
                                 // P1-2: Refresh DB heartbeat every 15s during long streaming turns
                                 if Date().timeIntervalSince(lastHeartbeat) >= 15 {

@@ -1399,10 +1399,19 @@ public actor SQLiteStore {
     }
 
     public func listRuns(threadID: String) throws -> [RunRecord] {
+        try queryRuns(threadID: threadID, latestOnly: false)
+    }
+
+    public func latestRun(threadID: String) throws -> RunRecord? {
+        try queryRuns(threadID: threadID, latestOnly: true).first
+    }
+
+    private func queryRuns(threadID: String, latestOnly: Bool) throws -> [RunRecord] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
         SELECT id, thread_id, target_kind, target_id, status, exit_code, error_message, started_at, finished_at
-        FROM runs WHERE thread_id = ? ORDER BY started_at ASC;
+        FROM runs WHERE thread_id = ?
+        ORDER BY \(latestOnly ? "started_at DESC, rowid DESC LIMIT 1" : "started_at ASC, rowid ASC");
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }

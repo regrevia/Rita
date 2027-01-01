@@ -31,7 +31,7 @@ struct RitaDesktopApp: App {
                 }
                 .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
                     store.phone.suspend()
-                    store.phone.restore()
+                    Task { await store.phone.restoreFromDisk() }
                 }
                 .onChange(of: store.selectedProject?.rootPath) { _, _ in
                     Task { await store.projectRootChanged() }

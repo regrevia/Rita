@@ -109,15 +109,16 @@ struct ConversationView: View {
                             }
                         }
 
-                        if visibleMessages.isEmpty {
+                        let rows = visibleMessages
+                        if rows.isEmpty {
                             if groupThreadID == nil, let bot = store.activeBot, !bot.isOnline {
                                 Text(L10n.pick("未就绪，请检查 CLI 安装和登录状态", "Check CLI installation and sign-in"))
                                     .font(.subheadline)
                                     .foregroundStyle(RitaPalette.statusError)
                             }
                         } else {
-                            let latestID = visibleMessages.last?.id
-                            ForEach(visibleMessages) { message in
+                            let latestID = rows.last?.id
+                            ForEach(rows) { message in
                                 let msgAvatar: String? = message.engineID == nil
                                     ? (message.authorKey.flatMap { store.agentAvatars[$0] } ?? "sparkles")
                                     : nil
@@ -188,7 +189,7 @@ struct ConversationView: View {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
-                .onChange(of: store.currentMessages.last?.content.count ?? 0) { _, newLen in
+                .onChange(of: store.currentMessages.last?.content.utf8.count ?? 0) { _, newLen in
                     guard store.searchTargetID == nil, store.isStreaming, newLen > 0 else { return }
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
@@ -1326,6 +1327,14 @@ private struct WorkflowSteps: View {
 }
 
 struct ReplyDocument: View {
+    // Bound live layout even for a single unterminated code fence. Keep the full
+    // message in the store for copy, persistence and the finished document.
+    nonisolated static func liveTail(_ text: String) -> String? {
+        guard text.utf8.count > 24_000 else { return nil }
+        let tail = text.utf8.suffix(4096).drop(while: { $0 & 0xC0 == 0x80 })
+        return "… " + String(decoding: tail, as: UTF8.self)
+    }
+
     let text: String
     let quote: (String) -> Void
     @State private var expanded = false
@@ -1574,6 +1583,11 @@ private struct MessageRowView: View, Equatable {
             if !message.content.isEmpty {
                 if !streaming && message.content.utf8.count > 3000 {
                     ReplyDocument(text: message.content, quote: onQuoteFile)
+                } else if streaming, let tail = ReplyDocument.liveTail(message.content) {
+                    Text(verbatim: tail)
+                        .font(.system(size: 14 * scale))
+                        .lineSpacing(4 * scale)
+                        .textSelection(.enabled)
                 } else {
                     RitaMarkdownView(markdown: message.content)
                 }
