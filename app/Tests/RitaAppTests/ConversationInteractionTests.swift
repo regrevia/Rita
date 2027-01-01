@@ -408,6 +408,8 @@ final class ConversationInteractionTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         let name = try XCTUnwrap(store.bots.first { $0.engineID == .codex }?.name)
         try await press(name + "  " + L10n.pick("运行中", "Running"))
+        XCTAssertNil(store.sidebarSelection)
+        try await press(L10n.pick("运行中的会话", "Running chat"))
         try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
         let fast = try await control(.radioButton, label: L10n.pick("1 秒", "1 s"))
@@ -443,7 +445,11 @@ final class ConversationInteractionTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         let last = try XCTUnwrap(seats.last)
         XCTAssertEqual(last.agent, "workbuddy")
+        let before = store.sidebarSelection
         try await press(last.label)
+        _ = try await control(.button, label: L10n.pick("新建会话", "New chat"))
+        XCTAssertEqual(store.sidebarSelection, before)
+        try await press(thread.title)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
     }
@@ -464,7 +470,11 @@ final class ConversationInteractionTests: XCTestCase {
         window.contentView = NSHostingView(rootView: AgentOffice(store: store).environment(\.accessibilityEnabled, true))
         window.center()
         window.makeKeyAndOrderFront(nil)
+        let before = store.sidebarSelection
         try await press(row.label)
+        _ = try await control(.button, label: L10n.pick("新建会话", "New chat"))
+        XCTAssertEqual(store.sidebarSelection, before)
+        try await press(thread.title)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
         try await press(AgentOffice.name)

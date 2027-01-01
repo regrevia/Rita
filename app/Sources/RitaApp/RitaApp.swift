@@ -29,6 +29,10 @@ struct RitaDesktopApp: App {
                 .task {
                     await store.bootstrap()
                 }
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                    store.phone.suspend()
+                    store.phone.restore()
+                }
                 .onChange(of: store.selectedProject?.rootPath) { _, _ in
                     Task { await store.loadPlugins() }
                 }

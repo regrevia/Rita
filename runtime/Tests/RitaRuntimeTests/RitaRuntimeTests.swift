@@ -461,6 +461,22 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8), "stale\nfresh\ntool\n")
     }
 
+    func testStartTurnRollsBackMessageOnDuplicateRun() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try SQLiteStore(path: dir.appendingPathComponent("test.db").path)
+        let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: dir.path))
+        let thread = try await store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        let run = RunRecord(threadID: thread.id, targetKind: "engine", targetID: "codex", status: .running)
+        try await store.startTurn(message: MessageRecord(threadID: thread.id, role: .user, content: "first"), run: run)
+        do {
+            try await store.startTurn(message: MessageRecord(threadID: thread.id, role: .user, content: "second"), run: run)
+            XCTFail("Duplicate run accepted")
+        } catch is SQLiteStoreError {}
+        let messages = try await store.listMessages(threadID: thread.id)
+        XCTAssertEqual(messages.map(\.content), ["first"])
+    }
+
     func testBindingsAcrossTwoConnectionsAndStaleCleanup() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2161,7 +2177,8 @@ final class RitaRuntimeTests: XCTestCase {
             CLIRunner.extractStreamEvents(engine: .antigravity, line: line, alreadyEmittedText: emitted)
         }
         XCTAssertEqual(parse(#"{"event":"init","conversation_id":"c"}"#), [.sessionID("c")])
-        for kind in ["user_input", "thinking", "tool_result"] {
+        XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"thinking","text_delta":"hidden"}}"#), [.phase(.thinking)])
+        for kind in ["user_input", "tool_result"] {
             XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"\#(kind)","text_delta":"hidden"}}"#), [])
         }
         XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"run_command","state":"ACTIVE","text_delta":"hidden"}}"#), [.phase(.tool)])

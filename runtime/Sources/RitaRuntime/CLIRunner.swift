@@ -581,6 +581,8 @@ public struct CLIRunner: Sendable {
                let kind = step["step_type"] as? String {
                 if kind == "agent_response", let delta = step["text_delta"] as? String, !delta.isEmpty {
                     events.append(.text(delta))
+                } else if ["thinking", "reasoning"].contains(kind) {
+                    events.append(.phase(step["state"] as? String == "DONE" ? .waiting : .thinking))
                 } else if ["tool_call", "tool_use", "run_command"].contains(kind) {
                     events.append(.phase(step["state"] as? String == "DONE" ? .waiting : .tool))
                 }

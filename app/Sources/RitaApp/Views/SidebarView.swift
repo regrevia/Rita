@@ -10,6 +10,7 @@ import RitaProtocol
 /// - Online Agent icons open the usage popover
 struct SidebarView: View {
     @Bindable var store: AppStore
+    @State private var showingPhone = false
     @State private var renamingBot: RitaBotProfile?
     @State private var renamingThread: ThreadRecord?
     @State private var pendingDeleteProject: ProjectRecord?
@@ -65,6 +66,12 @@ struct SidebarView: View {
                     }
 
                     Spacer()
+
+                    RitaIconButton("qrcode", help: L10n.pick("连接 iPhone", "Connect iPhone")) {
+                        showingPhone.toggle()
+                    }
+                    .accessibilityLabel(L10n.pick("连接 iPhone", "Connect iPhone"))
+                    .popover(isPresented: $showingPhone) { PhonePairingView(store: store) }
 
                     RitaIconButton("gearshape", help: L10n.pick("设置与内置插件", "Settings & Built-in Plugins")) {
                         store.showAPIBotSheet = true

@@ -625,12 +625,12 @@ struct ConversationView: View {
                     }
                     .font(.caption.monospacedDigit())
                 }
-                if let quoted = store.quotedMessage {
+                if let quoted = store.quotedMessage?.quoteText {
                     HStack(spacing: 8) {
                         Rectangle()
                             .fill(RitaPalette.slateIndigo)
                             .frame(width: 2.5, height: 18)
-                        Text(quoted.content)
+                        Text(quoted)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1479,13 +1479,15 @@ private struct MessageRowView: View, Equatable {
                 copied = false
             }
         }
-        .disabled(message.content.isEmpty)
+        .disabled(message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         Button(L10n.t("composer.reply"), systemImage: "quote.bubble", action: onQuote)
+            .disabled(message.quoteText == nil)
         Menu(L10n.t("composer.handoff")) {
             ForEach(EngineID.allCases) { engine in
                 Button(engine.displayName) { onHandoff(engine) }
             }
         }
+        .disabled(message.quoteText == nil)
         if message.diffInfo != nil {
             Divider()
             Button(L10n.pick("在右侧查看 Diff", "Show Diff in Inspector"), systemImage: "sidebar.right") {

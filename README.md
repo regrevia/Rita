@@ -133,6 +133,7 @@ cd Rita
 ## 文档 / Documentation
 
 - [插件市场仓库 / Plugin Market](https://github.com/regrevia/rita-market)
+- [iPhone 扫码配对与远程会话](ios/README.md)
 - [纯 CLI 多 Agent 管线](docs/RITA_CLI_PIPELINE.md)
 - [会话模型与供应商额度](docs/MODELS_AND_USAGE.md)
 - [本机性能基线](docs/PERFORMANCE_2026-12-13.md)

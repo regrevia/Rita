@@ -1161,6 +1161,7 @@ async function sendChatMessage(opts = {}) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
+        request_id: globalThis.crypto?.randomUUID?.(),
         thread_id: threadId,
         prompt,
         targets,

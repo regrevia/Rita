@@ -1029,6 +1029,7 @@ public final class LocalServer: @unchecked Sendable {
     }
 
     private struct WebChatRequest: Decodable, Sendable {
+        let requestID: UUID?
         let threadID: String
         let prompt: String
         let engineID: String?
@@ -1040,6 +1041,7 @@ public final class LocalServer: @unchecked Sendable {
         let botID: String?
 
         enum CodingKeys: String, CodingKey {
+            case requestID = "request_id"
             case threadID = "thread_id"
             case prompt
             case engineID = "engine_id"
@@ -1167,7 +1169,7 @@ public final class LocalServer: @unchecked Sendable {
                 }
             }
             let priorMessages = req.contextPolicy == .off ? [] : try await core.store.chatHistory(threadID: thread.id)
-            let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
+            let userMsg = MessageRecord(id: (req.requestID ?? UUID()).uuidString, threadID: thread.id, role: .user, content: prompt)
             _ = try await core.insertMessage(userMsg)
             emitSSE(["type": "user_saved", "message_id": userMsg.id])
 
@@ -1364,6 +1366,7 @@ public final class LocalServer: @unchecked Sendable {
                     }
                 }
             }
+            await core.eventBus.publish(topic: .runCompleted, threadID: thread.id, payload: .object(["source": .string("web")]))
         } catch {
             emitSSE(["type": "error", "message": error.localizedDescription])
         }

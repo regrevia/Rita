@@ -6,6 +6,23 @@ import XCTest
 
 @MainActor
 final class AppStoreCancellationTests: XCTestCase {
+    func testPhonePairingIsDirectionalAndDoesNotReplaceAnOpenInvitation() throws {
+        let key = Pairing()
+        let scanned = try XCTUnwrap(Pairing(code: key.code))
+        let request = MobilePacket(action: "refresh")
+        let payload = try scanned.seal(request, from: "phone")
+        XCTAssertEqual(try key.open(payload, from: "phone"), request)
+        XCTAssertThrowsError(try key.open(payload, from: "mac"))
+        XCTAssertThrowsError(try Pairing().open(payload, from: "phone"))
+        let link = DeviceLink()
+        link.begin(key)
+        link.begin(Pairing())
+        XCTAssertTrue(link.pairing)
+        XCTAssertFalse(link.paired)
+        link.cancelPairing()
+        XCTAssertFalse(link.pairing)
+    }
+
     func testIdleMentionsContinuePreviousReplyOrKeepDraftWithoutContext() async throws {
         let fixture = try await makeStore()
         let store = fixture.store
@@ -73,6 +90,13 @@ final class AppStoreCancellationTests: XCTestCase {
         store.composerText = "draft A"
         let quote = PrototypeMessage(role: .assistant, authorName: "A", content: "source")
         store.quotedMessage = quote
+        for body in ["", " \n\t", "\u{200B}\u{FEFF}"] {
+            let empty = PrototypeMessage(role: .assistant, authorName: "B", content: body)
+            store.quotedMessage = empty
+            store.handoffMessage(empty, to: .claude)
+            XCTAssertEqual(store.quotedMessage, quote)
+            XCTAssertEqual(store.composerText, "draft A")
+        }
         store.attachFile(path: fixture.root.path)
         await store.handleSidebarSelectionChange(.thread(other.id))
         XCTAssertTrue(store.composerText.isEmpty)

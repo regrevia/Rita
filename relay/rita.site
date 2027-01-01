@@ -1,0 +1,6 @@
+rita.regrevia.com {
+    @relay path /link /health
+    reverse_proxy @relay 127.0.0.1:18749
+    root * /opt/rita-relay/public
+    file_server
+}

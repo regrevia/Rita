@@ -9,6 +9,7 @@ struct APIBotSettingsView: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var showingPhone = false
     @State private var name = ""
     @State private var selectedAvatar = "sparkles"
     @State private var baseURL = "https://api.openai.com/v1"
@@ -30,6 +31,10 @@ struct APIBotSettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
+                Button { showingPhone.toggle() } label: {
+                    Label(L10n.pick("连接 iPhone", "Connect iPhone"), systemImage: "qrcode")
+                }
+                .popover(isPresented: $showingPhone) { PhonePairingView(store: store) }
                 Section(L10n.pick("群聊", "Group Chat")) {
                     Picker(L10n.pick("Rita 分工", "Rita routing"), selection: $store.plannerRaw) {
                         Text(L10n.pick("仅内置调度", "Local only")).tag("")

@@ -88,6 +88,11 @@ struct PrototypeMessage: Identifiable, Equatable {
     var content: String
     let codeSnippet: String?
     let codeLanguage: String?
+    var quoteText: String? {
+        guard errorText == nil else { return nil }
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: "\u{200B}\u{FEFF}")))
+        return text.isEmpty ? nil : text
+    }
     let replyPreview: String?
     let attachments: [MessageAttachment]
     let timestamp: Date
@@ -272,7 +277,7 @@ final class AppStore {
 
     var projects: [ProjectRecord] = []
     var threads: [ThreadRecord] = []
-    var engines: [EngineRecord] = []
+    var engines: [EngineRecord] = [] { didSet { if let mobileThread { schedulePhoneUpdate(mobileThread) } } }
     var apiBots: [APIBotRecord] = []
     var providerBalances: [String: ProviderUsage] = [:]
     var usageError: String?
@@ -402,9 +407,25 @@ final class AppStore {
     var activeEngineID: EngineID = .codex
     var activeAPIBotID: String?
 
-    var messagesByThread: [String: [PrototypeMessage]] = [:]
+    let phone = DeviceLink()
+    private var phoneStream: UUID?
+    private var phoneUpdate: Task<Void, Never>?
+    private(set) var mobileThread: String? = UserDefaults.standard.string(forKey: "rita.mobile.thread") {
+        didSet { UserDefaults.standard.set(mobileThread, forKey: "rita.mobile.thread") }
+    }
+
+    var messagesByThread: [String: [PrototypeMessage]] = [:] {
+        didSet { if let mobileThread { schedulePhoneUpdate(mobileThread) } }
+    }
     var composerText: String = ""
-    var quotedMessage: PrototypeMessage?
+    private var quote: PrototypeMessage?
+    var quotedMessage: PrototypeMessage? {
+        get { quote }
+        set {
+            if let newValue, newValue.quoteText == nil { return }
+            quote = newValue
+        }
+    }
     var pendingAttachments: [MessageAttachment] = []
 
     var isProbingEngines = false
@@ -950,7 +971,7 @@ final class AppStore {
 
         // Ensure a backing project exists for SQLite FK even if user hasn't added any code workspace yet
         let projectID: String
-        if let pid = selectedProjectID ?? projects.first?.id {
+        if let pid = projects.first(where: { $0.rootPath == workingDirectory })?.id ?? selectedProjectID ?? projects.first?.id {
             projectID = pid
         } else {
             let docsRoot = (FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.path ?? NSHomeDirectory()) + "/Rita"
@@ -990,6 +1011,7 @@ final class AppStore {
             threads.insert(created, at: 0)
             messagesByThread[created.id] = []
             expandedAgentIDs.insert(bot.id)
+            selectedProjectID = projectID
             selectedThreadID = created.id
             sidebarSelection = .thread(created.id)
         } catch {
@@ -1222,6 +1244,8 @@ final class AppStore {
                 await reloadThreadMessages(threadID: selectedThreadID)
             }
 
+            configurePhone()
+            phone.restore()
             // All non-visual startup work happens after the recent conversation is usable.
             async let controlPlane: Void = startLocalControlPlane(core: core, config: config)
             async let plugins: Void = loadPlugins()
@@ -2053,6 +2077,7 @@ final class AppStore {
             let speaker = takeSpeaker(in: threadID, stream: id)
             let tail = speakerChoices.removeValue(forKey: threadID)?.botIDs ?? []
             streams[threadID] = nil
+            schedulePhoneUpdate(threadID)
             if let speaker, !Task.isCancelled, nextTurns[threadID] == nil,
                activeRelayByThread[threadID]?.status != .waitingUser,
                messagesByThread[threadID]?.last?.errorText == nil {
@@ -2068,6 +2093,7 @@ final class AppStore {
     }
 
     func handoffMessage(_ message: PrototypeMessage, to engine: EngineID) {
+        guard message.quoteText != nil else { return }
         activeAPIBotID = nil
         activeEngineID = engine
         quotedMessage = message
@@ -2149,7 +2175,7 @@ final class AppStore {
         )
         let replyToID = quotedMessage?.id
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt,
-                                       replyPreview: quotedMessage?.content, attachments: pendingAttachments)
+                                       replyPreview: quotedMessage?.quoteText, attachments: pendingAttachments)
         let prompt = promptWithContext(userMsg)
         messagesByThread[threadID, default: []].append(userMsg)
         composerText = ""
@@ -2598,7 +2624,7 @@ final class AppStore {
                   composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawTrimmed else { return }
         }
         let currentAttachments = pendingAttachments
-        let replyPreview = quotedMessage?.content
+        let replyPreview = quotedMessage?.quoteText
         let replyToID = quotedMessage?.id
         let needsGitContext = includeGitContext
         let userMsg = PrototypeMessage(
@@ -2640,9 +2666,13 @@ final class AppStore {
             lastErrorMessage = L10n.pick("工作区或 Agent 已变更，请重新发送", "Workspace or agent changed. Send again.")
             return false
         }
-        let history: [ChatHistoryItem]
+        var history: [ChatHistoryItem]
         do { history = draft == nil ? try await core.store.chatHistory(threadID: threadID) : [] }
         catch { lastErrorMessage = error.localizedDescription; return false }
+        if let replyToID, let index = history.lastIndex(where: { $0.id == replyToID && $0.role == .assistant }),
+           basePrompt.hasSuffix(L10n.pick("接着上一条继续", "Continue from the last reply")) {
+            history = Array(history[...index].suffix(2))
+        }
         let trimmed = userMsg.content
         let targetName = selectedBot?.name ?? selectedEngine.displayName
         let participantKey = selectedBot.map { "api:\($0.id)" } ?? "engine:\(selectedEngine.rawValue)"
@@ -2659,18 +2689,8 @@ final class AppStore {
             }
         }
 
-        errorByThread.removeValue(forKey: threadID)
-        messagesByThread[threadID, default: []].append(userMsg)
-        // Persist user message
-        _ = try? await core.insertMessage(MessageRecord(
-            id: userMsg.id,
-            threadID: threadID,
-            role: .user,
-            content: trimmed,
-            replyToID: replyToID,
-            attachmentPaths: userMsg.attachments.map(\.path)
-        ))
-
+        let record = MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: trimmed,
+                                   replyToID: replyToID, attachmentPaths: userMsg.attachments.map(\.path))
         let runID = UUID().uuidString
         let runRecord = RunRecord(
             id: runID,
@@ -2679,7 +2699,13 @@ final class AppStore {
             targetID: selectedBot?.id ?? selectedEngine.rawValue,
             status: .running
         )
-        _ = try? await core.insertRun(runRecord)
+        do { try await core.store.startTurn(message: record, run: runRecord) }
+        catch {
+            lastErrorMessage = L10n.pick("无法保存会话，请重试", "Could not save the conversation. Try again.")
+            return false
+        }
+        errorByThread.removeValue(forKey: threadID)
+        messagesByThread[threadID, default: []].append(userMsg)
 
         let assistantMsgID = UUID().uuidString
         let placeholder = PrototypeMessage(
@@ -3475,6 +3501,134 @@ final class AppStore {
         Task {
             guard streams[threadID]?.task == task else { return }
             await core.relayCoordinator.registerActiveTask(task, for: threadID)
+        }
+    }
+}
+
+extension AppStore {
+    func bindPhone() -> Pairing? {
+        guard !phone.paired, !phone.pairing, let selectedThreadID else { return nil }
+        let key = Pairing()
+        configurePhone()
+        mobileThread = selectedThreadID
+        phone.begin(key)
+        return key
+    }
+
+    func shareCurrentThread() async {
+        guard phone.paired, let selectedThreadID else { return }
+        mobileThread = selectedThreadID
+        phoneStream = nil
+        phone.suspend()
+        phone.restore()
+    }
+
+    private func configurePhone() {
+        phone.onUnpair = { [weak self] in
+            self?.mobileThread = nil
+            self?.phoneStream = nil
+        }
+        phone.handler = { [weak self] command in
+            await self?.receiveMobile(command)
+        }
+    }
+
+    private func mobileBusy(_ id: String) -> Bool {
+        streams[id] != nil || preparingTurns.contains(id) || planning.contains(id)
+            || activeRelayByThread[id]?.status == .running || activeRelayByThread[id]?.status == .waitingUser
+    }
+
+    private func phoneAgents(_ id: String) -> [EngineID] {
+        guard let thread = threads.first(where: { $0.id == id }) else { return [] }
+        if isDirectBotThread(thread) {
+            guard thread.apiBotID == nil, let agent = thread.engineID,
+                  engines.contains(where: { $0.id == agent && $0.status == .ready }) else { return [] }
+            return [agent]
+        }
+        return orderedOnlineEngines(in: id)
+    }
+
+    private func mobilePanels(_ id: String) -> [InspectorPanelDefinition] {
+        guard selectedThreadID == id, pluginRoot == selectedProject?.rootPath else { return [] }
+        return registeredInspectorPanels.filter { $0.pluginID != nil && $0.renderMode == .declarative }
+    }
+
+    private func receiveMobile(_ command: MobilePacket) async {
+        guard let core = runtimeCore else { return }
+        guard let id = mobileThread else { await pushPhone(); return }
+        switch command.action {
+        case "sync", "refresh":
+            if streams[id] == nil { await reloadThreadMessages(threadID: id) }
+        case "stop":
+            if let owner = phoneStream, streams[id]?.id == owner { streams[id]?.task.cancel() }
+        case "panel":
+            guard let panel = mobilePanels(id).first(where: { $0.id == command.engine }),
+                  let plugin = panel.pluginID,
+                  let result = try? await renderPluginPanel(pluginID: plugin, panelID: panel.id),
+                  mobileThread == id, selectedThreadID == id else { await pushPhone(error: true); return }
+            await pushPhone(detail: String(result.mobileText.prefix(3000)))
+            return
+        case "send":
+            let text = command.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !mobileBusy(id), !text.isEmpty, text.count <= 8000,
+                  let thread = threads.first(where: { $0.id == id }),
+                  let project = projects.first(where: { $0.id == thread.projectID }),
+                  let engine = phoneAgents(id).first(where: { $0.displayName == command.engine }) else {
+                await pushPhone(error: true)
+                return
+            }
+            preparingTurns.insert(id)
+            let item = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: text)
+            let directory = RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)
+            let sent = await sendSingle(item, threadID: id, replyToID: nil, basePrompt: text, draft: nil,
+                                        selectedBot: nil, selectedEngine: engine, workingDir: directory,
+                                        chosenModel: model(threadID: id, botID: "engine:" + engine.rawValue),
+                                        needsGitContext: includeGitContext, core: core)
+            preparingTurns.remove(id)
+            guard mobileThread == id else { return }
+            guard sent else { await pushPhone(error: true); return }
+            phoneStream = streams[id]?.id
+        default: return
+        }
+        await pushPhone()
+    }
+
+    private func pushPhone(error: Bool = false, detail: String = "") async {
+        guard phone.connected else { return }
+        guard let id = mobileThread, let thread = threads.first(where: { $0.id == id }) else {
+            await phone.publish(MobilePacket(action: "state", title: L10n.pick("请在 Mac 选择会话", "Choose a chat on Mac")))
+            return
+        }
+        let lines = (messagesByThread[id] ?? []).suffix(32).compactMap { message -> MobileLine? in
+            guard message.role != .system else { return nil }
+            let text = message.errorText != nil ? L10n.pick("回复未完成", "Incomplete reply") : message.content
+            guard !text.isEmpty else { return nil }
+            let preview = text.utf8.count > 6000 ? "…" + String(decoding: text.utf8.suffix(6000), as: UTF8.self) : text
+            return MobileLine(id: message.id, author: message.authorName, text: preview, mine: message.role == .user)
+        }
+        let panels = mobilePanels(id).map { PhonePanel(id: $0.id, title: $0.title) }
+        await phone.publish(MobilePacket(action: "state", title: thread.title, agents: phoneAgents(id).map(\.displayName),
+                                         lines: lines, panels: panels, detail: detail, busy: mobileBusy(id),
+                                         canStop: phoneStream != nil && streams[id]?.id == phoneStream, error: error))
+    }
+
+    private func schedulePhoneUpdate(_ id: String) {
+        guard id == mobileThread, phone.connected, phoneUpdate == nil else { return }
+        phoneUpdate = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            self?.phoneUpdate = nil
+            await self?.pushPhone()
+        }
+    }
+}
+
+private extension UIElementDescriptor {
+    var mobileText: String {
+        switch self {
+        case .label(let text, _): return text
+        case .monospacedMetric(let name, let value, _), .ringGauge(let name, _, let value, _, _): return name + "  " + value
+        case .stack(_, let items): return items.map(\.mobileText).filter { !$0.isEmpty }.joined(separator: "\n")
+        case .actionButton: return ""
         }
     }
 }

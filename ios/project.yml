@@ -1,0 +1,26 @@
+name: Rita
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  Rita:
+    type: application
+    platform: iOS
+    sources:
+      - Rita
+      - ../app/Sources/RitaApp/DeviceLink.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.regrevia.rita
+        PRODUCT_NAME: Rita
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: 扫描 Mac 版 Rita 的二维码以连接此 iPhone。
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 1
+        CODE_SIGN_STYLE: Automatic

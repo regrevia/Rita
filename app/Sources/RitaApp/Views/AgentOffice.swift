@@ -37,6 +37,7 @@ struct AgentOffice: View {
     @Environment(\.ritaScale) private var scale
     @State private var snapshot: [String: Set<String>] = [:]
     @State private var expanded = false
+    @State private var selectedSeat: String?
 
     static var name: String { L10n.pick("Agent 办公室", "Agent Office") }
 
@@ -89,7 +90,7 @@ struct AgentOffice: View {
                 let pitch = min(48 * scale, max(28, available))
                 let strip = HStack(spacing: 0) {
                     ForEach(seats, id: \.botID) { row in
-                        Button { jump(row) } label: {
+                        Button { selectedSeat = row.botID } label: {
                             VStack(spacing: 3) {
                                 EngineIconView(engine: EngineID(rawValue: row.agent), customAvatar: store.agentAvatars[row.botID],
                                                size: min(31, (pitch - 4) / scale))
@@ -103,7 +104,15 @@ struct AgentOffice: View {
                             }
                         }
                         .buttonStyle(OfficeButtonStyle())
-                        .help(row.title.isEmpty ? row.label : row.label + "\n" + row.title)
+                        .help(row.label)
+                        .popover(isPresented: Binding(
+                            get: { selectedSeat == row.botID },
+                            set: { if !$0 && selectedSeat == row.botID { selectedSeat = nil } }
+                        ), arrowEdge: .trailing) {
+                            if let bot = store.bots.first(where: { $0.id == row.botID }) {
+                                sessions(bot, row, rows)
+                            }
+                        }
                         .accessibilityLabel(row.label)
                     }
                 }
@@ -159,6 +168,64 @@ struct AgentOffice: View {
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }
+    }
+
+    private func sessions(_ bot: RitaBotProfile, _ seat: OfficeMember, _ rows: [OfficeMember]) -> some View {
+        let active = rows.filter { $0.botID == bot.id && $0.status != "idle" }.compactMap(\.thread)
+        let direct = store.directThreads(for: bot).map(\.id).filter { !active.contains($0) }
+        let ids = active + direct
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(seat.label).font(.headline)
+            Button { start(bot) } label: {
+                Label(L10n.pick("新建会话", "New chat"), systemImage: "square.and.pencil")
+            }.buttonStyle(.plain)
+            Menu {
+                ForEach(store.projects) { project in
+                    Button(project.name) { start(bot, project.rootPath) }
+                }
+                Divider()
+                Button(L10n.pick("其他文件夹…", "Other folder…")) {
+                    selectedSeat = nil
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.begin { result in
+                        if result == .OK, let path = panel.url?.path { start(bot, path) }
+                    }
+                }
+            } label: {
+                Label(L10n.pick("选择工作区", "Choose workspace"), systemImage: "folder")
+            }.menuStyle(.borderlessButton)
+            if !ids.isEmpty {
+                Divider()
+                let list = VStack(spacing: 2) {
+                    ForEach(ids, id: \.self) { id in
+                        let thread = store.threads.first(where: { $0.id == id })
+                        let title = thread?.title ?? L10n.pick("运行中的会话", "Running chat")
+                        Button {
+                            selectedSeat = nil
+                            Task { await store.openActivity(id) }
+                        } label: {
+                            HStack {
+                                Text(title).lineLimit(1)
+                                Spacer()
+                                if id == store.selectedThreadID { Image(systemName: "checkmark") }
+                            }.padding(.horizontal, 6).frame(height: 28).contentShape(Rectangle())
+                        }.buttonStyle(OfficeButtonStyle()).accessibilityLabel(title).help(thread?.worktreePath ?? title)
+                    }
+                }
+                if ids.count <= 7 {
+                    list
+                } else {
+                    ScrollView { list }.frame(height: 210)
+                }
+            }
+        }.padding(14).frame(width: 260)
+    }
+
+    private func start(_ bot: RitaBotProfile, _ path: String? = nil) {
+        selectedSeat = nil
+        Task { await store.createDirectThread(for: bot, workingDirectory: path) }
     }
 
     private func jump(_ member: OfficeMember) {

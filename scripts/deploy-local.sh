@@ -109,7 +109,11 @@ codesign --verify --deep --strict "${STAGE_APP}"
 
 echo "==> [5/5] Atomically replacing ${TARGET_APP}..."
 mkdir -p "${INSTALL_DIR}"
-pkill -x "${APP_NAME}" 2>/dev/null || true
+for pid in $(pgrep -x "${APP_NAME}" || true); do
+  if [[ "$(ps -p "$pid" -o comm=)" == "${TARGET_APP}/Contents/MacOS/${APP_NAME}" ]]; then
+    kill "$pid"
+  fi
+done
 sleep 0.2
 
 NEW_TEMP_TARGET="${INSTALL_DIR}/.${APP_NAME}.app.new.$$"

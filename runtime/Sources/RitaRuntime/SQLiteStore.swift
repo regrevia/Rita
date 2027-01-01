@@ -1029,6 +1029,13 @@ public actor SQLiteStore {
 
     // MARK: - Messages & Runs
 
+    public func startTurn(message: MessageRecord, run: RunRecord) throws {
+        try withDirectWriteTransaction { _, _ in
+            _ = try insertMessage(message)
+            _ = try insertRun(run)
+        }
+    }
+
     public func insertMessage(_ message: MessageRecord) throws -> MessageRecord {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let attached = !message.attachmentPaths.isEmpty
