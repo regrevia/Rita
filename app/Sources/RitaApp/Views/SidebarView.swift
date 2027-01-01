@@ -31,55 +31,6 @@ struct SidebarView: View {
         List(selection: $store.sidebarSelection) {
             // MARK: - Compact Icon-First Top Bar (Core + Plugin-Extensible `sidebar.top` Slot)
             Section {
-                HStack(spacing: 4) {
-                    RitaIconButton("square.and.pencil", help: L10n.t("sidebar.new_chat")) {
-                        Task { await store.createNewThread() }
-                    }
-                    .accessibilityLabel(L10n.t("sidebar.new_chat"))
-
-                    RitaIconButton("clock.arrow.circlepath", help: L10n.t("sidebar.automation")) {
-                        store.sidebarSelection = .automation
-                    }
-                    .background(
-                        store.sidebarSelection == .automation ? Color.primary.opacity(0.09) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
-                    .accessibilityLabel(L10n.t("sidebar.automation"))
-
-                    if pluginMarketEnabled {
-                        ZStack(alignment: .topTrailing) {
-                            RitaIconButton("puzzlepiece.extension", help: L10n.t("sidebar.plugins")) {
-                                store.sidebarSelection = .marketplace
-                            }
-                            .background(
-                                store.sidebarSelection == .marketplace ? Color.primary.opacity(0.09) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                            .accessibilityLabel(L10n.t("sidebar.plugins"))
-                            if !store.pluginConflicts.isEmpty {
-                                Circle()
-                                    .fill(RitaPalette.statusWarning)
-                                    .frame(width: 5, height: 5)
-                                    .offset(x: -2, y: 2)
-                            }
-                        }
-                    }
-
-                    Spacer()
-
-                    RitaIconButton("qrcode", help: L10n.pick("连接 iPhone", "Connect iPhone")) {
-                        showingPhone.toggle()
-                    }
-                    .accessibilityLabel(L10n.pick("连接 iPhone", "Connect iPhone"))
-                    .popover(isPresented: $showingPhone) { PhonePairingView(store: store) }
-
-                    RitaIconButton("gearshape", help: L10n.pick("设置与内置插件", "Settings & Built-in Plugins")) {
-                        store.showAPIBotSheet = true
-                    }
-                    .accessibilityLabel(L10n.pick("设置", "Settings"))
-                }
-                .padding(.vertical, 2)
-
                 // Plugin-registered `sidebar.top` items (folded icon-first when > 3)
                 let pluginItems = store.pluginSidebarItems
                 let visiblePluginItems = showAllPluginTopItems ? pluginItems : Array(pluginItems.prefix(3))
@@ -271,6 +222,55 @@ struct SidebarView: View {
         .listStyle(.sidebar)
         .onChange(of: store.sidebarSelection) { _, newValue in
             Task { await store.handleSidebarSelectionChange(newValue) }
+        }
+        // Keep individual toolbar actions accessible outside the selectable List row.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack(spacing: 4) {
+                RitaIconButton("square.and.pencil", help: L10n.t("sidebar.new_chat")) {
+                    Task { await store.createNewThread() }
+                }
+                .accessibilityLabel(L10n.t("sidebar.new_chat"))
+                RitaIconButton("clock.arrow.circlepath", help: L10n.t("sidebar.automation")) {
+                    store.sidebarSelection = .automation
+                }
+                .background(
+                    store.sidebarSelection == .automation ? Color.primary.opacity(0.09) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .accessibilityLabel(L10n.t("sidebar.automation"))
+                if pluginMarketEnabled {
+                    ZStack(alignment: .topTrailing) {
+                        RitaIconButton("puzzlepiece.extension", help: L10n.t("sidebar.plugins")) {
+                            store.sidebarSelection = .marketplace
+                        }
+                        .background(
+                            store.sidebarSelection == .marketplace ? Color.primary.opacity(0.09) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .accessibilityLabel(L10n.t("sidebar.plugins"))
+                        if !store.pluginConflicts.isEmpty {
+                            Circle()
+                                .fill(RitaPalette.statusWarning)
+                                .frame(width: 5, height: 5)
+                                .offset(x: -2, y: 2)
+                        }
+                    }
+                }
+                Spacer()
+                RitaIconButton("qrcode", help: L10n.pick("连接 iPhone", "Connect iPhone")) {
+                    showingPhone.toggle()
+                }
+                .accessibilityLabel(L10n.pick("连接 iPhone", "Connect iPhone"))
+                .popover(isPresented: $showingPhone) { PhonePairingView(store: store) }
+                RitaIconButton("gearshape", help: L10n.pick("设置与内置插件", "Settings & Built-in Plugins")) {
+                    store.showAPIBotSheet = true
+                }
+                .accessibilityLabel(L10n.pick("设置", "Settings"))
+            }
+            .padding(.vertical, 2)
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .accessibilityElement(children: .contain)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
