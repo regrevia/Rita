@@ -262,6 +262,9 @@ final class AppStore {
     private var olderMessageCursors: [String: MessageHistoryCursor] = [:]
     private static let initialMessageLimit = 160
     @ObservationIgnored private lazy var streamingBatcher = StreamingMessageBatcher { [weak self] key, text in
+        if let self, self.replyPhases[key.messageID] != .replying {
+            self.replyPhases[key.messageID] = .replying
+        }
         self?.updateAssistantMessage(threadID: key.threadID, messageID: key.messageID) { message in
             message.content = text
         }
@@ -445,6 +448,9 @@ final class AppStore {
         sidebarSelection = .thread(id)
         if streams[id] == nil && messagesByThread[id] != nil { await reloadThreadMessages(threadID: id) }
     }
+
+    // Ephemeral state belongs to a specific reply, never to the last row of a thread.
+    private(set) var replyPhases: [String: AgentPhase] = [:]
 
     var typingAgentsByThread: [String: [EngineID]] = [:]
 
@@ -2182,6 +2188,7 @@ final class AppStore {
         let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: workItem.messageID)
         defer {
             streamingBatcher.flush(streamKey)
+            replyPhases[workItem.messageID] = nil
             clearTyping(workItem.engine, in: threadID)
         }
         let participantKey = "engine:\(workItem.engine.rawValue)"
@@ -2205,7 +2212,7 @@ final class AppStore {
             for try await event in stream {
                 if Task.isCancelled { break }
                 switch event {
-                case .phase: break
+                case .phase(let phase): replyPhases[workItem.messageID] = phase
                 case .text(let chunk):
                     if accumulated.isEmpty {
                         ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, engine: workItem.engine)
@@ -2641,7 +2648,11 @@ final class AppStore {
 
         startStream(threadID, singleMember: participantKey) {
             let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: assistantMsgID)
-            defer { self.streamingBatcher.flush(streamKey) }
+            self.replyPhases[assistantMsgID] = .waiting
+            defer {
+                self.streamingBatcher.flush(streamKey)
+                self.replyPhases[assistantMsgID] = nil
+            }
             var accumulated = ""
             var capturedSessionID: String?
             do {
@@ -2669,11 +2680,16 @@ final class AppStore {
                 ) : nil
                 defer { withExtendedLifetime(lease) {} }
                 try Task.checkCancellation()
-                let (preTurnCheckpoint, truth) = await Task.detached {
+                let preparation = Task.detached {
                     let checkpoint = lease == nil ? nil : workingDir.flatMap { core.worktreeManager.captureCheckpoint(repoPath: $0) }
-                    let context = needsGitContext ? workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) } : nil
+                    let context = needsGitContext && !Task.isCancelled ? workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) } : nil
                     return (checkpoint, context)
-                }.value
+                }
+                let (preTurnCheckpoint, truth) = await withTaskCancellationHandler {
+                    await preparation.value
+                } onCancel: {
+                    preparation.cancel()
+                }
                 let promptText = truth.map { $0 + "\n\n" + basePrompt } ?? basePrompt
                 try Task.checkCancellation()
                 // Runtime Hook: `before_run` (allows enabled plugins to inject context or inspect the run)
@@ -2711,7 +2727,7 @@ final class AppStore {
                     for try await event in stream {
                         if Task.isCancelled { break }
                         switch event {
-                        case .phase: break
+                        case .phase(let phase): self.replyPhases[assistantMsgID] = phase
                         case .sessionID(let sid):
                             capturedSessionID = sid
                         case .text(let chunk):
@@ -2757,7 +2773,7 @@ final class AppStore {
                 }
                 // Compute lightweight post-turn Git diff summary for inline change pill & checkpoint rollback
                 var turnDiff: TurnDiffInfo?
-                if lease != nil, finalStatus != .cancelled, let workingDir,
+                if lease != nil, finalStatus != .cancelled, let workingDir, let preTurnCheckpoint,
                    let summary = await Task.detached(operation: {
                        core.worktreeManager.diffSummary(repoPath: workingDir, since: preTurnCheckpoint)
                    }).value {
@@ -3259,7 +3275,11 @@ final class AppStore {
                 let runRecordID = UUID().uuidString
                 let placeholderID = UUID().uuidString
                 let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: placeholderID)
-                defer { self.streamingBatcher.flush(streamKey) }
+                self.replyPhases[placeholderID] = .waiting
+                defer {
+                    self.streamingBatcher.flush(streamKey)
+                    self.replyPhases[placeholderID] = nil
+                }
                 _ = try? await core.insertRun(RunRecord(
                     id: runRecordID,
                     threadID: threadID,
@@ -3333,6 +3353,11 @@ final class AppStore {
                                 throw CLIRunnerError.processFailed(exitCode: 1, stderr: message)
                             }
                             progress.record(event)
+                            if case .phase(let phase) = event {
+                                await MainActor.run {
+                                    if self.replyPhases[placeholderID] != nil { self.replyPhases[placeholderID] = phase }
+                                }
+                            }
                             if case .text(let chunk) = event {
                                 acc.append(chunk)
                                 let snap = acc

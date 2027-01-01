@@ -158,22 +158,58 @@ public struct WorktreeManager: Sendable {
         }
     }
 
+    // Optional turn metadata must never hold the workspace lease indefinitely.
+    // Drain even after reaching the context budget, and bound both output and exit waits.
+    static func turnGit(_ args: [String], in directory: String, deadline: ContinuousClock.Instant) -> String? {
+        guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.currentDirectoryURL = URL(fileURLWithPath: directory)
+        process.arguments = args
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        let handle = pipe.fileHandleForReading
+        do { try process.run() } catch { return nil }
+        defer {
+            if process.isRunning { process.terminate() }
+            try? handle.close()
+        }
+        var fd = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            let ready = poll(&fd, 1, 50)
+            if ready < 0 && errno != EINTR { return nil }
+            guard ready > 0 else { continue }
+            let count = read(fd.fd, &buffer, buffer.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count >= 0 else { return nil }
+            if count == 0 {
+                while process.isRunning && !Task.isCancelled && ContinuousClock.now < deadline {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                guard !process.isRunning, process.terminationStatus == 0 else { return nil }
+                return String(decoding: data, as: UTF8.self)
+            }
+            data.append(contentsOf: buffer.prefix(min(count, 4096 - data.count)))
+        }
+        return nil
+    }
+
     /// Captures a non-intrusive Git snapshot SHA before an Agent turn (zero commits, zero stash list entries).
     public func captureCheckpoint(repoPath: String) -> String? {
         guard FileManager.default.fileExists(atPath: (repoPath as NSString).appendingPathComponent(".git")) else {
             return nil
         }
-        if let stashSHA = try? runGit(args: ["stash", "create"], in: repoPath)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !stashSHA.isEmpty {
-            return stashSHA
-        }
-        if let headSHA = try? runGit(args: ["rev-parse", "HEAD"], in: repoPath)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !headSHA.isEmpty {
-            return headSHA
-        }
-        return nil
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        // Only a successful empty stash means HEAD is a safe baseline for tracked files.
+        guard let stash = Self.turnGit(["stash", "create"], in: repoPath, deadline: deadline) else { return nil }
+        let sha = stash.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sha.isEmpty { return sha }
+        return Self.turnGit(["rev-parse", "--verify", "HEAD"], in: repoPath, deadline: deadline)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Computes exact `(filesChanged, insertions, deletions)` since a pre-turn checkpoint SHA.
@@ -182,7 +218,7 @@ public struct WorktreeManager: Sendable {
             return nil
         }
         let args = checkpoint.map { ["diff", "--shortstat", $0] } ?? ["diff", "--shortstat"]
-        guard let raw = try? runGit(args: args, in: repoPath)
+        guard let raw = Self.turnGit(args, in: repoPath, deadline: .now.advanced(by: .seconds(3)))?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
             return nil

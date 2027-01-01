@@ -339,7 +339,7 @@ public struct CLIRunner: Sendable {
 
                 let combinedError = Self.formatCLIError(
                     structuredErrors: structuredErrs,
-                    rawStderr: finalErr
+                    rawStderr: finalErr, engine: engine
                 )
 
                 if proc.terminationStatus == 0 && structuredErrs.isEmpty {
@@ -653,7 +653,12 @@ public struct CLIRunner: Sendable {
         return events
     }
 
-    public static func formatCLIError(structuredErrors: [String], rawStderr: String) -> String {
+    public static func formatCLIError(structuredErrors: [String], rawStderr: String, engine: EngineID? = nil) -> String {
+        if engine == .dsh, rawStderr.localizedCaseInsensitiveContains("token"),
+           rawStderr.localizedCaseInsensitiveContains("not set"),
+           rawStderr.localizedCaseInsensitiveContains("provider") {
+            return "DSH headless 未配置供应商凭据，请在 DSH 中配置后重试。"
+        }
         let cleanedStderrLines = rawStderr
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

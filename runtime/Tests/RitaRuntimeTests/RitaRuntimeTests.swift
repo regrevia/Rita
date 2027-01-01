@@ -862,6 +862,21 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(ready, false)
     }
 
+    func testTurnGitBoundsStalledMetadataAndLargeOutput() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let start = ContinuousClock.now
+        let stalled = WorktreeManager.turnGit(["-c", "alias.stall=!exec sleep 5", "stall"],
+                                             in: root.path, deadline: start.advanced(by: .milliseconds(150)))
+        XCTAssertNil(stalled)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        let large = WorktreeManager.turnGit(["-c", "alias.large=!head -c 262144 /dev/zero", "large"],
+                                           in: root.path, deadline: .now.advanced(by: .seconds(2)))
+        XCTAssertEqual(large?.utf8.count, 4096)
+        let failure = CLIRunner.formatCLIError(structuredErrors: [], rawStderr: "provider token variable is not set", engine: .dsh)
+        XCTAssertTrue(failure.contains("DSH headless"))
+    }
+
     func testWorktreeManagerCreateListRemove() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -894,6 +909,12 @@ final class RitaRuntimeTests: XCTestCase {
         try git(["-c", "commit.gpgsign=false", "commit", "-m", "init"])
 
         let manager = WorktreeManager(dataDir: dir.appendingPathComponent("data", isDirectory: true))
+        let clean = try XCTUnwrap(manager.captureCheckpoint(repoPath: repoDir.path))
+        try "changed".write(to: repoDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        let dirty = try XCTUnwrap(manager.captureCheckpoint(repoPath: repoDir.path))
+        XCTAssertNotEqual(clean, dirty)
+        XCTAssertNil(manager.diffSummary(repoPath: repoDir.path, since: dirty))
+        XCTAssertEqual(manager.diffSummary(repoPath: repoDir.path, since: clean)?.filesChanged, 1)
         let created = try manager.createWorktree(repoPath: repoDir.path, threadID: "thread-abc12345")
         XCTAssertTrue(FileManager.default.fileExists(atPath: created.path))
 

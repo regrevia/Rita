@@ -498,6 +498,10 @@ final class ConversationInteractionTests: XCTestCase {
         case "$2" in
           *"Rita static panel"*) printf '%s\\n' '{"type":"result","result":"[\\"Build\\",\\"Ship\\"]"}'; exit 0;;
         esac
+        if [ "$2" = "fixture request" ]; then
+          echo '{"type":"stream_event","event":{"delta":{"type":"thinking_delta","text":"hidden"}}}'
+          sleep 2
+        fi
         echo '{"type":"result","result":"fixture response","session_id":"fixture"}'
         """
         try script.write(to: engine, atomically: true, encoding: .utf8)
@@ -537,10 +541,18 @@ final class ConversationInteractionTests: XCTestCase {
         try await waitForDismissal()
         XCTAssertEqual(store.modelOverride(threadID: id, botID: bot.id), "configured-a")
         try await press(L10n.pick("发送", "Send"))
+        for _ in 0..<80 where store.replyPhases.values.first != .thinking {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let started = try XCTUnwrap(store.currentMessages.last?.timestamp)
+        let clock = ReplyClock(phase: try XCTUnwrap(store.replyPhases.values.first), started: started)
+        XCTAssertEqual(clock.label(at: started.addingTimeInterval(34.8)), L10n.pick("思考中 34s", "Thinking 34s"))
+        XCTAssertEqual(store.replyPhases.values.first, .thinking)
         for _ in 0..<150 where store.currentMessages.last?.content != "fixture response" || store.isStreaming {
             try await Task.sleep(for: .milliseconds(30))
         }
         XCTAssertEqual(store.currentMessages.last?.content, "fixture response")
+        XCTAssertTrue(store.replyPhases.isEmpty)
         XCTAssertFalse(store.isStreaming)
         let args = try String(contentsOf: engine.appendingPathExtension("args"), encoding: .utf8)
         XCTAssertTrue(args.hasPrefix("-p\nfixture request\n"))

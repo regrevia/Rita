@@ -713,32 +713,13 @@ public actor RitaRuntimeCore {
     /// Compact, token-frugal working-tree ground-truth snapshot (`branch` + `git status --short` + `git diff --stat`)
     /// so receiving coding agents inspect exact changed files with their native tools instead of bloated chat logs.
     public static func buildCompactGitGroundTruth(workdir: String) -> String? {
-        let rootURL = URL(fileURLWithPath: workdir)
-        func runGit(_ args: [String]) -> String {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            proc.arguments = args
-            proc.currentDirectoryURL = rootURL
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = FileHandle.nullDevice
-            do {
-                try proc.run()
-                // Drain the pipe to avoid blocking Git, retaining only the prompt budget.
-                var data = Data()
-                while let chunk = try pipe.fileHandleForReading.read(upToCount: 32_768), !chunk.isEmpty {
-                    data.append(chunk.prefix(4096 - data.count))
-                }
-                proc.waitUntilExit()
-                return String(decoding: data, as: UTF8.self)
-            } catch {
-                return ""
-            }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        func runGit(_ args: [String]) -> String? {
+            WorktreeManager.turnGit(args, in: workdir, deadline: deadline)?.trimmingCharacters(in: .newlines)
         }
-        let branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !branch.isEmpty else { return nil }
-        let status = runGit(["status", "--short"]).trimmingCharacters(in: .newlines)
-        let stat = runGit(["diff", "--stat", "--no-color"]).trimmingCharacters(in: .newlines)
+        guard let branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]), !branch.isEmpty,
+              let status = runGit(["status", "--short"]),
+              let stat = runGit(["diff", "--stat", "--no-color"]) else { return nil }
         if status.isEmpty && stat.isEmpty { return nil }
         var lines = ["[工作区实时状态（Ground Truth）] 分支: \(branch)"]
         if !status.isEmpty { lines.append("变更文件:\n\(status)") }

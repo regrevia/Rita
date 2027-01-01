@@ -3,6 +3,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import RitaProtocol
+import RitaRuntime
 
 /// Codex Desktop-inspired native macOS 26/27 conversation canvas:
 /// - Pure adaptive canvas (`textBackgroundColor`) with soft translucent scroll edges.
@@ -124,7 +125,7 @@ struct ConversationView: View {
                                     message: message,
                                     customAvatar: msgAvatar,
                                     isLatest: message.id == latestID,
-                                    streaming: store.isStreaming && message.id == latestID,
+                                    phase: store.replyPhases[message.id],
                                     onQuote: { store.quotedMessage = message },
                                     onQuoteFile: { path in store.attachFile(path: path) },
                                     onHandoff: { target in store.handoffMessage(message, to: target) },
@@ -1373,12 +1374,38 @@ struct ReplyDocument: View {
     }
 }
 
+struct ReplyClock: View {
+    let phase: AgentPhase
+    let started: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: started, by: 1)) { tick in
+            Text(label(at: tick.date))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .fixedSize()
+        }
+    }
+
+    func label(at now: Date) -> String {
+        let state: String
+        switch phase {
+        case .waiting: state = L10n.pick("等待中", "Waiting")
+        case .thinking: state = L10n.pick("思考中", "Thinking")
+        case .tool: state = L10n.pick("执行中", "Working")
+        case .replying: state = L10n.pick("回复中", "Replying")
+        }
+        return "\(state) \(max(0, Int(now.timeIntervalSince(started))))s"
+    }
+}
+
 private struct MessageRowView: View, Equatable {
     @Environment(\.ritaScale) private var scale
     let message: PrototypeMessage
     let customAvatar: String?
     let isLatest: Bool
-    let streaming: Bool
+    let phase: AgentPhase?
+    private var streaming: Bool { phase != nil }
     let onQuote: () -> Void
     let onQuoteFile: (String) -> Void
     let onHandoff: (EngineID) -> Void
@@ -1389,7 +1416,7 @@ private struct MessageRowView: View, Equatable {
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.message == rhs.message
             && lhs.customAvatar == rhs.customAvatar
-            && lhs.isLatest == rhs.isLatest && lhs.streaming == rhs.streaming
+            && lhs.isLatest == rhs.isLatest && lhs.phase == rhs.phase
     }
 
     @State private var isHovered = false
@@ -1494,16 +1521,15 @@ private struct MessageRowView: View, Equatable {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                if let latency = message.latencyText {
-                    Text(L10n.pick("用时 \(latency)", "Took \(latency)"))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary.opacity(0.85))
-                }
-
-                Text(copied ? L10n.pick("已复制", "Copied") : relativeTimeString(from: message.timestamp))
+                if let phase {
+                    ReplyClock(phase: phase, started: message.timestamp)
+                } else if copied || message.latencyText != nil || isLatest || isHovered {
+                    Text(copied ? L10n.pick("已复制", "Copied") : message.latencyText.map {
+                        L10n.pick("用时 \($0)", "Took \($0)")
+                    } ?? relativeTimeString(from: message.timestamp))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .opacity(isLatest || isHovered || copied ? 1 : 0)
+                }
 
                 let more = L10n.pick("更多操作", "More Actions")
                 Menu {
@@ -1523,6 +1549,7 @@ private struct MessageRowView: View, Equatable {
 
                 Spacer()
             }
+            .accessibilityElement(children: .contain)
 
             if !message.content.isEmpty {
                 if !streaming && message.content.utf8.count > 3000 {
