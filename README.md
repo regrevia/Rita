@@ -43,7 +43,7 @@
    - 写代码任务默认在隔离 Worktree 中执行，合回前自动执行主树脏文件拦截、`git merge-tree --write-tree` 冲突预检与失败回滚保护。
    - 工作区元数据集中存于 `workspace_state`（乐观锁 + `rita state undo` + 审计日志）。**撤销边界**：`rita state undo` 仅撤销工作区元数据；源码回退依赖 Git 检查点（仅恢复已跟踪路径）。
 4. **内置可选插件市场（默认关闭，零打扰）**
-   - 默认保持极简界面；在设置（`⌘,`）开启**内置插件市场**后，可从 [regrevia/rita-market](https://github.com/regrevia/rita-market) 浏览、安装、一键开关进程外 JSON-RPC 2.0 插件（支持 Python / Node.js / 原生二进制，具备并发钩子与连续异常自动隔离）。
+   - 在设置中开启**插件市场**，可离线安装[五款只读面板](docs/PLUGIN_DEVELOPMENT.md#安装只读面板)。安装后需手动启用。[社区索引](https://github.com/regrevia/rita-market)中的其他项目提供源码链接。
 
    - 在项目聊天中发送 `/plugin release-list 做一份发布清单`，生成默认停用的静态面板。
    - [开发插件](docs/PLUGIN_DEVELOPMENT.md)可从「插件 → … → 开发者模式」或项目根目录的 `rita plugins init hello-panel` 开始。
@@ -104,7 +104,7 @@ Built on a single-process **Swift 6 runtime + SQLite WAL (16 core tables)**, Rit
    - Send `/plugin release-list Make a release checklist` in project chat to generate a static panel. Review it before enabling.
    - [Create a plugin](docs/PLUGIN_DEVELOPMENT.md) with `rita plugins init hello-panel` or open Developer Mode from the Plugins menu to preview native panels.
    - Use a [verification plugin](docs/RITA_CLI_PIPELINE.md#插件验收) to check a pipeline artifact. Fix the file and resume without rerunning completed agents.
-   - Clean by default. Enable **Plugin Market** in Settings (`⌘,`) to browse, install, and toggle out-of-process JSON-RPC 2.0 plugins from [regrevia/rita-market](https://github.com/regrevia/rita-market) (Python, Node.js, or native binaries with parallel hooks and 3-strike quarantine).
+   - Enable **Plugin Market** in Settings to install five bundled read-only panels offline. Enable each panel explicitly after installation. Other [community entries](https://github.com/regrevia/rita-market) link to their source projects.
 
 ### Enforced vs. Delegated Boundaries
 

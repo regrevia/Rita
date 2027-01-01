@@ -49,68 +49,17 @@ public actor PluginInstaller {
 
     // MARK: - Curated Official Marketplace Registry
 
-    public static let defaultRegistryEntries: [PluginRegistryEntry] = [
-        PluginRegistryEntry(
-            id: "workspace-metrics",
-            name: "工作区指标",
-            version: "0.1.0",
-            summary: "原生统计当前工作区的代码文件数、Git 分支与未提交变更，零 WebView 开销。",
-            category: "效率",
-            author: "Rita Official",
-            repoURL: "local://plugins/workspace-metrics",
-            systemImage: "chart.bar.doc.horizontal",
-            permissions: ["fs.read"],
-            slots: ["inspector.pane", "runtime.hooks"]
-        ),
-        PluginRegistryEntry(
-            id: "lite-memory",
-            name: "Lite Memory 共享记忆",
-            version: "1.0.0",
-            summary: "零常驻内存的跨 Agent 共享项目记忆，命中才读取，未命中零开销。",
-            category: "记忆与上下文",
-            author: "regrevia",
-            repoURL: "https://github.com/regrevia/lite-memory",
-            systemImage: "brain",
-            permissions: ["fs.read", "fs.write"],
-            slots: ["agent.tools", "runtime.hooks"]
-        ),
-        PluginRegistryEntry(
-            id: "parallel-agents",
-            name: "Parallel Agents 并行协同",
-            version: "1.0.0",
-            summary: "多 Agent 同仓并行开发：Worktree 隔离、真实三方合并预检与串行落地队列。",
-            category: "多智能体",
-            author: "regrevia",
-            repoURL: "https://github.com/regrevia/parallel-agents",
-            systemImage: "arrow.triangle.branch",
-            permissions: ["git", "fs.read", "fs.write"],
-            slots: ["sidebar.top", "inspector.pane", "agent.tools"]
-        ),
-        PluginRegistryEntry(
-            id: "adb-mobile-use",
-            name: "真机画面与 ADB 调试",
-            version: "1.0.0",
-            summary: "在 Rita 沙箱画布中实时镜像 Android 真机画面，支持圈选标注与界面文本树。",
-            category: "设备与预览",
-            author: "regrevia",
-            repoURL: "https://github.com/regrevia/adb-mobile-use",
-            systemImage: "iphone.gen3",
-            permissions: ["process.adb", "loopback.web"],
-            slots: ["sidebar.top", "inspector.pane (sandbox_web)", "agent.tools"]
-        ),
-        PluginRegistryEntry(
-            id: "envoy-distill",
-            name: "Envoy 链接蒸馏",
-            version: "1.0.0",
-            summary: "把视频、长文与本地文档按时间轴蒸馏为结构化摘要与关键帧。",
-            category: "知识处理",
-            author: "regrevia",
-            repoURL: "https://github.com/regrevia/Envoy",
-            systemImage: "doc.text.magnifyingglass",
-            permissions: ["network", "fs.read"],
-            slots: ["composer.accessory", "agent.tools"]
-        )
-    ]
+    public static let defaultRegistryEntries = MarketplacePanels.entries
+
+    // A legacy registry may still point these IDs at non-Rita upstream repositories.
+    static func marketplace(_ remote: [PluginRegistryEntry]) -> [PluginRegistryEntry] {
+        var ids = Set(defaultRegistryEntries.map(\.id))
+        return defaultRegistryEntries + remote.filter {
+            guard isValidPluginID($0.id), let url = URL(string: $0.repoURL),
+                  url.scheme == "https", url.host != nil, url.user == nil, url.password == nil else { return false }
+            return ids.insert($0.id).inserted
+        }
+    }
 
     public func fetchMarketplaceRegistry() async -> [PluginRegistryEntry] {
         guard let url = URL(string: "https://raw.githubusercontent.com/regrevia/rita-market/main/registry.json") else {
@@ -123,7 +72,7 @@ public actor PluginInstaller {
            http.statusCode == 200,
            let decoded = try? RitaJSON.makeDecoder().decode([PluginRegistryEntry].self, from: data),
            !decoded.isEmpty {
-            return decoded
+            return Self.marketplace(decoded)
         }
         return Self.defaultRegistryEntries
     }
@@ -230,7 +179,19 @@ public actor PluginInstaller {
         }
 
         let sourceDir: URL
-        if trimmed.hasPrefix("local://") {
+        if trimmed.hasPrefix("builtin://") {
+            guard let entry = Self.defaultRegistryEntries.first(where: { $0.repoURL == trimmed }) else {
+                throw PluginInstallerError.invalidSource(trimmed)
+            }
+            let destination = try validatedDestinationDir(for: entry.id)
+            guard !fm.fileExists(atPath: destination.path) else {
+                throw PluginInstallerError.alreadyExists(destination.path)
+            }
+            let staging = fm.temporaryDirectory.appendingPathComponent("rita-panel-" + UUID().uuidString)
+            tempCloneDir = staging
+            try MarketplacePanels.write(entry, to: staging)
+            sourceDir = staging
+        } else if trimmed.hasPrefix("local://") {
             let rel = String(trimmed.dropFirst("local://".count))
             guard !rel.contains("..") else { throw PluginInstallerError.invalidSource(source) }
             let base = projectRoot ?? fm.currentDirectoryPath
@@ -282,7 +243,7 @@ public actor PluginInstaller {
             }
             _ = try PluginHost.resolveSafeEntrypoint(pluginDir: staging.path, entrypoint: manifest.entrypoint)
             try await pluginHost.disableForInstallation(id: manifest.id)
-            if fm.fileExists(atPath: destDir.path) {
+            if !trimmed.hasPrefix("builtin://"), fm.fileExists(atPath: destDir.path) {
                 _ = try fm.replaceItemAt(destDir, withItemAt: staging)
             } else {
                 try fm.moveItem(at: staging, to: destDir)

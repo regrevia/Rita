@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import XCTest
 @testable import RitaProtocol
 @testable import RitaRuntime
@@ -582,6 +583,96 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(try request.lines("```json\n[\"ok\"]\n```"), ["ok"])
         for invalid in ["[]", #"[" "]"#, "{}", "[1]", "[\"\(String(repeating: "a", count: 241))\"]"] {
             XCTAssertThrowsError(try request.lines(invalid))
+        }
+    }
+
+    func testMarketplaceInstallPreviewAndUninstall() async throws {
+        let root = try makeTempDir().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try SQLiteStore(path: root.appendingPathComponent("test.db").path)
+        let host = PluginHost(store: db, homeDirectory: root.path)
+        let installer = PluginInstaller(pluginHost: host, homeDirectory: root.path)
+        let project = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments = ["init", "-q", project.path]
+        try git.run()
+        git.waitUntilExit()
+        XCTAssertEqual(git.terminationStatus, 0)
+        let mock = root.appendingPathComponent(".local/bin/envoy")
+        try FileManager.default.createDirectory(at: mock.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try """
+        #!/bin/sh
+        test "$*" = "cache status --json" || exit 1
+        echo '{"categories":{"materials":{"count":7}},"total_bytes":1048576,"reclaimable_bytes":0}'
+        """.write(to: mock, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mock.path)
+
+        let entries = PluginInstaller.defaultRegistryEntries
+        let legacy = PluginRegistryEntry(id: "lite-memory", name: "Legacy", version: "1", summary: "",
+                                         category: "", author: "", repoURL: "https://github.com/regrevia/lite-memory")
+        XCTAssertEqual(PluginInstaller.marketplace([legacy] + entries), entries)
+        XCTAssertEqual(entries.count, 5)
+        for entry in entries {
+            let result = try await installer.install(source: entry.repoURL, projectRoot: project.path)
+            XCTAssertTrue(result.report.isSafeToEnable)
+            XCTAssertEqual(result.plugin.id, entry.id)
+            do {
+                _ = try await installer.install(source: entry.repoURL)
+                XCTFail("Do not overwrite an existing user copy")
+            } catch PluginInstallerError.alreadyExists {}
+            XCTAssertFalse(result.plugin.enabled)
+            let discovered = await host.discover(projectRoot: project.path)
+            XCTAssertEqual(discovered.first?.enabled, false)
+            let plugin = try await host.setPluginEnabled(id: entry.id, enabled: true)
+            let panel = try await host.previewPanel(plugin, panelID: nil, projectRoot: project.path)
+            switch (entry.id, panel) {
+            case ("lite-memory", .label(let note, _)):
+                XCTAssertEqual(note, "当前项目暂无 Lite Memory 记录")
+                // Lite Memory keys use the physical path, including the real target of /tmp.
+                let physical = try XCTUnwrap(realpath(project.path, nil))
+                defer { free(physical) }
+                let cwd = String(cString: physical)
+                let key = "project-" + Insecure.SHA1.hash(data: Data(cwd.utf8))
+                    .prefix(4).map { String(format: "%02x", $0) }.joined()
+                let folder = root.appendingPathComponent(".dsh/lite-memory/" + key)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let file = folder.appendingPathComponent("state.json")
+                func writeMemory(_ cwd: String) throws {
+                    let payload = #"{"schemaVersion":4,"scopeKey":"\#(key)","cwd":"\#(cwd)","entries":[{"title":"正文"},{"status":"archived"}],"candidates":[]}"#
+                    let checksum = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+                    let json = #"{"format":"dsh-lite-memory/state@4","payload":\#(payload),"checksum":"sha256:\#(checksum)"}"#
+                    try Data(json.utf8).write(to: file)
+                }
+                try writeMemory(cwd)
+                let counts = try await host.previewPanel(plugin, panelID: nil, projectRoot: project.path)
+                XCTAssertEqual(counts, .stack(axis: "vertical", items: [
+                    .monospacedMetric(label: "项目记忆", value: "1"), .monospacedMetric(label: "候选", value: "0")
+                ]))
+                try writeMemory(root.path)
+                let mismatch = try await host.previewPanel(plugin, panelID: nil, projectRoot: project.path)
+                XCTAssertEqual(mismatch, .label(text: "项目记忆格式或校验不匹配"))
+                try Data("{".utf8).write(to: file)
+                let broken = try await host.previewPanel(plugin, panelID: nil, projectRoot: project.path)
+                XCTAssertEqual(broken, .label(text: "暂时无法读取数据"))
+            case ("adb-mobile-use", .label(let note, _)):
+                XCTAssertEqual(note, "本机 ADB 服务未启动")
+            case (_, .stack(_, let items)):
+                XCTAssertFalse(items.isEmpty)
+                if entry.id == "envoy-distill" {
+                    XCTAssertEqual(items.first, .monospacedMetric(label: "素材记录", value: "7"))
+                }
+            default: XCTFail("Unexpected panel for \(entry.id): \(panel)")
+            }
+            _ = try await host.setPluginEnabled(id: entry.id, enabled: false)
+            do {
+                _ = try await host.previewPanel(plugin, panelID: nil, projectRoot: project.path)
+                XCTFail("Disabled plugin ran")
+            } catch PluginHostError.pluginDisabled {}
+            try await installer.uninstall(id: entry.id, projectRoot: project.path)
+            let remaining = await host.discover(projectRoot: project.path)
+            XCTAssertTrue(remaining.isEmpty)
         }
     }
 

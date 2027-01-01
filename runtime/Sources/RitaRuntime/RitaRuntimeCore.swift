@@ -47,7 +47,8 @@ public actor RitaRuntimeCore {
     public init(
         config: RuntimeConfig = .fromEnvironment(),
         secretStore: SecretStore? = nil,
-        prober: EngineProber = EngineProber()
+        prober: EngineProber = EngineProber(),
+        pluginHome: String = NSHomeDirectory()
     ) throws {
         self.config = config
         let db = try SQLiteStore(path: config.dbPath)
@@ -57,9 +58,9 @@ public actor RitaRuntimeCore {
         self.eventBus = bus
         self.secretStore = secrets
         self.secretBroker = SecretBroker(secretStore: secrets)
-        let host = PluginHost(store: db)
+        let host = PluginHost(store: db, homeDirectory: pluginHome)
         self.pluginHost = host
-        self.pluginInstaller = PluginInstaller(pluginHost: host)
+        self.pluginInstaller = PluginInstaller(pluginHost: host, homeDirectory: pluginHome)
         self.botHomeManager = BotHomeManager(dataDir: config.dataDir)
         let wt = WorktreeManager(dataDir: config.dataDir)
         self.worktreeManager = wt

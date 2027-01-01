@@ -8,6 +8,31 @@
 4. 确认信任代码后打开该行开关，点播放图标预览。Rita 向插件进程发送 `ui/renderPanel`，用原生控件渲染返回值。只有声明式面板提供这个入口。
 5. 在预览窗口打开「实时预览」，保存 `run.py` 即可重跑。关闭窗口会停止监听。它只监听入口文件，修改依赖后请点刷新，修改 `plugin.json` 后请关闭预览并重新检查。
 
+## 安装只读面板
+
+在设置中打开插件市场，选择「安装」，再到「已安装」打开开关并点播放图标预览。需要常驻时，可将面板固定到项目侧栏。安装不启用插件，也不覆盖同名用户副本。面板需要系统 Python 3。源码与 CLI 一同分发，安装时无需下载上游项目。
+
+| 面板 | 数据来源与范围 |
+| --- | --- |
+| 工作区指标 | 当前目录树的文件数与 Swift 文件数，忽略常见构建目录 |
+| Lite Memory | 默认记忆目录中与当前项目真实路径匹配的 v4 快照。检查项目和校验和，只显示未归档与候选数量。未接入召回和写入 |
+| Parallel Agents | Git 工作树及 Git 公共目录下的 par 租约、等待合并记录。记录数包含尚未清理的旧文件 |
+| ADB 设备 | 仅向已运行的本机 ADB 服务查询设备状态，按状态计数。不启动服务，不连接设备执行命令 |
+| Envoy | 从用户本地 bin 目录或系统路径调用已安装的 Envoy CLI，读取本机素材和缓存统计。使用前请确认本机 CLI 来源可信 |
+
+这些面板没有注册 Agent 工具。打开预览或展示固定面板时，Rita 会启动对应的本地进程。权限声明用于说明用途，进程仍有当前用户的系统权限。远端索引新增项目只提供 HTTPS 链接。要试用其他项目，请先检查其 Rita 插件目录和源码，再手动导入。
+
+在目标项目根目录运行以下命令可完成同样的安装和预览。
+
+```sh
+rita plugins market
+rita plugins install builtin://parallel-agents
+rita plugins enable parallel-agents
+rita plugins preview parallel-agents
+```
+
+停止使用时运行 `rita plugins disable parallel-agents`。确认无需保留安装目录的修改后，可运行 `rita plugins uninstall parallel-agents`。
+
 ## 在聊天中生成静态面板
 
 在目标项目中选择支持只读调用的 Agent，单独发送 `/plugin release-list 做一份发布前检查清单`。也可在项目根目录运行以下命令。

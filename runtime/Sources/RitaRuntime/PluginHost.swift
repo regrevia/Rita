@@ -366,7 +366,7 @@ public actor PluginHost {
         timeoutSeconds: TimeInterval
     ) async throws -> JSONValue {
         try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: .utility).async { [homeDirectory] in
                 let process = Process()
                 if entrypointPath.hasSuffix(".py") {
                     process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -391,7 +391,7 @@ public actor PluginHost {
                 // Minimal sanitized environment — never leak Keychain or unrelated secrets to plugins
                 process.environment = [
                     "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-                    "HOME": NSHomeDirectory(),
+                    "HOME": homeDirectory,
                     "RITA_PLUGIN_ID": pluginID
                 ]
 

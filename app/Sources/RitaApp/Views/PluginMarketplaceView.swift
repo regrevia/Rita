@@ -313,18 +313,30 @@ struct PluginMarketplaceView: View {
 
                     Spacer()
 
-                    if let installed = store.discoveredPlugins.first(where: { $0.id == entry.id }) {
-                        pluginSwitch(installed)
+                    if store.discoveredPlugins.contains(where: { $0.id == entry.id }) {
+                        // Never offer to activate a project's same-ID copy under a catalog description.
+                        Button(L10n.pick("已安装", "Installed")) {
+                            selectedTab = 1
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     } else if installingID == entry.id {
                         ProgressView()
                             .controlSize(.small)
                             .padding(.trailing, 8)
-                    } else {
+                    } else if PluginInstaller.defaultRegistryEntries.contains(entry) {
                         Button(L10n.t("plugins.install")) {
                             install(entry.repoURL, id: entry.id)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .accessibilityLabel(L10n.pick("安装 ", "Install ") + entry.name)
+                    } else if let url = URL(string: entry.repoURL), url.scheme == "https" {
+                        Link(destination: url) {
+                            Image(systemName: "arrow.up.right.square")
+                        }
+                        .accessibilityLabel(L10n.pick("查看项目", "View project") + " " + entry.name)
+                        .help(url.absoluteString)
                     }
                 }
                 .padding(.vertical, 14)

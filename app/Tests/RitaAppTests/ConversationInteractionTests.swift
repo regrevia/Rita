@@ -741,6 +741,37 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.modelOverride(threadID: thread.id, botID: "engine:codex"), catalog[0]["id"])
     }
 
+    func testMarketplaceInstallsDisabledAndPreviewsAfterConsent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let core = try RitaRuntimeCore(config: config, pluginHome: root.path)
+        let project = try await core.createProject(CreateProjectRequest(name: "Workspace", rootPath: root.path))
+        let store = AppStore(runtimeCore: core)
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 600),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: PluginMarketplaceView(store: store)
+            .defaultAppStorage(defaults).environment(\.accessibilityEnabled, true))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        try await press(L10n.pick("安装 Lite Memory", "Install Lite Memory"))
+        let toggle = try await control(.checkBox, label: "Lite Memory")
+        XCTAssertEqual(store.discoveredPlugins.first?.enabled, false)
+        XCTAssertTrue(toggle.accessibilityPerformPress?() == true)
+        try await press(L10n.pick("预览面板", "Preview panel"))
+        _ = try await control(.staticText, label: "当前项目暂无 Lite Memory 记录")
+    }
+
     func testPluginDeveloperCreatesChecksAndPreviewsProjectSource() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

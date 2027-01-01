@@ -503,6 +503,10 @@ struct RitaCLIMain {
         _ = await core.discoverPlugins(projectRoot: cwd)
 
         switch sub {
+        case "market":
+            for entry in PluginInstaller.defaultRegistryEntries {
+                print("\(entry.repoURL)  \(entry.name)  \(entry.summary)")
+            }
         case "list":
             let plugins = await core.listPlugins()
             let conflicts = await core.pluginHost.activeConflicts()
@@ -562,7 +566,7 @@ struct RitaCLIMain {
             guard report.isSafeToEnable else { throw CLIError("插件预检未通过") }
         case "install":
             guard args.count >= 2 else {
-                fputs("用法: rita plugins install <local_dir | owner/repo | git_url>\n", stderr)
+                fputs("用法: rita plugins install <builtin://id | local_dir | owner/repo | git_url>\n", stderr)
                 Darwin.exit(1)
             }
             let result = try await core.pluginInstaller.install(source: args[1], projectRoot: cwd)
@@ -586,7 +590,7 @@ struct RitaCLIMain {
             let updated = try await core.setPluginEnabled(id: args[1], enabled: sub == "enable")
             print("已\(updated.enabled ? "启用" : "禁用")插件: \(updated.id)")
         default:
-            fputs("未知 plugins 子命令: \(sub)（支持 list|init|check|preview|install|uninstall|enable|disable）\n", stderr)
+            fputs("未知 plugins 子命令: \(sub)（支持 list|market|init|check|preview|install|uninstall|enable|disable）\n", stderr)
             Darwin.exit(1)
         }
     }
@@ -874,7 +878,7 @@ struct RitaCLIMain {
           rita secret bind --ref <name> [--kind api-key|webhook|token]
                                                    原生隐藏输入框绑定凭据到 Keychain
           rita secret delete --ref <name>          删除 Keychain 凭据
-          rita plugins list|init|check|preview|install|uninstall|enable|disable
+          rita plugins list|market|init|check|preview|install|uninstall|enable|disable
           rita plugins preview <plugin_id> [panel_id]
           rita chat -e claude "/plugin release-list 发布清单"
                                                    管理本地 JSON-RPC 2.0 插件
