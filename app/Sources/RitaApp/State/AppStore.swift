@@ -2167,23 +2167,38 @@ final class AppStore {
         composerText = "请接手继续处理上述结论："
     }
 
+    static let pasteImageTypes: [NSPasteboard.PasteboardType] = [
+        .png, .init("public.jpeg"), .init("com.compuserve.gif"), .init("org.webmproject.webp"),
+        .init("public.heic"), .init("public.heif"), .init("public.avif"), .tiff
+    ]
+
     func pasteAttachments(_ board: NSPasteboard, directory: URL? = nil) -> Bool {
-        let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        if !files.isEmpty {
-            for url in files { attachFile(path: url.path) }
-            return true
-        }
         guard let items = board.pasteboardItems else { return false }
         var handled = false
         for item in items {
-            guard let type = item.availableType(from: [.png, .init("public.jpeg"), .tiff]),
-                  let data = item.data(forType: type) else { continue }
+            if let path = item.string(forType: .fileURL), let url = URL(string: path), url.isFileURL {
+                attachFile(path: url.path)
+                handled = true
+                continue
+            }
+            let types = Self.pasteImageTypes.filter { item.types.contains($0) }
+            guard !types.isEmpty else { continue }
             handled = true
             do {
-                guard CGImageSourceCreateWithData(data as CFData, nil) != nil else { throw CocoaError(.fileReadCorruptFile) }
+                var image: (Data, String)?
+                for type in types {
+                    guard let data = item.data(forType: type),
+                          let source = CGImageSourceCreateWithData(data as CFData, nil),
+                          CGImageSourceGetCount(source) > 0,
+                          let identifier = CGImageSourceGetType(source),
+                          let format = UTType(identifier as String), format.conforms(to: .image),
+                          let ext = format.preferredFilenameExtension else { continue }
+                    image = (data, ext)
+                    break
+                }
+                guard let (data, ext) = image else { throw CocoaError(.fileReadCorruptFile) }
                 let folder = directory ?? RuntimeConfig.fromEnvironment().dataDir.appendingPathComponent("Attachments")
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let ext = type == .png ? "png" : type == .tiff ? "tiff" : "jpg"
                 let file = folder.appendingPathComponent("Paste-\(UUID().uuidString).\(ext)")
                 try data.write(to: file, options: .atomic)
                 attachFile(path: file.path)

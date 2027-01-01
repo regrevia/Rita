@@ -1658,10 +1658,15 @@ final class AttachmentTextView: NSTextView {
         if onPaste?(.general) != true { super.paste(sender) }
     }
 
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    private func isPaste(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        if window?.firstResponder === self, event.charactersIgnoringModifiers?.lowercased() == "v",
-           flags == .control || flags == .command {
+        guard event.type == .keyDown, flags == .control || flags == .command else { return false }
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        return key == "v" || (flags == .control && key == "\u{16}")
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, isPaste(event) {
             paste(nil)
             return true
         }
@@ -1669,15 +1674,12 @@ final class AttachmentTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.modifierFlags.intersection([.command,.control,.option,.shift]) == .control,
-           event.charactersIgnoringModifiers?.lowercased() == "v" {
-            paste(nil)
-        } else { super.keyDown(with: event) }
+        if isPaste(event) { paste(nil) } else { super.keyDown(with: event) }
     }
 
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         if item.action == #selector(paste(_:)),
-           NSPasteboard.general.availableType(from: [.fileURL, .png, .tiff, .init("public.jpeg")]) != nil { return true }
+           NSPasteboard.general.availableType(from: [.fileURL] + AppStore.pasteImageTypes) != nil { return true }
         return super.validateUserInterfaceItem(item)
     }
 }

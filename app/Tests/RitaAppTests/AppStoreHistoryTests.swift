@@ -26,6 +26,50 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertEqual(rows.map(\.id), [user.id, unrelated.id])
     }
 
+    func testImagePasteShortcutsPreserveDraftAndSelection() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 150),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let view = AttachmentTextView()
+        window.contentView = view
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        XCTAssertTrue(window.makeFirstResponder(view))
+        view.string = "保留草稿"
+        view.setSelectedRange(NSRange(location: 2, length: 0))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AppStore()
+        let image = try XCTUnwrap(NSImage(systemSymbolName: "doc", accessibilityDescription: nil)?.tiffRepresentation)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: image))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let item = NSPasteboardItem()
+        item.setData(png, forType: .png)
+        item.setData(image, forType: .tiff)
+        let file = NSPasteboardItem()
+        file.setString(root.appendingPathComponent("test.md").absoluteString, forType: .fileURL)
+        XCTAssertTrue(board.writeObjects([item, file]))
+        view.onPaste = { _ in store.pasteAttachments(board, directory: root) }
+        for (flags, key) in [(NSEvent.ModifierFlags.control, "v"), (.command, "v"), (.control, "\u{16}")] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: key,
+                charactersIgnoringModifiers: key, isARepeat: false, keyCode: 9))
+            if key == "v" { XCTAssertTrue(view.performKeyEquivalent(with: event)) }
+            else { view.keyDown(with: event) }
+            XCTAssertEqual(view.string, "保留草稿")
+            XCTAssertEqual(view.selectedRange().location, 2)
+            XCTAssertEqual(store.pendingAttachments.count, 2)
+            let attachment = try XCTUnwrap(store.pendingAttachments.first(where: \.isImage))
+            XCTAssertTrue(attachment.isImage)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: attachment.path)), png)
+            store.removePendingAttachment(id: attachment.id)
+            XCTAssertEqual(store.pendingAttachments.count, 1)
+        }
+    }
+
     func testClipboardAttachmentsAndHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
