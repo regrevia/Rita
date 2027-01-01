@@ -2346,6 +2346,14 @@ final class AppStore {
         return promptParts.joined(separator: "\n\n")
     }
 
+    static func reviewRoot(_ text: String, project: String?) -> String? {
+        guard let project, project.hasPrefix("/"), project != "/",
+              text.range(of: #"只读(?:审阅|复核|审查|检查)"#, options: .regularExpression) != nil,
+              text.contains("主仓库") || text.components(separatedBy: .whitespacesAndNewlines).contains(project)
+        else { return nil }
+        return project
+    }
+
     /// Dispatches 2+ `@` mentioned coding agents in parallel on the same timeline,
     /// sharing compact working-tree Git ground truth and per-agent incremental watermarks.
     private func sendParallelMentionedMessage(
@@ -2359,14 +2367,14 @@ final class AppStore {
         let targets = targetEngines.map { ($0, model(threadID: threadID, botID: "engine:\($0.rawValue)")) }
         await ensureRoomMembers(targetEngines, in: threadID)
         guard selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawPrompt else { return }
-        let workingDir = RitaRuntimeCore.effectiveWorkingDirectory(
+        let workingDir = (readOnly ? Self.reviewRoot(rawPrompt, project: selectedProject?.rootPath) : nil) ?? RitaRuntimeCore.effectiveWorkingDirectory(
             projectRoot: selectedProject?.rootPath,
             threadWorktreePath: selectedThread?.worktreePath
         )
         let replyToID = quotedMessage?.id
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt,
                                        replyPreview: quotedMessage?.quoteText, attachments: pendingAttachments)
-        let required = readOnly && Self.requestsRollCall(rawPrompt)
+        let required = readOnly && (Self.requestsRollCall(rawPrompt) || rawPrompt.contains("只读"))
         composerText = ""
         quotedMessage = nil
         pendingAttachments = []
@@ -2404,7 +2412,8 @@ final class AppStore {
         let targetEngines = targets.map { $0.0 }
         guard let thread = threads.first(where: { $0.id == threadID }),
               let project = projects.first(where: { $0.id == thread.projectID }),
-              RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath) == workingDir,
+              ((readOnly ? Self.reviewRoot(userMsg.content, project: project.rootPath) : nil) ??
+               RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)) == workingDir,
               targetEngines.allSatisfy((engines.isEmpty ? roomMembers(for: threadID) : orderedOnlineEngines(in: threadID)).contains) else {
             errorByThread[threadID] = L10n.pick("工作区或成员已变更，请检查队列", "Workspace or members changed. Check the queue.")
             return false
@@ -2837,10 +2846,11 @@ final class AppStore {
             }
         }
         guard await closePausedRelay(threadID, core: core) else { return }
-        if multiMentionedEngines.count > 1 {
+        let rootReview = Self.reviewRoot(rawTrimmed, project: selectedProject?.rootPath) != nil && !multiMentionedEngines.isEmpty
+        if multiMentionedEngines.count > 1 || rootReview {
             await sendParallelMentionedMessage(
                 rawPrompt: rawTrimmed,
-                engines: multiMentionedEngines,
+                engines: multiMentionedEngines, readOnly: rootReview,
                 threadID: threadID,
                 core: core
             )
@@ -3210,6 +3220,7 @@ final class AppStore {
         self.apiBots = authoritative.bots
         self.engines = authoritative.engines
         if let firstProjectThread = loadedThreads.first(where: { !isDirectBotThread($0) }) {
+            self.selectedProjectID = firstProjectThread.projectID
             self.selectedThreadID = firstProjectThread.id
             self.sidebarSelection = .thread(firstProjectThread.id)
         } else if let firstBot = bots.first {

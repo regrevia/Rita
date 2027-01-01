@@ -105,6 +105,20 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(AppStore(runtimeCore: f.core, panelDefaults: defaults).mobileThread, f.thread.id)
     }
 
+    func testBackgroundPairingRequiresPreviouslyAuthorizedSigner() {
+        XCTAssertFalse(DeviceLink.mayRestore(nil, identity: nil))
+        XCTAssertFalse(DeviceLink.mayRestore(nil, identity: "new"))
+        XCTAssertFalse(DeviceLink.mayRestore("old", identity: "new"))
+        XCTAssertTrue(DeviceLink.mayRestore("stable", identity: "stable"))
+    }
+
+    func testReviewRootRequiresExplicitProjectAndReadOnlyRequest() {
+        XCTAssertNil(AppStore.reviewRoot("修改 /tmp/project", project: "/tmp/project"))
+        XCTAssertNil(AppStore.reviewRoot("只读审阅 /tmp/project-other", project: "/tmp/project"))
+        XCTAssertNil(AppStore.reviewRoot("只读审阅当前工作树", project: "/tmp/project"))
+        XCTAssertEqual(AppStore.reviewRoot("@Claude 只读审阅 /tmp/project 的 diff", project: "/tmp/project"), "/tmp/project")
+    }
+
     func testPhonePairingIsDirectionalAndDoesNotReplaceAnOpenInvitation() throws {
         let key = Pairing()
         let scanned = try XCTUnwrap(Pairing(code: key.code))

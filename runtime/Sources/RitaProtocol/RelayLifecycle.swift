@@ -149,6 +149,11 @@ public enum RelayLifecycle {
             return assignedCount >= 2
         }()
 
+        if !sequential, !hasPerAgentRoleAssignment, !isDiscussion, !openFloor,
+           lowered.range(of: #"只读(?:审阅|复核|审查|检查)"#, options: .regularExpression) != nil {
+            return nil
+        }
+
         // Round-table discussion: trigger read-only round-table when discussion intent is present
         // without explicit per-agent role assignments (e.g. "@所有人 聊会天 给一个开发 spec").
         if openFloor || isDiscussion && (lowered.contains("轮") || !hasPerAgentRoleAssignment || lowered.contains("先讨论")) {

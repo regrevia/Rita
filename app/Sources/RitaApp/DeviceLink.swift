@@ -156,11 +156,42 @@ final class DeviceLink {
     private var responding = false
 
     private(set) var needsUnlock = false
+    #if os(macOS)
+    // No password or pairing data in defaults. Legacy installs opt in from the pairing window.
+    static let restorePreference = "rita.phone.restoreOnLaunch"
+    // A change of signer must not silently prompt on launch. No key material is stored here.
+    static func signingRequirement() -> String? {
+        var code: SecCode?
+        var signed: SecStaticCode?
+        var requirement: SecRequirement?
+        var value: CFString?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &signed) == errSecSuccess, let signed,
+              SecCodeCopyDesignatedRequirement(signed, [], &requirement) == errSecSuccess, let requirement,
+              SecRequirementCopyString(requirement, [], &value) == errSecSuccess else { return nil }
+        return value as String?
+    }
+
+    static func mayRestore(_ saved: String?, identity: String?) -> Bool {
+        guard let identity, !identity.isEmpty else { return false }
+        return saved == identity
+    }
+    #endif
 
     func restoreFromDisk(interactive: Bool = false) async {
         guard key == nil else { restore(); return }
+        #if os(macOS)
+        let identity = Self.signingRequirement()
+        guard interactive || Self.mayRestore(UserDefaults.standard.string(forKey: Self.restorePreference), identity: identity) else {
+            needsUnlock = true
+            return
+        }
+        #endif
         let saved = await Task.detached(priority: .utility) { Pairing.load(interactive: interactive) }.value
         guard !Task.isCancelled, key == nil else { return }
+        #if os(macOS)
+        if !saved.blocked { UserDefaults.standard.set(saved.key == nil ? nil : identity, forKey: Self.restorePreference) }
+        #endif
         needsUnlock = saved.blocked
         guard let restored = saved.key else { return }
         key = restored
@@ -199,6 +230,9 @@ final class DeviceLink {
         guard pairing else { return }
         guard Pairing.save(permanent) else { cancelPairing(); problem = true; return }
         cancelPairing()
+        #if os(macOS)
+        UserDefaults.standard.set(Self.signingRequirement(), forKey: Self.restorePreference)
+        #endif
         key = permanent
         paired = true
         connect()
@@ -217,6 +251,9 @@ final class DeviceLink {
 
     private func forget() {
         guard Pairing.save(nil) else { problem = true; return }
+        #if os(macOS)
+        UserDefaults.standard.removeObject(forKey: Self.restorePreference)
+        #endif
         suspend()
         paired = false
         key = nil

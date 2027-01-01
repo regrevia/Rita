@@ -22,6 +22,13 @@ for arg in "$@"; do
 done
 [[ -z "$PACKAGE_DIR" || "$LAUNCH_AFTER_INSTALL" == false ]] || exit 2
 
+# Local installs may pin a signing identity across rebuilds. Never use it for CI archives.
+identity_file="$HOME/.config/rita/codesign-identity"
+if [[ -z "$PACKAGE_DIR" && -z "${RITA_CODESIGN_IDENTITY:-}" && -f "$identity_file" ]]; then
+  SIGN_IDENTITY="$(cat "$identity_file")"
+  [[ "$SIGN_IDENTITY" =~ ^[a-fA-F0-9]{40}$ ]] || { echo "Invalid local signing identity" >&2; exit 1; }
+fi
+
 echo "==> [0/5] Running UI-Guard & RitaTokens lint..."
 "${REPO_ROOT}/scripts/ui-guard-lint.sh"
 
@@ -110,7 +117,7 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> [4/5] Signing ${APP_NAME}.app (identity: ${SIGN_IDENTITY})..."
+echo "==> [4/5] Signing ${APP_NAME}.app..."
 codesign --force --deep --sign "${SIGN_IDENTITY}" "${STAGE_APP}" >/dev/null 2>&1
 codesign --verify --deep --strict "${STAGE_APP}"
 

@@ -26,6 +26,8 @@ extension AppStore {
     }
 
     func memoryRPC(thread id: String, action: String, scope: String = "", title: String = "", text: String) async -> JSONValue? {
+        guard projectMemory || globalMemory else { return nil }
+        if memoryProviders.isEmpty { await loadPlugins() }
         guard let core = runtimeCore, let thread = threads.first(where: { $0.id == id }), !isDirectBotThread(thread),
               let root = projects.first(where: { $0.id == thread.projectID })?.rootPath, root.hasPrefix("/"),
               let provider = memoryProviders.first(where: { $0.id == memoryProviderID }),

@@ -209,6 +209,7 @@ struct APIBotSettingsView: View {
             .padding(14)
         }
         .frame(width: 520, height: 440)
+        .task { if store.memoryProviders.isEmpty { await store.loadPlugins() } }
     }
 
     private func pickLocalAvatarImage() {

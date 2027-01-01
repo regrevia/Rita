@@ -9,8 +9,8 @@ struct PhonePairingView: View {
         VStack(spacing: 12) {
             Text(L10n.pick("连接 iPhone", "Connect iPhone")).font(.headline)
             if store.phone.needsUnlock {
-                Button(L10n.pick("恢复已有配对", "Restore existing pairing")) {
-                    Task { await store.phone.restoreFromDisk(interactive: true) }
+                Button(L10n.pick("连接或恢复配对", "Connect or restore pairing")) {
+                    Task { await connect() }
                 }
             } else if store.phone.problem {
                 Text(L10n.pick("无法保存配对，请检查钥匙串", "Check Keychain access")).foregroundStyle(.red)
@@ -40,17 +40,19 @@ struct PhonePairingView: View {
             }
         }
         .padding(18).frame(width: 280)
-        .task {
-            await store.phone.restoreFromDisk()
-            if !Task.isCancelled, !store.phone.needsUnlock, let key = store.bindPhone() {
-                let qr = CIFilter.qrCodeGenerator()
-                qr.message = Data(key.code.utf8)
-                if let image = qr.outputImage, let cg = CIContext().createCGImage(image, from: image.extent) {
-                    code = NSImage(cgImage: cg, size: image.extent.size)
-                }
-            }
-        }
+        .task { if !store.phone.needsUnlock { await connect() } }
         .onChange(of: store.phone.paired) { _, paired in if paired { code = nil } }
         .onDisappear { if code != nil { store.phone.cancelPairing() } }
+    }
+
+    private func connect() async {
+        await store.phone.restoreFromDisk(interactive: true)
+        if !Task.isCancelled, !store.phone.needsUnlock, let key = store.bindPhone() {
+            let qr = CIFilter.qrCodeGenerator()
+            qr.message = Data(key.code.utf8)
+            if let image = qr.outputImage, let cg = CIContext().createCGImage(image, from: image.extent) {
+                code = NSImage(cgImage: cg, size: image.extent.size)
+            }
+        }
     }
 }
