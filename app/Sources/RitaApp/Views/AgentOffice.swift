@@ -69,7 +69,7 @@ struct AgentOffice: View {
                 for id in ids.sorted() where active[id]?.contains(bot.id) != true { add(bot, id, "waiting") }
             }
             if bot.isOnline && rows.count == start {
-                add(bot, store.directThreads(for: bot).first?.id, "idle")
+                add(bot, store.latestDirectThread(for: bot)?.id, "idle")
             }
         }
         return rows
@@ -172,8 +172,11 @@ struct AgentOffice: View {
 
     private func sessions(_ bot: RitaBotProfile, _ seat: OfficeMember, _ rows: [OfficeMember]) -> some View {
         let active = rows.filter { $0.botID == bot.id && $0.status != "idle" }.compactMap(\.thread)
-        let direct = store.directThreads(for: bot).map(\.id).filter { !active.contains($0) }
-        let ids = active + direct
+        let activeIDs = Set(active)
+        let direct = store.directThreads(for: bot).filter { !activeIDs.contains($0.id) }
+        let sessions = active.map { id in
+            (id: id, thread: store.threads.first { $0.id == id })
+        } + direct.map { (id: $0.id, thread: Optional($0)) }
         return VStack(alignment: .leading, spacing: 10) {
             Text(seat.label).font(.headline)
             Button { start(bot) } label: {
@@ -196,17 +199,22 @@ struct AgentOffice: View {
             } label: {
                 Label(L10n.pick("选择工作区", "Choose workspace"), systemImage: "folder")
             }.menuStyle(.borderlessButton)
-            if !ids.isEmpty {
+            if !sessions.isEmpty {
                 Divider()
-                let list = VStack(spacing: 2) {
-                    ForEach(ids, id: \.self) { id in
-                        let thread = store.threads.first(where: { $0.id == id })
+                let list = LazyVStack(spacing: 2) {
+                    ForEach(sessions, id: \.id) { session in
+                        let (id, thread) = session
                         let title = thread?.title ?? L10n.pick("运行中的会话", "Running chat")
                         Button {
                             selectedSeat = nil
                             Task { await store.openActivity(id) }
                         } label: {
                             HStack {
+                                if let thread, !store.isDirectBotThread(thread) {
+                                    Image(systemName: "person.2")
+                                        .foregroundStyle(.secondary)
+                                        .help(L10n.pick("群聊", "Group chat"))
+                                }
                                 Text(title).lineLimit(1)
                                 Spacer()
                                 if id == store.selectedThreadID { Image(systemName: "checkmark") }
@@ -214,7 +222,7 @@ struct AgentOffice: View {
                         }.buttonStyle(OfficeButtonStyle()).accessibilityLabel(title).help(thread?.worktreePath ?? title)
                     }
                 }
-                if ids.count <= 7 {
+                if sessions.count <= 7 {
                     list
                 } else {
                     ScrollView { list }.frame(height: 210)

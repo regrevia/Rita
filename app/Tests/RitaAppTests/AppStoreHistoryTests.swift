@@ -155,6 +155,7 @@ final class AppStoreHistoryTests: XCTestCase {
         await store.renameThread(id: direct, newTitle: "新会话")
         await store.renameThread(id: direct, newTitle: "1")
         XCTAssertEqual(store.directThreads(for: bot).map(\.id), [direct])
+        XCTAssertEqual(store.latestDirectThread(for: bot)?.id, direct)
         XCTAssertEqual(store.selectedThread?.title, "1")
         await store.createNewThread(in: project.id)
         let room = try XCTUnwrap(store.selectedThreadID)
@@ -162,6 +163,7 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertFalse(store.isDirectBotThread(try XCTUnwrap(store.selectedThread)))
         store.threads = try await core.listThreads()
         XCTAssertEqual(store.directThreads(for: bot).map(\.id), [direct])
+        XCTAssertEqual(store.latestDirectThread(for: bot)?.id, direct)
     }
 
     func testProjectRoomStartsFullAndRemovalsSurviveHistoryAndReselection() async throws {

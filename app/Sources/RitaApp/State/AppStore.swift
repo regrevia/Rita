@@ -886,13 +886,17 @@ final class AppStore {
 
     /// Returns all standalone direct threads belonging to `bot`, newest first.
     func directThreads(for bot: RitaBotProfile) -> [ThreadRecord] {
-        threads.filter { thread in
-            guard isDirectBotThread(thread) else { return false }
-            if let bid = thread.botID, !bid.isEmpty {
-                return bid == bot.id
-            }
-            return thread.engineID == bot.engineID && thread.apiBotID == bot.apiBotID
-        }
+        threads.filter { isDirectThread($0, for: bot) }
+    }
+
+    func isDirectThread(_ thread: ThreadRecord, for bot: RitaBotProfile) -> Bool {
+        if let bid = thread.botID, !bid.isEmpty { return bid == bot.id }
+        guard thread.engineID == bot.engineID, thread.apiBotID == bot.apiBotID else { return false }
+        return isDirectBotThread(thread)
+    }
+
+    func latestDirectThread(for bot: RitaBotProfile) -> ThreadRecord? {
+        threads.first { isDirectThread($0, for: bot) }
     }
 
     func toggleAgentExpanded(id: String) {
@@ -951,7 +955,7 @@ final class AppStore {
         expandedAgentIDs.insert(bot.id)
 
         // Open most recent direct chat for this Agent if one exists
-        if let existing = directThreads(for: bot).first {
+        if let existing = latestDirectThread(for: bot) {
             selectedThreadID = existing.id
             sidebarSelection = .thread(existing.id)
             return
