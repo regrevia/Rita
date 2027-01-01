@@ -342,7 +342,7 @@ struct ConversationView: View {
         }
         .accessibilityLabel(title)
         .contextMenu {
-            if store.currentThreadRelay?.canResume == true {
+            if store.currentThreadRelay?.canResume == true, store.currentThreadRelay?.sharedGoal == nil {
                 Button(L10n.pick("继续接力", "Resume relay")) { Task { await store.resumeCurrentRelay() } }
                 Button(L10n.pick("结束接力", "End relay")) { Task { await store.dismissCurrentRelay() } }
             }
@@ -747,7 +747,7 @@ struct ConversationView: View {
                     .focused($composerFocused)
                     .disabled(store.showCommandPalette)
                     let runningRelay = store.currentThreadRelay?.status == .running
-                    if runningRelay || store.isStreaming {
+                    if (runningRelay || store.isStreaming) && !(runningRelay && store.currentThreadRelay?.sharedGoal != nil) {
                         let action = runningRelay ? L10n.pick("暂停接力", "Pause relay") : L10n.t("composer.stop")
                         Button {
                             if runningRelay {
@@ -777,7 +777,7 @@ struct ConversationView: View {
                             .ritaGlass(in: Circle(), interactive: true)
                             .help(L10n.pick("重新编辑上条任务", "Edit last task"))
                             .accessibilityLabel(L10n.pick("重新编辑上条任务", "Edit last task"))
-                        } else if isEmptyInput, let relay = activityRelay, relay.canResume {
+                        } else if isEmptyInput, let relay = activityRelay, relay.sharedGoal == nil, relay.canResume {
                             let paused = relay.stopReason == .humanInterrupt
                             let action = paused ? L10n.pick("继续接力", "Resume relay") : L10n.pick("重试当前成员", "Retry current agent")
                             let name = relay.activeParticipant?.displayName ?? ""

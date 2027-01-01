@@ -1043,7 +1043,7 @@ final class ConversationInteractionTests: XCTestCase {
         defer { window.close() }
         window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)
-        await store.startGoal("初始目标", cycles: 2, allowEdits: false)
+        await store.startGoal("初始目标", allowEdits: false)
         let pause = try await control(.button, label: "暂停目标")
         _ = pause.accessibilityPerformPress?()
         for _ in 0..<120 where store.isSending || store.isStreaming || store.currentThreadRelay?.status == .running {

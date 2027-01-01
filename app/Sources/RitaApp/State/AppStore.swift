@@ -282,7 +282,6 @@ final class AppStore {
     var engines: [EngineRecord] = [] { didSet { if let mobileThread { schedulePhoneUpdate(mobileThread) } } }
     var apiBots: [APIBotRecord] = []
     var providerBalances: [String: ProviderUsage] = [:]
-    var lastWorkBuddyCost: Double?
     var usageError: String?
     private var refreshingBalances = false
     private var balanceRefreshPending = false
@@ -290,7 +289,6 @@ final class AppStore {
 
     func refreshBalances(force: Bool = false) async {
         guard let core = runtimeCore else { return }
-        lastWorkBuddyCost = await core.cliRunner.lastWorkBuddyCost
         if refreshingBalances {
             if force { balanceRefreshPending = true }
             return
@@ -2266,7 +2264,6 @@ final class AppStore {
         memberClocks[threadID] = nil
         let task = Task {
             await operation()
-            if let core = runtimeCore { lastWorkBuddyCost = await core.cliRunner.lastWorkBuddyCost }
             guard streams[threadID]?.id == id else { return }
             memberClocks[threadID] = nil
             let speaker = takeSpeaker(in: threadID, stream: id)
@@ -2692,7 +2689,7 @@ final class AppStore {
 
     func resumesRelay(_ rawTrimmed: String) -> Bool {
         guard let relay = currentThreadRelay, relay.canResume else { return false }
-        if relay.sharedGoal != nil { return true }
+        if relay.sharedGoal != nil && relay.stopReason != .maxRounds { return true }
         if relay.status == .waitingUser, !relay.hasEmptyReplyNotice,
            [.needsUser, .pingPongGuard, .maxRounds].contains(relay.stopReason),
            let id = selectedThreadID, collaborationRoute(rawTrimmed, in: id).plan == nil { return true }
@@ -3427,13 +3424,13 @@ final class AppStore {
         return streams[id] != nil
     }
 
-    func startGoal(_ objective: String, cycles: Int, allowEdits: Bool) async {
+    func startGoal(_ objective: String, allowEdits: Bool) async {
         guard let id = selectedThreadID, let core = runtimeCore, !objective.isEmpty,
               !isSending, !canQueue, currentThreadRelay?.status != .running, currentThreadRelay?.canResume != true,
               preparingTurns.insert(id).inserted else { return }
         defer { preparingTurns.remove(id) }
         let members = orderedOnlineEngines(in: id)
-        let plan = RelayIntentPlan.sharedGoal(objective, engines: members, cycles: cycles, allowEdits: allowEdits)
+        let plan = RelayIntentPlan.sharedGoal(objective, engines: members, allowEdits: allowEdits)
         guard members.count >= 2, discussionMembers(plan).count == members.count else {
             errorByThread[id] = "目标需要至少两位在线成员，且所有参与者需支持隔离执行。"
             return
@@ -3557,7 +3554,7 @@ final class AppStore {
             defer {
                 if self.speakerChoices[threadID]?.stream == streamID { self.speakerChoices[threadID] = nil }
             }
-            let memory = await self.memoryContext(initialRun.goal, thread: threadID)
+            let memory = await self.memoryContext(initialRun.sharedGoal ?? initialRun.goal, thread: threadID)
             var currentRun = initialRun
             while currentRun.status == .running && !Task.isCancelled {
                 // P0-2: Never silently `break` leaving `status = 'running'` & unique index locked!

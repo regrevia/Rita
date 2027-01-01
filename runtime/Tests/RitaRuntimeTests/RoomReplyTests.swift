@@ -25,7 +25,7 @@ final class RoomReplyTests: XCTestCase {
         }
     }
 
-    func testProtocolFragmentsAndCost() {
+    func testProtocolFragments() {
         var reply = WorkBuddyReply()
         for part in ["I'll inspect.</thi", "nk:6124c78e><tool_calls:6124c78e>", "private", "</tool_calls:6124c78e>"] {
             XCTAssertEqual(reply.consume(part), "")
@@ -33,11 +33,6 @@ final class RoomReplyTests: XCTestCase {
         XCTAssertTrue(reply.rejected)
         var ordinary = WorkBuddyReply()
         XCTAssertEqual(ordinary.consume("a < b and <div>hello</div>", final: true), "a < b and <div>hello</div>")
-        let meter = WorkBuddyMeter()
-        meter.record(#"{"type":"result","_meta":{"codebuddy.ai/turnUsage":{"scope":"turn","total":{"credits":0,"creditStatus":"known"}}}}"#)
-        XCTAssertEqual(meter.lastCost, 0)
-        meter.record(#"{"type":"result","_meta":{"codebuddy.ai/turnUsage":{"scope":"turn","total":{"credits":3,"creditStatus":"unknown"}}}}"#)
-        XCTAssertNil(meter.lastCost)
     }
 
     func testEmptyMalformedAndTimeoutRecovery() async throws {
@@ -135,7 +130,7 @@ extension RoomReplyTests {
         let relay = await core.relayCoordinator
         func begin(_ edits: Bool = false) async throws -> RelayRunRecord {
             try await relay.beginRelay(threadID: thread.id, projectID: project.id, repoPath: root.path,
-                                       plan: .sharedGoal("初稿", engines: [.codex, .claude], cycles: 1, allowEdits: edits))
+                                       plan: .sharedGoal("初稿", engines: [.codex, .claude], allowEdits: edits))
         }
         func step(_ run: RelayRunRecord, _ output: String) async throws -> RelayRunRecord {
             try await relay.executeSerializedRound(runID: run.id, threadID: thread.id) { _, _ in output }.run
@@ -146,9 +141,23 @@ extension RoomReplyTests {
         XCTAssertTrue(first.nextCandidates.isEmpty)
         let next = try await step(first, "成果\n[DONE]")
         XCTAssertEqual(next.activeParticipant?.engineID, .claude)
-        let limit = try await step(next, "缺少依据")
-        XCTAssertEqual(limit.stopReason, .maxRounds)
-        XCTAssertNotEqual(limit.status, .done)
+        var reviewTurn = next
+        for i in 1...14 {
+            let advancing = try await step(reviewTurn, "缺少依据 \(i)")
+            XCTAssertEqual(advancing.status, .running)
+            XCTAssertEqual(advancing.activeParticipant?.engineID, .codex)
+            reviewTurn = try await step(advancing, "成果 \(i)")
+        }
+        let stalled = try await step(reviewTurn, "缺少依据 14")
+        XCTAssertEqual(stalled.stopReason, .pingPongGuard)
+        XCTAssertTrue(stalled.canResume)
+        let retry = try await core.resumeRelay(threadID: thread.id)
+        let verified = try await step(retry, "已确认交付\n[DONE]")
+        XCTAssertEqual(verified.status, .done)
+        var legacy = verified
+        legacy.status = .aborted
+        legacy.stopReason = .maxRounds
+        XCTAssertTrue(legacy.canResume)
         let second = try await begin()
         let blocked = try await step(second, "[NEEDS_USER: 是否验收？]")
         XCTAssertTrue(blocked.canResume)
@@ -156,6 +165,7 @@ extension RoomReplyTests {
         XCTAssertEqual(edited.sharedGoal, "新目标")
         let resumed = try await core.resumeRelay(threadID: thread.id, humanPrompt: "用样本")
         let prompt = RelayLifecycle.buildRelayPromptHarness(run: resumed, participant: resumed.participants[0], deltaContext: "", gitDiffStat: nil)
+        XCTAssertFalse(prompt.contains("最多"))
         XCTAssertTrue(prompt.contains("新目标") && prompt.contains("用样本"))
         let paused = try await core.interruptRelay(threadID: thread.id)
         XCTAssertEqual(paused?.status, .waitingUser)

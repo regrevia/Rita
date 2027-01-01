@@ -355,7 +355,18 @@ public actor RelayCoordinator {
                 turns.append(turn)
                 fresh.participants[index].turns = turns
             }
-            let nextHash = fresh.isDiscussion ? nil : fresh.worktreePath.map { worktreeManager.computeProgressHash(in: $0) }
+            // Compare completed reviews only. A read-only goal can progress without any Git changes.
+            let nextHash: String?
+            if fresh.sharedGoal != nil {
+                if participant.isReadOnlyReviewer {
+                    let changes = fresh.worktreePath.map { worktreeManager.computeProgressHash(in: $0) } ?? ""
+                    nextHash = BotHomeManager.sha256Hex(Data((changes + "\n" + cleaned).utf8))
+                } else {
+                    nextHash = nil
+                }
+            } else {
+                nextHash = fresh.isDiscussion ? nil : fresh.worktreePath.map { worktreeManager.computeProgressHash(in: $0) }
+            }
 
             var proposed = fresh
             if let choice { proposed.prioritizeNext(choice) }
@@ -420,8 +431,8 @@ public actor RelayCoordinator {
                 }
                 try await store.updateRelayRun(fresh)
                 if !fresh.isOpenFloor {
-                    let size = fresh.sharedGoal == nil ? 1 : max(1, fresh.participants.count)
-                    let doneNotice = Self.humanReadableStopNotice(stopReason: stopReason, rounds: fresh.currentRound / size, maxRounds: fresh.maxRounds / size)
+                    let doneNotice = fresh.sharedGoal != nil ? "↳ 目标已验收。" :
+                        Self.humanReadableStopNotice(stopReason: stopReason, rounds: fresh.currentRound, maxRounds: fresh.maxRounds)
                     _ = try? await store.insertMessage(MessageRecord(threadID: threadID, role: .system, content: doneNotice))
                 }
                 await self.publishRelayEvent(fresh)
@@ -542,6 +553,13 @@ public actor RelayCoordinator {
         } else if latest.stopReason == .needsUser, let question = latest.lastHandoffReason {
             // Keep the referent of a short answer without treating the agent's question as an instruction.
             latest.lastHandoffReason = "此前提问：" + String(question.prefix(320))
+        }
+        if latest.sharedGoal != nil {
+            latest.progressHash = nil
+            if latest.stopReason == .maxRounds {
+                latest.activeParticipantKey = latest.participants.first?.participantKey
+                latest.currentRound += 1
+            }
         }
         let nextParticipant = RelayLifecycle.nextParticipantAfterHumanInterrupt(run: latest, target: target)
         latest.status = .running

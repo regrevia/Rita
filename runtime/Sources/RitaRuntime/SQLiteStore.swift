@@ -3139,7 +3139,8 @@ public actor SQLiteStore {
             let notice = MessageRecord(
                 threadID: run.threadID,
                 role: .system,
-                content: run.isDiscussion ? "圆桌已暂停，等待继续。" : "检测到上次多 Agent 接力（第 \(run.currentRound)/\(run.maxRounds) 轮）异常中断，已自动恢复并释放接力锁。"
+                content: run.sharedGoal != nil ? "目标已暂停，等待继续。" :
+                    run.isDiscussion ? "圆桌已暂停，等待继续。" : "检测到上次多 Agent 接力（第 \(run.currentRound)/\(run.maxRounds) 轮）异常中断，已自动恢复并释放接力锁。"
             )
             _ = try? insertMessage(notice)
             recovered.append(run)

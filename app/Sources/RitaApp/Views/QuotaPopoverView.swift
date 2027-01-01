@@ -60,7 +60,8 @@ struct QuotaPopoverView: View {
                     .accessibilityLabel(L10n.pick("额度来源", "Usage sources"))
                     Button {
                         Task {
-                            refreshWorkBuddy = store.providerBalances["engine:workbuddy"]?.source == "WorkBuddy"
+                            let source = store.providerBalances["engine:workbuddy"]?.source
+                            refreshWorkBuddy = source == nil || source == "WorkBuddy"
                             await store.loadPlugins()
                             locked = false
                             await store.refreshBalances(force: true)
@@ -141,9 +142,9 @@ struct QuotaPopoverView: View {
         .fixedSize()
         .task {
             await store.refreshBalances()
-            if let usage = store.providerBalances["engine:workbuddy"], usage.source == "WorkBuddy",
-               Date().timeIntervalSince(usage.date) >= 300 {
-                refreshWorkBuddy = true
+            if onlineEngines.contains(where: { $0.id == .workbuddy }) {
+                let usage = store.providerBalances["engine:workbuddy"]
+                refreshWorkBuddy = usage.map { $0.source == "WorkBuddy" && Date().timeIntervalSince($0.date) >= 300 } ?? true
             }
         }
         .background {
@@ -194,7 +195,7 @@ struct QuotaPopoverView: View {
     @ViewBuilder
     private func engineRow(_ engine: EngineRecord) -> some View {
         let usage = store.providerBalances["engine:\(engine.id.rawValue)"]
-        let quota = usage == nil ? store.liveQuotas.first(where: { $0.engineID == engine.id }) : nil
+        let quota = usage == nil && engine.id != .workbuddy ? store.liveQuotas.first(where: { $0.engineID == engine.id }) : nil
         let hasDetails = !(quota?.groups.isEmpty ?? true)
         let isSelected = hoveredEngineID == engine.id && hasDetails
 
@@ -239,21 +240,17 @@ struct QuotaPopoverView: View {
                     }
                 }
             } else if engine.id == .workbuddy {
-                if let usage { balance(usage) }
                 Button { refreshWorkBuddy = false; syncBalance = true } label: {
-                    if usage == nil, let cost = store.lastWorkBuddyCost {
-                        let amount = cost.formatted(.number.precision(.fractionLength(0...6)))
-                        Text(L10n.pick("上次用 \(amount) 积分", "Last used \(amount) credits"))
-                            .font(.subheadline.monospacedDigit()).foregroundStyle(.primary)
-                    } else if usage == nil {
-                        Label(L10n.pick("同步积分", "Sync credits"), systemImage: "arrow.clockwise").font(.subheadline)
+                    if let usage {
+                        Text(usage.remaining.formatted(.number.precision(.fractionLength(0...6))) + " " + usage.unit)
+                            .foregroundStyle(.primary)
                     } else {
-                        Image(systemName: "arrow.up.right")
+                        Text(refreshWorkBuddy ? "同步中…" : "同步积分").foregroundStyle(.secondary)
                     }
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
-                .help(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
+                .font(.subheadline.monospacedDigit())
+                .buttonStyle(.plain)
+                .help(usage.map { $0.source + "  " + $0.date.formatted() } ?? "同步 WorkBuddy 剩余积分")
                 .contextMenu {
                     Button(L10n.pick("清除网页登录状态", "Clear website session")) {
                         refreshWorkBuddy = false
@@ -331,7 +328,6 @@ struct QuotaPopoverView: View {
         let manual = usage.source == "manual"
         let source = manual ? L10n.pick("手动记录", "Manual") : usage.source
         return HStack(spacing: 3) {
-            if usage.source == "WorkBuddy" { Image(systemName: "clock").help(usage.date.formatted()) }
             if manual { Image(systemName: "pencil").accessibilityLabel(source) }
             Text(usage.remaining.formatted(.number.precision(.fractionLength(0...4))) + usage.unit)
         }

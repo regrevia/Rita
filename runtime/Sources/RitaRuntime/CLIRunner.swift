@@ -123,8 +123,6 @@ enum CLIRetry {
 public struct CLIRunner: Sendable {
     var idleTimeout: Duration = .seconds(120)
     let claudeUsage = ClaudeUsage()
-    let workBuddyMeter = WorkBuddyMeter()
-    public var lastWorkBuddyCost: Double? { workBuddyMeter.lastCost }
     private let capacity = DiscussionCapacity()
     private let prober: EngineProber
     private let baseEnvironment: [String: String]
@@ -325,7 +323,6 @@ public struct CLIRunner: Sendable {
             state.capturedSessionID = resumed
 
             let handleParsedLine: @Sendable (String) -> Void = { line in
-                if engine == .workbuddy && line.contains("\"result\"") { workBuddyMeter.record(line) }
                 if engine == .claude && line.contains("rate_limit_event") {
                     Task { await claudeUsage.record(line) }
                 }

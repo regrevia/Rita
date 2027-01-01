@@ -11,7 +11,7 @@ struct SharedGoalBar: View {
         switch run.status {
         case .done: "已验收"
         case .running: run.activeParticipant?.role ?? "进行中"
-        default: run.stopReason == .maxRounds ? "已达上限，未验收" : "已暂停"
+        default: "已暂停"
         }
     }
 
@@ -21,9 +21,7 @@ struct SharedGoalBar: View {
             Button(run.sharedGoal ?? "", action: edit)
                 .lineLimit(1).help(run.sharedGoal ?? "")
             Spacer(minLength: 0)
-            let count = max(1, run.participants.count)
-            Text("\(state)  第 \((run.currentRound - 1) / count + 1) 轮")
-                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            Text(state).font(.caption).foregroundStyle(.secondary)
             if run.status == .running || run.canResume {
                 Button {
                     Task {
@@ -57,7 +55,6 @@ struct SharedGoalEditor: View {
     let threadID: String
     let run: RelayRunRecord?
     @State var objective: String
-    @State private var cycles = 3
     @State private var edits = false
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
@@ -66,23 +63,20 @@ struct SharedGoalEditor: View {
         let members = store.orderedOnlineEngines(in: threadID)
         let text = objective.trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 14) {
-            Label(run == nil ? "设定群目标" : "编辑目标", systemImage: "target").font(.headline)
-            TextField("描述目标和验收条件…", text: $objective, axis: .vertical)
-                .lineLimit(4...10).textFieldStyle(.roundedBorder).focused($focused)
-            if run == nil {
-                if let last = members.last, members.count >= 2 {
-                    Text(members.map { store.roomName($0, in: threadID) }.joined(separator: " → "))
-                    Text("成员轮流推进，由\(store.roomName(last, in: threadID))核对验收条件。到达上限仍未通过时停止。")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("请先在群里添加至少两位在线成员。").foregroundStyle(.secondary)
-                }
-                Stepper("最多 \(cycles) 轮", value: $cycles, in: 1...10).monospacedDigit()
-                Toggle("允许在独立 Git 工作树中修改代码", isOn: $edits)
-            } else {
-                Text("保存后目标保持暂停。可在群里补充信息，或点击继续。").foregroundStyle(.secondary)
+            Label(run == nil ? "设定目标" : "编辑目标", systemImage: "target").font(.headline)
+            TextField("想要达成什么目标？", text: $objective, axis: .vertical)
+                .lineLimit(4...10).textFieldStyle(.plain).padding(10)
+                .background(.background, in: RoundedRectangle(cornerRadius: 8)).focused($focused)
+            if run == nil && members.count < 2 {
+                Text("请先在群里添加至少两位在线成员。").foregroundStyle(.secondary)
             }
             HStack {
+                if run == nil {
+                    Toggle("允许修改代码", isOn: $edits)
+                        .help("仅在独立 Git 工作树中修改")
+                } else if run?.status == .running {
+                    Text("保存后暂停").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(run == nil ? "开始" : "保存") {
@@ -90,7 +84,7 @@ struct SharedGoalEditor: View {
                     Task {
                         guard store.selectedThreadID == threadID else { return }
                         if let run { await store.changeGoal(run, objective: text) }
-                        else { await store.startGoal(text, cycles: cycles, allowEdits: edits) }
+                        else { await store.startGoal(text, allowEdits: edits) }
                     }
                 }
                 .keyboardShortcut(.defaultAction)

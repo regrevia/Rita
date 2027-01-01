@@ -368,7 +368,9 @@ public enum RelayLifecycle {
             guard hasOutput else { return .waitForUser(question: "缺少交付或验收依据，请补充后继续。", stopReason: .engineError) }
             let next = (index + 1) % run.participants.count
             if next == 0 && signal == .done { return .complete(stopReason: .done) }
-            guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
+            if next == 0, let currentProgressHash, run.progressHash == currentProgressHash {
+                return .waitForUser(question: "验收反馈重复，暂无新进展。请补充信息或继续。", stopReason: .pingPongGuard)
+            }
             let member = run.participants[next]
             return .dispatch(participantKey: member.participantKey, nextRound: run.currentRound + 1, handoffReason: member.role)
         }
@@ -479,12 +481,12 @@ public enum RelayLifecycle {
                 : "继续推进尚未完成的部分，给出成果、验证证据和下一步，交给下一位。不可宣布完成。"
             return """
             \(language)群共享目标：\(objective)
-            第 \(run.currentRound) 步，共最多 \(run.maxRounds) 步。\(assignment)
+            \(assignment)
             \(participant.allowsEdits == true ? "仅在当前独立工作树修改并验证。" : "只读，依据所给材料核实，不可声称运行过未执行的检查。")
             用户补充：\(run.participants.first?.revisions?.joined(separator: "\n") ?? "")
             公开交接：\(deltaContext.suffix(6000))
             \(gitDiffStat ?? "")
-            遇阻需用户输入时末行单独写 [NEEDS_USER: 具体问题]。
+            遇阻、无法继续推进或需要用户输入时，末行单独写 [NEEDS_USER: 具体问题]。
             """
         }
         if let flow = RoundWorkflow(run.participants) {

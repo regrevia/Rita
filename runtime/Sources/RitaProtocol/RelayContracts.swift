@@ -172,7 +172,8 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
         self.participants = participants
         self.status = status
         self.currentRound = currentRound
-        self.maxRounds = max(2, min(maxRounds, 12))
+        // Zero denotes an unbounded shared goal, including goals restored from older builds.
+        self.maxRounds = participants.first?.sharedGoal == nil ? max(2, min(maxRounds, 12)) : 0
         self.activeParticipantKey = activeParticipantKey ?? participants.first?.participantKey
         self.worktreePath = worktreePath
         self.branchName = branchName
@@ -221,7 +222,7 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
 
     public var canResume: Bool {
         status == .waitingUser || (status == .aborted &&
-            (stopReason == .staleRecovered || stopReason == .timedOut || stopReason == .engineError))
+            ((sharedGoal != nil && stopReason == .maxRounds) || stopReason == .staleRecovered || stopReason == .timedOut || stopReason == .engineError))
     }
 
     // Only the unstarted suffix can move. The first member owns revisions and moderation.
@@ -272,7 +273,7 @@ public struct RelayIntentPlan: Codable, Sendable, Equatable {
     public let participants: [RelayParticipant]
     public let maxRounds: Int
 
-    public static func sharedGoal(_ objective: String, engines: [EngineID], cycles: Int, allowEdits: Bool) -> Self {
+    public static func sharedGoal(_ objective: String, engines: [EngineID], allowEdits: Bool) -> Self {
         let members = engines.enumerated().map { index, engine in
             let reviewer = index == engines.count - 1
             var member = RelayParticipant(engineID: engine, role: reviewer ? "目标验收" : "目标推进",
@@ -281,7 +282,7 @@ public struct RelayIntentPlan: Codable, Sendable, Equatable {
             if index == 0 { member.sharedGoal = objective }
             return member
         }
-        return Self(goal: objective, participants: members, maxRounds: members.count * min(10, max(1, cycles)))
+        return Self(goal: objective, participants: members, maxRounds: 0)
     }
 
     public init(goal: String, participants: [RelayParticipant], maxRounds: Int = 6) {
