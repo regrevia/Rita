@@ -60,9 +60,20 @@ final class ConversationInteractionTests: XCTestCase {
         let script = #"""
         #!/bin/sh
         case "$*" in
-          *"只返回英文逗号"*"两种观点"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude,codex"}}';;
-          *"只返回英文逗号"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude"}}';;
+          *"只返回 ID 和分隔符"*"整理论点"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude>codex"}}';;
+          *"只返回 ID 和分隔符"*"两种观点"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude,codex"}}';;
+          *"只返回 ID 和分隔符"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude"}}';;
+          *"整理论点"*"STEP_ONE"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"STEP_TWO"}}';;
+          *"整理论点"*) echo '{"type":"result","result":"STEP_ONE"}';;
           *"这份设计"*"两种观点"*)
+            case "$*" in
+              *"负责第1项"*) mine=first; peer=second;;
+              *"负责第2项"*) mine=second; peer=first;;
+              *) exit 1;;
+            esac
+            touch "$0.$mine"
+            i=0; while [ ! -f "$0.$peer" ] && [ "$i" -lt 60 ]; do sleep 0.02; i=$((i+1)); done
+            [ -f "$0.$peer" ] || exit 1
             echo '{"type":"item.completed","item":{"type":"agent_message","text":"with history"}}'
             echo '{"type":"result","result":"with history"}';;
           *) echo '{"type":"result","result":"fixture"}';;
@@ -109,12 +120,19 @@ final class ConversationInteractionTests: XCTestCase {
         let parallel = store.currentMessages.suffix(2)
         XCTAssertEqual(Set(parallel.compactMap(\.engineID)), [.claude, .codex])
         XCTAssertTrue(parallel.allSatisfy { $0.content.contains("with history") })
+        store.composerText = "整理论点并据此写摘要"
+        await store.sendMessage()
+        for _ in 0..<150 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertEqual(store.currentMessages.suffix(2).map(\.content), ["STEP_ONE", "STEP_TWO"])
+        let completed = try await core.latestRelay(threadID: thread.id)
+        XCTAssertEqual(completed?.status, .done)
+        XCTAssertEqual(completed?.participants.map(\.isolatedReply), [true, true])
         store.plannerRaw = "workbuddy"
         store.composerText = "给我一些具体改进建议"
         await store.sendMessage()
         for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
         XCTAssertEqual(store.plannerWarnings[thread.id], L10n.pick("WorkBuddy 未就绪", "WorkBuddy isn't ready"))
-        XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 5)
+        XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 7)
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -308,7 +326,9 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(plan.maxRounds, 7)
         XCTAssertEqual(plan.participants.map(\.rounds), [3,3,2,2])
         XCTAssertNil(RoundWorkflow.parse("Claude 和 Antigravity 讨论文档三轮，GPT 和 WorkBuddy 不要开发两轮"))
-        XCTAssertEqual(AppStore.assignment("claude,codex", candidates: [.codex, .claude]), [.claude, .codex])
+        XCTAssertEqual(AppStore.assignment("claude,codex", candidates: [.codex, .claude])?.members, [.claude, .codex])
+        XCTAssertNil(AppStore.assignment("codex>codex", candidates: [.codex]))
+        XCTAssertNil(AppStore.assignment("claude>codex,claude", candidates: [.claude, .codex]))
         XCTAssertNil(AppStore.assignment("claude,other", candidates: [.claude]))
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
@@ -711,6 +731,9 @@ final class ConversationInteractionTests: XCTestCase {
         _ = try await control(.staticText, label: L10n.pick("圆桌讨论", "Discussion"))
         store.composerText = "@Claude @Codex 各自评价"
         _ = try await control(.staticText, label: L10n.pick("并行回答", "Parallel replies"))
+        XCTAssertEqual(store.collaborationRoute("@Claude @Codex 独立分析这个方案", in: thread.id).parallel, [.claude, .codex])
+        let dependency = store.collaborationRoute("@Claude 先对比方案，然后交给 @Codex 总结", in: thread.id)
+        XCTAssertEqual(dependency.plan?.participants.map(\.engineID), [.claude, .codex])
         store.composerText = "Claude 先审阅，Codex 再修复"
         _ = try await control(.staticText, label: L10n.pick("接力", "Relay"))
         let route = store.collaborationRoute(store.composerText, in: thread.id)

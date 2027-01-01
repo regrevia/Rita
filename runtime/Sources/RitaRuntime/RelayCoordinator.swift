@@ -98,17 +98,19 @@ public actor RelayCoordinator {
         var pinnedWorktree: String? = nil
         var pinnedBranch: String? = nil
 
+        // Text-only plans never borrow or clean up the thread’s worktree.
+        let isolated = plan.participants.contains { $0.isolatedReply == true }
         if plan.mode == .discussion {
             guard plan.maxRounds >= plan.participants.count + (plan.participants.first?.openFloor == true ? 0 : 1) else {
                 throw NSError(domain: "RitaRelay", code: 422, userInfo: [NSLocalizedDescriptionKey: "请增加发言预算或减少参与者"])
             }
-        } else if let thread = try await store.listThreads(projectID: projectID).first(where: { $0.id == threadID }),
+        } else if !isolated, let thread = try await store.listThreads(projectID: projectID).first(where: { $0.id == threadID }),
            let existingWT = thread.worktreePath,
            !existingWT.isEmpty,
            FileManager.default.fileExists(atPath: existingWT) {
             // Reuse already-pinned thread worktree (R9: never create a second worktree)
             pinnedWorktree = existingWT
-        } else if createIsolatedWorktree, let repoPath, FileManager.default.fileExists(atPath: "\(repoPath)/.git") {
+        } else if !isolated, createIsolatedWorktree, let repoPath, FileManager.default.fileExists(atPath: "\(repoPath)/.git") {
             let wtID = "relay-\(UUID().uuidString.prefix(8).lowercased())"
             if let info = try? worktreeManager.createWorktree(repoPath: repoPath, threadID: wtID) {
                 pinnedWorktree = info.path

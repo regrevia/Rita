@@ -9,9 +9,14 @@ import Foundation
 public enum RelayLifecycle {
     /// Words that indicate a parallel comparison rather than a sequential relay workflow (R1).
     private static let comparisonExclusionKeywords: [String] = [
-        "比较", "对比", "各自", "分别", "评价", "谁更好", "哪个更好",
+        "比较", "对比", "各自", "分别", "独立分析", "并行分析", "独立回答", "并行回答", "independently", "in parallel", "评价", "谁更好", "哪个更好",
         "compare", "comparison", "versus", " vs ", "each of you", "side by side"
     ]
+
+    public static func requiresSequence(_ text: String) -> Bool {
+        text.range(of: #"然后|接着|再由|再让|依次|交给|接力|基于上一步|根据.{0,8}结果|先.{1,100}再|→|->|\b(?:then|afterwards|handoff|followed by)\b"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
 
     /// Words that indicate sequential collaboration / role assignment.
     private static let relayRoleKeywords: [String] = [
@@ -64,15 +69,12 @@ public enum RelayLifecycle {
 
         // R1: Reject parallel comparison prompts so "@Claude @Codex 比较一下" stays parallel!
         let openFloor = allowImplicitDiscussion && (lowered.contains("自由发言") || lowered.contains("open floor"))
-        for kw in comparisonExclusionKeywords where !openFloor {
-            if lowered.contains(kw) {
-                return nil
-            }
-        }
+        let sequential = requiresSequence(lowered)
+        if !openFloor && !sequential && comparisonExclusionKeywords.contains(where: lowered.contains) { return nil }
 
         // Must express either a coding workflow/role intent or a round-table discussion intent.
         let isDiscussion = openFloor || lowered.contains("spec") && lowered.range(of: #"\bspec\b"#, options: .regularExpression) != nil || lowered.contains("开发方案") || discussionKeywords.contains(where: { lowered.contains($0) })
-        let hasRelayIntent = relayRoleKeywords.contains(where: { lowered.contains($0) })
+        let hasRelayIntent = sequential || relayRoleKeywords.contains(where: { lowered.contains($0) })
         guard hasRelayIntent || isDiscussion else { return nil }
 
         // Find all distinct mentioned engines (including model aliases like opus/sonnet/gpt-5) in order of appearance
@@ -209,7 +211,7 @@ public enum RelayLifecycle {
         }
 
         // An explicit sequence takes precedence over the default implementation-before-review order.
-        let explicit = ["先", "再", "然后", "接着", "最后", "依次", "交给", "→", "->", "first", "then", "before", "next"]
+        let explicit = sequential || ["先", "再", "最后", "first", "before", "next"]
             .contains { lowered.contains($0) }
         if let firstStep, firstStep > 0 {
             let first = participants.remove(at: firstStep)
@@ -397,7 +399,7 @@ public enum RelayLifecycle {
             }
             return .dispatch(participantKey: current.participantKey, nextRound: run.currentRound + 1, handoffReason: reminder)
         }
-        if next == nil, signal == .none { return .complete(stopReason: .implicitStop) }
+        if next == nil, signal == .none { return .complete(stopReason: current.isolatedReply == true ? .done : .implicitStop) }
         guard run.currentRound < run.maxRounds else { return .complete(stopReason: .maxRounds) }
         if case .handoff(let key, let reason) = signal {
             if key == current.participantKey || (unchanged && run.noProgressStreak >= 2 && next == nil) {

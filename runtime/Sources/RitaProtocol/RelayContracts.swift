@@ -68,6 +68,8 @@ public struct RelayParticipant: Codable, Sendable, Equatable, Identifiable {
     public let modelHint: String?
     public var mode: RelayMode?
     public var allowsEdits: Bool?
+    /// Planner-selected steps run in the same isolated mode as independent replies.
+    public var isolatedReply: Bool?
     public var turns: [DiscussionTurn]?
     public var revisions: [String]?
     public var moderatorKey: String?
@@ -185,7 +187,7 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
 
     public var isDiscussion: Bool { participants.contains(where: \.isDiscussion) }
     public func permissionMode(for participant: RelayParticipant) -> BotPermissionMode {
-        !isDiscussion && !participant.isReadOnlyReviewer && participant.allowsEdits == true ? .acceptEdits : .ask
+        !isDiscussion && participant.isolatedReply != true && !participant.isReadOnlyReviewer && participant.allowsEdits == true ? .acceptEdits : .ask
     }
 
     public var isOpenFloor: Bool { isDiscussion && participants.first?.openFloor == true }
