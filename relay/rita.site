@@ -1,4 +1,29 @@
 rita.regrevia.com {
+    log {
+        output file /var/log/caddy/rita-access.json {
+            mode 0600
+            roll_size 10Mi
+            roll_keep 5
+            roll_keep_for 168h
+        }
+        format filter {
+            wrap json
+            fields {
+                request delete
+                resp_headers delete
+                user_id delete
+                err_trace delete
+                err_id delete
+            }
+        }
+    }
+    map {path} {rita_route} {
+        /link link
+        /health health
+        / home
+        default other
+    }
+    log_append route {rita_route}
     @relay path /link /health
     reverse_proxy @relay 127.0.0.1:18749
     root * /opt/rita-relay/public
