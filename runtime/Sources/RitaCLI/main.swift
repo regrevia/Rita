@@ -24,6 +24,7 @@ struct RitaCLIMain {
                 return
             }
             let core = try RitaRuntimeCore(config: .fromEnvironment())
+            try await core.recoverOrphanRuns()
             switch command {
             case "agents", "engines":
                 try await cmdAgents(core: core)

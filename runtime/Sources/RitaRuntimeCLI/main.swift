@@ -12,6 +12,7 @@ struct RitaRuntimeMain {
         do {
             let config = RuntimeConfig.fromEnvironment()
             let core = try RitaRuntimeCore(config: config)
+            try await core.recoverOrphanRuns()
             _ = try await core.probeEngines()
 
             let server = LocalServer(core: core, config: config)

@@ -83,6 +83,10 @@ public actor RitaRuntimeCore {
 
     // MARK: - Lightweight Relay Workflow
 
+    public func recoverOrphanRuns() async throws {
+        try await store.recoverOrphanRuns()
+    }
+
     /// P0-1 / R11: Call at app/server startup to recover any stale `status = 'running'` relays from prior crashes.
     @discardableResult
     public func recoverStaleRelays(staleThresholdSeconds: TimeInterval = 120, now: Date = Date()) async throws -> [RelayRunRecord] {

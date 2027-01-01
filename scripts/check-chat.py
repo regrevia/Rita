@@ -1,6 +1,7 @@
 """Offline check of the built CLI against a recording engine in a disposable workspace."""
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -96,3 +97,22 @@ print(json.dumps(result))
     run(*chat, "-m", "fresh", "after failure")
     assert "unfinished-fragment" not in calls()[-1][1]
     print("PASS empty and interrupted chat failures stay out of subsequent model context")
+
+
+    # Real process ownership across two invocations. A reader must leave live owners alone.
+    with sqlite3.connect(root / "data/rita.db") as db:
+        with subprocess.Popen(["/bin/sleep", "15"]) as owner:
+            try:
+                db.execute("UPDATE runs SET status='running', finished_at=NULL, owner_pid=? "
+                           "WHERE rowid=(SELECT max(rowid) FROM runs)", (owner.pid,))
+                db.commit()
+                def owner_status():
+                    run("state", "dump", "--fields", "project_models")
+                    return db.execute("SELECT status FROM runs WHERE owner_pid=? ORDER BY rowid DESC LIMIT 1",
+                                      (owner.pid,)).fetchone()[0]
+                assert owner_status() == "running"
+            finally:
+                owner.terminate()
+        assert owner_status() == "cancelled"
+        assert owner_status() == "cancelled"
+    print("PASS interrupted CLI run recovery preserves live owners and is idempotent")
