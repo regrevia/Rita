@@ -2844,7 +2844,7 @@ public actor SQLiteStore {
             worktree_path = ?, branch_name = ?, generation = ?,
             progress_hash = ?, no_progress_streak = ?, last_handoff_reason = ?,
             stop_reason = ?, heartbeat_at = ?, round_deadline_at = ?, updated_at = ?,
-            participants_json = COALESCE(?, participants_json)
+            participants_json = ?
         WHERE id = ? AND generation <= ?;
         """
         var stmt: OpaquePointer?
@@ -2865,8 +2865,8 @@ public actor SQLiteStore {
         bindText(stmt, 11, formatDate(run.heartbeatAt))
         bindOptionalText(stmt, 12, run.roundDeadlineAt.map { formatDate($0) })
         bindText(stmt, 13, formatDate(Date()))
-        let members = (run.isDiscussion || run.participants.first?.revisions != nil) ? String(decoding: try JSONEncoder().encode(run.participants), as: UTF8.self) : nil
-        bindOptionalText(stmt, 14, members)
+        let members = String(decoding: try JSONEncoder().encode(run.participants), as: UTF8.self)
+        bindText(stmt, 14, members)
         bindText(stmt, 15, run.id)
         sqlite3_bind_int(stmt, 16, Int32(run.generation))
         guard sqlite3_step(stmt) == SQLITE_DONE else {

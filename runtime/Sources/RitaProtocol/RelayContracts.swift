@@ -218,6 +218,25 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
             (stopReason == .staleRecovered || stopReason == .timedOut || stopReason == .engineError))
     }
 
+    // Only the unstarted suffix can move. The first member owns revisions and moderation.
+    public var nextCandidates: ArraySlice<RelayParticipant> {
+        guard status == .running, currentRound < maxRounds, currentRound > 0 else { return [] }
+        if let flow = RoundWorkflow(participants) {
+            return currentRound <= flow.discussions ? participants.suffix(flow.writers.count) : []
+        }
+        guard let index = participants.firstIndex(where: { $0.participantKey == activeParticipantKey }),
+              !isDiscussion || currentRound == index + 1 else { return [] }
+        return participants.dropFirst(index + 1)
+    }
+
+    public mutating func prioritizeNext(_ key: String) {
+        let candidates = nextCandidates
+        guard let index = candidates.firstIndex(where: { $0.participantKey == key }),
+              index != candidates.startIndex else { return }
+        let member = participants.remove(at: index)
+        participants.insert(member, at: candidates.startIndex)
+    }
+
     public var activeParticipant: RelayParticipant? {
         guard let key = activeParticipantKey else { return participants.first }
         return participants.first(where: { $0.participantKey == key })
@@ -241,7 +260,7 @@ public enum RelayNextAction: Sendable, Equatable {
 }
 
 /// Result of natural-language relay intent parsing.
-public struct RelayIntentPlan: Sendable, Equatable {
+public struct RelayIntentPlan: Codable, Sendable, Equatable {
     public var mode: RelayMode { participants.contains(where: \.isDiscussion) ? .discussion : .workflow }
     public let goal: String
     public let participants: [RelayParticipant]
@@ -251,5 +270,39 @@ public struct RelayIntentPlan: Sendable, Equatable {
         self.goal = goal
         self.participants = participants
         self.maxRounds = maxRounds
+    }
+}
+
+/// Minimal control-plane snapshot. Excludes prompts, paths and model output.
+public struct RelaySelection: Codable, Equatable, Sendable {
+    public let threadID: String
+    public let runID: String
+    public let generation: Int
+    public let round: Int
+    public let status: RelayStatus
+    public let active: [EngineID]
+    public let candidates: [EngineID]
+    public let next: EngineID?
+
+    public init(run: RelayRunRecord, candidates: [EngineID], next: EngineID?) {
+        threadID = run.threadID
+        runID = run.id
+        generation = run.generation
+        round = run.currentRound
+        status = run.status
+        let members = RoundWorkflow(run.participants)?.members(at: run.currentRound) ?? [run.activeParticipant].compactMap { $0 }
+        active = run.status == .running ? members.compactMap(\.engineID) : []
+        self.candidates = candidates
+        self.next = next
+    }
+}
+
+public struct RelayChoice: Codable, Sendable {
+    public let snapshot: RelaySelection
+    public let engine: EngineID?
+
+    public init(snapshot: RelaySelection, engine: EngineID?) {
+        self.snapshot = snapshot
+        self.engine = engine
     }
 }

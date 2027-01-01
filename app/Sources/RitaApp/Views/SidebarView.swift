@@ -476,6 +476,7 @@ struct SidebarView: View {
 
                     EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
                         .opacity(bot.isOnline ? 1.0 : 0.45)
+                        .draggable(AgentDrag(botID: bot.id))
 
                     Text(bot.name)
                         .font(.body)

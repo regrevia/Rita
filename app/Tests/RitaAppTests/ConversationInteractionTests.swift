@@ -177,6 +177,27 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: file, encoding: .utf8), text)
     }
 
+    func testGroupIconDropAndMention() async throws {
+        _ = NSApplication.shared
+        let store = AppStore()
+        let thread = ThreadRecord(projectID: "p", title: "Group")
+        store.threads = [thread]
+        store.selectedThreadID = thread.id
+        store.threadParticipants[thread.id] = ["codex", "claude", "dsh"]
+        store.engines = [EngineID.codex, .claude, .workbuddy].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        store.composerText = "draft"
+        XCTAssertFalse(store.chooseSpeaker("engine:dsh", in: thread.id))
+        XCTAssertFalse(store.chooseSpeaker("engine:workbuddy", in: thread.id))
+        XCTAssertFalse(store.chooseSpeaker("engine:codex", in: "other"))
+        XCTAssertEqual(store.composerText, "draft")
+        XCTAssertTrue(store.chooseSpeaker("engine:claude", in: thread.id))
+        XCTAssertEqual(store.composerText, "@Claude Code draft")
+        XCTAssertTrue(store.chooseSpeaker("engine:codex", in: thread.id))
+        XCTAssertEqual(store.composerText, "@Codex draft")
+    }
+
     func testRoundWorkflow() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -209,11 +230,15 @@ final class ConversationInteractionTests: XCTestCase {
             environment[engine.envOverrideKey] = url.path
         }
         let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
-                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+                                   socketPath: "/tmp/rita-\(UUID().uuidString).sock", tcpAddress: nil, authToken: "offline")
         let core = try RitaRuntimeCore(config: config, prober: EngineProber(environment: environment, homeDirectory: root.path))
         let project = try await core.createProject(CreateProjectRequest(name: "Test", rootPath: root.path))
         let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Plan"))
         let store = AppStore(runtimeCore: core)
+        let server = LocalServer(core: core, config: config, relayControl: store.relayControl)
+        _ = try server.start()
+        defer { server.stop() }
+        let client = RitaRelayClient(config: config)
         store.projects = [project]
         store.threads = [thread]
         store.selectedThreadID = thread.id
@@ -253,6 +278,46 @@ final class ConversationInteractionTests: XCTestCase {
         let args = try String(contentsOf: root.appendingPathComponent("codex.args"), encoding: .utf8)
         XCTAssertTrue(args.contains("Antigravity notes") && args.contains("Claude notes") && args.contains("workspace-write"))
         XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 10)
+
+        let rooms = try await client.threads()
+        XCTAssertEqual(rooms.map(\.id), [thread.id])
+        store.composerText = "unsent"
+        let started = try await client.start(threadID: thread.id, prompt: plan.goal)
+        XCTAssertEqual(store.composerText, "unsent")
+        let runID = started.runID
+        let state = try await client.status(threadID: thread.id)
+        XCTAssertEqual(state.runID, runID)
+        XCTAssertEqual(state.active, [.claude, .antigravity])
+        XCTAssertEqual(state.candidates, [.codex, .workbuddy])
+        let chosen = try await client.choose(.workbuddy, for: state)
+        XCTAssertEqual(chosen.next, .workbuddy)
+        XCTAssertEqual(store.nextSpeaker?.engineID, .workbuddy)
+        do {
+            _ = try await client.choose(.codex, for: state)
+            XCTFail("A stale client must not override a newer choice")
+        } catch RelayClientError.conflict {}
+        _ = try await client.choose(nil, for: chosen)
+        XCTAssertNil(store.nextSpeaker)
+        store.composerText = "@"
+        try await press("WorkBuddy")
+        XCTAssertEqual(store.nextSpeaker?.engineID, .workbuddy)
+        try await press(L10n.pick("取消指定", "Cancel handoff"))
+        XCTAssertNil(store.nextSpeaker)
+        store.composerText = "@WorkBuddy"
+        await store.sendMessage()
+        XCTAssertEqual(store.composerText, "")
+        XCTAssertEqual(store.nextSpeaker?.engineID, .workbuddy)
+        XCTAssertFalse(store.chooseSpeaker("engine:claude", in: thread.id))
+        for _ in 0..<200 where store.isStreaming { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(store.currentThreadRelay?.id, runID)
+        XCTAssertEqual(store.currentThreadRelay?.generation, 1)
+        XCTAssertNil(store.nextSpeaker)
+        let reordered = try await core.store.listRuns(threadID: thread.id)
+        let final = try await client.status(threadID: thread.id)
+        XCTAssertEqual(final.status, .done)
+        XCTAssertTrue(final.active.isEmpty)
+        XCTAssertEqual(reordered.count, 20)
+        XCTAssertEqual(reordered.suffix(4).map(\.targetID), ["workbuddy","codex","workbuddy","codex"])
     }
 
     func testSidebarStaysInsideWindowWithPendingDecision() async throws {
@@ -363,25 +428,6 @@ final class ConversationInteractionTests: XCTestCase {
         try await press(last.label)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
-    }
-
-    func testOfficeSpritePalette() throws {
-        let agents = EngineID.allCases.map(\.rawValue)
-        XCTAssertEqual(Set(agents.map { OfficeSprite.colors($0).shell }).count, agents.count)
-        for scheme in [ColorScheme.light, .dark] {
-            var images = Set<Data>()
-            for agent in agents {
-                for status in ["idle", "typing", "waiting"] {
-                    let member = OfficeMember(botID: agent, name: agent, agent: agent, thread: nil, status: status, title: "")
-                    let renderer = ImageRenderer(content: OfficeSprite(member: member, frozen: true)
-                        .frame(width: 40, height: 40).environment(\.displayScale, 2).environment(\.colorScheme, scheme))
-                    renderer.scale = 2
-                    let image = try XCTUnwrap(renderer.cgImage)
-                    let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
-                    XCTAssertTrue(images.insert(data).inserted, "\(agent) \(status)")
-                }
-            }
-        }
     }
 
     func testOfficeInteraction() async throws {

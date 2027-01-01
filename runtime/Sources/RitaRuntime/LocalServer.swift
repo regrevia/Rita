@@ -54,7 +54,16 @@ public final class LocalServer: @unchecked Sendable {
     public private(set) var boundTCPAddress: String?
     public private(set) var runtimeFilePath: String?
 
-    public init(core: RitaRuntimeCore, config: RuntimeConfig, webDir: URL? = nil) {
+    public enum RelayCommand: Sendable {
+        case status
+        case next(RelayChoice)
+        case start(String)
+    }
+    public typealias RelayControl = @MainActor @Sendable (String, RelayCommand) async -> RelaySelection?
+    private let relayControl: RelayControl?
+
+    public init(core: RitaRuntimeCore, config: RuntimeConfig, webDir: URL? = nil, relayControl: RelayControl? = nil) {
+        self.relayControl = relayControl
         self.core = core
         self.authToken = config.authToken
         self.dataDir = config.dataDir
@@ -95,7 +104,7 @@ public final class LocalServer: @unchecked Sendable {
             let fd = try bindUnixSocket(path: socketPath)
             self.udsFD = fd
             self.boundSocketPath = socketPath
-            startAcceptLoop(listenFD: fd)
+            startAcceptLoop(listenFD: fd, localSocket: true)
         }
 
         if let tcpAddress {
@@ -279,7 +288,7 @@ public final class LocalServer: @unchecked Sendable {
 
     // MARK: - Accept & Connection Handling
 
-    private func startAcceptLoop(listenFD: Int32) {
+    private func startAcceptLoop(listenFD: Int32, localSocket: Bool = false) {
         acceptQueue.async { [weak self] in
             guard let self else { return }
             while true {
@@ -295,7 +304,7 @@ public final class LocalServer: @unchecked Sendable {
                 var rcvTimeout = timeval(tv_sec: 5, tv_usec: 0)
                 setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
                 Task.detached { [weak self] in
-                    await self?.handleClient(fd: clientFD)
+                    await self?.handleClient(fd: clientFD, localSocket: localSocket)
                 }
             }
         }
@@ -341,7 +350,7 @@ public final class LocalServer: @unchecked Sendable {
         return hostOnly == "localhost" || hostOnly == "127.0.0.1" || hostOnly == "[::1]"
     }
 
-    private func handleClient(fd: Int32) async {
+    private func handleClient(fd: Int32, localSocket: Bool) async {
         let request: ParsedHTTPRequest
         switch readHTTPRequest(fd: fd) {
         case .parsed(let req):
@@ -563,6 +572,35 @@ public final class LocalServer: @unchecked Sendable {
                 } else {
                     sendRawResponse(fd: fd, status: 200, statusText: "OK", body: Data("null".utf8))
                 }
+
+            case ("POST", "/v1/relay/status"), ("POST", "/v1/relay/next"), ("POST", "/v1/relay/start"):
+                guard localSocket else {
+                    sendJSON(fd: fd, status: 403, statusText: "Forbidden", payload: ["error": "local_socket_required"])
+                    return
+                }
+                struct Request: Decodable { let threadID: String }
+                struct Start: Decodable { let threadID: String; let prompt: String }
+                let decoder = RitaJSON.makeDecoder()
+                let id: String
+                let command: RelayCommand
+                switch request.path {
+                case "/v1/relay/next":
+                    let choice = try decoder.decode(RelayChoice.self, from: request.body)
+                    id = choice.snapshot.threadID
+                    command = .next(choice)
+                case "/v1/relay/start":
+                    let start = try decoder.decode(Start.self, from: request.body)
+                    id = start.threadID
+                    command = .start(start.prompt)
+                default:
+                    id = try decoder.decode(Request.self, from: request.body).threadID
+                    command = .status
+                }
+                guard let state = await relayControl?(id, command) else {
+                    sendJSON(fd: fd, status: 409, statusText: "Conflict", payload: ["error": "relay_unavailable"])
+                    return
+                }
+                sendEncodable(fd: fd, status: 200, statusText: "OK", value: state)
 
             case ("POST", "/v1/relay/pause"):
                 struct PauseReq: Decodable {

@@ -68,12 +68,16 @@ swift test
 ```bash
 rita agents                               # 检查本机已就绪 CLI
 rita quota                                # 查看各家额度
+rita relay threads                        # 列出桌面端项目会话
+rita relay plan "Codex 实现，Claude 审阅"  # 只预览分工
 rita run init                             # 生成示例 pipeline.json
 rita run --config pipeline.json --json    # 在隔离 Worktree 中执行多 Agent 管线
 rita run status / resume / merge          # 查看进度、断点续跑、预检合回
 rita state undo                           # 撤销上一次工作区元数据变更
 rita web --port 4789                      # 启动零依赖本地 Web 端
 ```
+
+[群聊交接、自然语言工作流与 Swift SDK](docs/AGENT_HANDOFF.md)
 
 ---
 

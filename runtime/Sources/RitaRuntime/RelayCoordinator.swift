@@ -147,7 +147,7 @@ public actor RelayCoordinator {
 
     /// A read-only barrier. All members see the same input, then publish in plan order.
     public func discussStep(_ run: RelayRunRecord, models: [EngineID: String], context: String,
-                            core: RitaRuntimeCore) async throws -> (RelayRunRecord, [MessageRecord]) {
+                            core: RitaRuntimeCore, nextSpeaker: @escaping @Sendable () async -> String? = { nil }) async throws -> (RelayRunRecord, [MessageRecord]) {
         try await turnSerializer.withLock(key: "relay:\(run.id)") { [store] in
             guard let flow = RoundWorkflow(run.participants), run.currentRound <= flow.discussions,
                   let live = try await store.getActiveRelayRun(threadID: run.threadID),
@@ -174,6 +174,7 @@ public actor RelayCoordinator {
                     return result
                 }
                 try Task.checkCancellation()
+                let choice = run.currentRound == flow.discussions ? await nextSpeaker() : nil
                 guard var fresh = try await store.getActiveRelayRun(threadID: run.threadID),
                       fresh.id == run.id, fresh.generation == run.generation else { throw CancellationError() }
                 var messages: [MessageRecord] = []
@@ -196,8 +197,9 @@ public actor RelayCoordinator {
                     fresh.lastHandoffReason = question
                     fresh.activeParticipantKey = reads[i].participantKey
                 } else {
+                    if let choice { fresh.prioritizeNext(choice) }
                     fresh.currentRound += 1
-                    fresh.activeParticipantKey = flow.members(at: fresh.currentRound).first?.participantKey
+                    fresh.activeParticipantKey = RoundWorkflow(fresh.participants)?.members(at: fresh.currentRound).first?.participantKey
                     fresh.lastHandoffReason = nil
                 }
                 fresh.updatedAt = Date()
@@ -240,6 +242,7 @@ public actor RelayCoordinator {
         roundTimeoutSeconds: TimeInterval = RelayProgress.defaultIdleSeconds,
         messageID: String? = nil,
         model: String? = nil,
+        nextSpeaker: @escaping @Sendable () async -> String? = { nil },
         runner: @escaping @Sendable (RelayRunRecord, RelayParticipant, RelayProgress) async throws -> String
     ) async throws -> (run: RelayRunRecord, cleanedOutput: String, action: RelayNextAction) {
         return try await turnSerializer.withLock(key: "relay:\(runID)") { [store, worktreeManager] in
@@ -311,6 +314,7 @@ public actor RelayCoordinator {
                 }
             }
 
+            let choice = await nextSpeaker()
             // Re-read authoritative row after slow execution for Freshness Check (R5)
             guard var fresh = try await store.getLatestRelayRun(threadID: threadID), fresh.id == runID else {
                 return (current, "", .discardStale)
@@ -341,8 +345,10 @@ public actor RelayCoordinator {
             }
             let nextHash = fresh.isDiscussion ? nil : fresh.worktreePath.map { worktreeManager.computeProgressHash(in: $0) }
 
+            var proposed = fresh
+            if let choice { proposed.prioritizeNext(choice) }
             let action = RelayLifecycle.decide(
-                run: fresh,
+                run: proposed,
                 capturedGeneration: capturedGeneration,
                 signal: signal,
                 currentProgressHash: nextHash,
@@ -366,6 +372,7 @@ public actor RelayCoordinator {
             case .discardStale:
                 return (fresh, "", .discardStale)
             case .dispatch(let nextKey, let nextRound, let reason):
+                fresh.participants = proposed.participants
                 fresh.activeParticipantKey = nextKey
                 fresh.currentRound = nextRound
                 fresh.lastHandoffReason = reason

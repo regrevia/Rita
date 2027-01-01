@@ -6,6 +6,33 @@ import XCTest
 
 @MainActor
 final class AppStoreCancellationTests: XCTestCase {
+    func testHandoffWaitsForOrdinaryReplyAndPreservesDraft() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let id = fixture.thread.id
+        store.threadParticipants[id] = ["claude", "dsh"]
+        store.engines = [EngineID.claude, .dsh].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        let script = """
+        #!/bin/sh
+        sleep 0.3
+        echo '{"type":"result","result":"first complete"}'
+        """
+        try script.write(to: fixture.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\necho second\n".write(to: fixture.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        store.composerText = "@Claude Code hello"
+        await store.sendMessage()
+        store.composerText = "draft"
+        XCTAssertTrue(store.chooseSpeaker("engine:dsh", in: id))
+        let finished = await waitUntil { !store.isStreaming && !store.isSending }
+        XCTAssertTrue(finished)
+        let replies = store.currentMessages.filter { $0.role == .assistant }
+        XCTAssertEqual(replies.compactMap(\.engineID), [.claude, .dsh])
+        XCTAssertEqual(replies.first?.content, "first complete")
+        XCTAssertEqual(store.composerText, "draft")
+    }
+
     func testDraftQuoteAndAttachmentStayInOriginalThread() async throws {
         let fixture = try await makeStore()
         let store = fixture.store

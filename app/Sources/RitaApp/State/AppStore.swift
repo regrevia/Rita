@@ -996,8 +996,116 @@ final class AppStore {
         return String(token.dropFirst())
     }
 
+    private var speakerChoices: [String: (stream: UUID, botID: String)] = [:]
+
+    var relayControl: LocalServer.RelayControl {
+        { [weak self] id, command in
+            guard let self else { return nil }
+            if case .start(let prompt) = command {
+                guard await self.startExternalRelay(prompt, in: id) else { return nil }
+            }
+            guard let run = self.activeRelayByThread[id] else { return nil }
+            guard run.status == .running, let stream = self.streams[id], !stream.task.isCancelled else {
+                guard case .status = command else { return nil }
+                return RelaySelection(run: run, candidates: [], next: nil)
+            }
+            let eligible = run.nextCandidates.compactMap { member in
+                self.bots.first { $0.id == member.participantKey && self.canChooseSpeaker($0, in: id) }
+            }
+            @MainActor func snapshot() -> RelaySelection {
+                let key = self.speakerChoices[id]
+                let next = key?.stream == stream.id ? eligible.first { $0.id == key?.botID }?.engineID : nil
+                return RelaySelection(run: run, candidates: eligible.compactMap(\.engineID), next: next)
+            }
+            if case .next(let choice) = command {
+                guard choice.snapshot == snapshot() else { return nil }
+                if let engine = choice.engine {
+                    guard let bot = eligible.first(where: { $0.engineID == engine }) else { return nil }
+                    self.speakerChoices[id] = (stream.id, bot.id)
+                } else {
+                    self.speakerChoices[id] = nil
+                }
+            }
+            return snapshot()
+        }
+    }
+
+    var speakerStreamID: UUID? { selectedThreadID.flatMap { streams[$0]?.id } }
+
+    var nextSpeaker: RitaBotProfile? {
+        guard let id = selectedThreadID, let choice = speakerChoices[id], streams[id]?.id == choice.stream else { return nil }
+        return bots.first { $0.id == choice.botID }
+    }
+
+    func cancelSpeaker() {
+        if let id = selectedThreadID { speakerChoices[id] = nil }
+    }
+
+    private func takeSpeaker(in id: String, stream: UUID) -> String? {
+        guard speakerChoices[id]?.stream == stream else { return nil }
+        let choice = speakerChoices.removeValue(forKey: id)
+        guard let bot = bots.first(where: { $0.id == choice?.botID && $0.isOnline }),
+              bot.engineID.map(roomMembers(for: id).contains) ?? true else { return nil }
+        return bot.id
+    }
+
+    func canChooseSpeaker(_ bot: RitaBotProfile, in id: String) -> Bool {
+        guard bot.isOnline, bot.engineID.map(roomMembers(for: id).contains) ?? true,
+              nextTurns[id] == nil else { return false }
+        if let relay = activeRelayByThread[id], relay.status == .running {
+            return relay.nextCandidates.contains { $0.participantKey == bot.id }
+        }
+        return activeRelayByThread[id]?.status != .waitingUser
+    }
+
+    @discardableResult
+    func chooseSpeaker(_ botID: String, in id: String) -> Bool {
+        guard let thread = selectedThread, thread.id == id, !isDirectBotThread(thread),
+              let bot = bots.first(where: { $0.id == botID }), canChooseSpeaker(bot, in: id) else { return false }
+        if let stream = streams[id], !stream.task.isCancelled {
+            speakerChoices[id] = (stream.id, botID)
+        } else {
+            guard !isSending, currentThreadRelay?.status != .running, currentThreadRelay?.status != .waitingUser else { return false }
+            let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let first = resolveMentionTarget(from: draft).bot
+            let name = first.flatMap { bot in
+                [bot.name, bot.engineID?.rawValue].compactMap { $0 }.first {
+                    draft.prefix($0.count + 1).caseInsensitiveCompare("@" + $0) == .orderedSame
+                }
+            }
+            let body = name.map { draft.dropFirst($0.count + 1).trimmingCharacters(in: .whitespaces) } ?? composerText
+            composerText = "@\(bot.name) " + body
+        }
+        return true
+    }
+
+    private func handOver(_ key: String, in id: String) async {
+        guard let core = runtimeCore, let thread = threads.first(where: { $0.id == id }),
+              let project = projects.first(where: { $0.id == thread.projectID }),
+              let bot = bots.first(where: { $0.id == key }),
+              let last = messagesByThread[id]?.last, last.role == .assistant, !last.content.isEmpty else { return }
+        let text = L10n.pick("@\(bot.name) 接着上一条继续", "@\(bot.name) Continue from the last reply")
+        let message = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: text)
+        let directory = RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)
+        preparingTurns.insert(id)
+        defer { preparingTurns.remove(id) }
+        _ = await sendSingle(message, threadID: id, replyToID: last.id, basePrompt: text, draft: nil,
+                             selectedBot: apiBots.first { $0.id == bot.apiBotID }, selectedEngine: bot.engineID ?? .codex,
+                             workingDir: directory, chosenModel: model(threadID: id, botID: key), needsGitContext: false, core: core)
+    }
+
+    private func selectMentionedSpeaker(_ bot: RitaBotProfile, in id: String) {
+        if chooseSpeaker(bot.id, in: id) { composerText = "" }
+        else { lastErrorMessage = L10n.pick("请选择尚未执行的群成员", "Choose a pending group member") }
+    }
+
     func insertMention(_ bot: RitaBotProfile) {
         guard let query = mentionQuery else { return }
+        if isStreaming, let thread = selectedThread, !isDirectBotThread(thread),
+           composerText.trimmingCharacters(in: .whitespacesAndNewlines) == "@" + query {
+            selectMentionedSpeaker(bot, in: thread.id)
+            return
+        }
         composerText.removeLast(query.count)
         composerText += bot.name + " "
     }
@@ -1083,6 +1191,7 @@ final class AppStore {
     }
 
     private func startLocalControlPlane(core: RitaRuntimeCore, config: RuntimeConfig) async {
+        let control = relayControl
         let webPort = Int(ProcessInfo.processInfo.environment["RITA_WEB_PORT"] ?? "") ?? 4789
         let dualConfig = RuntimeConfig(
             dataDir: config.dataDir,
@@ -1093,9 +1202,9 @@ final class AppStore {
             keychainService: config.keychainService
         )
         let server = await Task.detached(priority: .utility) { () -> LocalServer? in
-            let dualServer = LocalServer(core: core, config: dualConfig)
+            let dualServer = LocalServer(core: core, config: dualConfig, relayControl: control)
             if (try? dualServer.start()) != nil { return dualServer }
-            let fallback = LocalServer(core: core, config: config)
+            let fallback = LocalServer(core: core, config: config, relayControl: control)
             _ = try? fallback.start()
             return fallback
         }.value
@@ -1874,8 +1983,13 @@ final class AppStore {
         let task = Task {
             await operation()
             guard streams[threadID]?.id == id else { return }
+            let speaker = takeSpeaker(in: threadID, stream: id)
             streams[threadID] = nil
-            if singleMember != nil, !Task.isCancelled, nextTurns[threadID] != nil, messagesByThread[threadID]?.last?.errorText == nil {
+            if let speaker, !Task.isCancelled, nextTurns[threadID] == nil,
+               activeRelayByThread[threadID]?.status != .waitingUser,
+               messagesByThread[threadID]?.last?.errorText == nil {
+                await handOver(speaker, in: threadID)
+            } else if singleMember != nil, !Task.isCancelled, nextTurns[threadID] != nil, messagesByThread[threadID]?.last?.errorText == nil {
                 await sendNextTurn(in: threadID)
             }
         }
@@ -2232,6 +2346,14 @@ final class AppStore {
         guard preparingTurns.insert(threadID).inserted else { return }
         defer { preparingTurns.remove(threadID) }
 
+        if isStreaming, let thread = selectedThread, !isDirectBotThread(thread),
+           pendingAttachments.isEmpty, quotedMessage == nil, rawTrimmed.hasPrefix("@"),
+           let bot = resolveMentionTarget(from: rawTrimmed).bot,
+           [bot.name, bot.engineID?.rawValue].compactMap({ $0 }).contains(where: { rawTrimmed.caseInsensitiveCompare("@" + $0) == .orderedSame }) {
+            selectMentionedSpeaker(bot, in: threadID)
+            return
+        }
+
         let pluginCommand: ChatPlugin?
         do { pluginCommand = try ChatPlugin(rawTrimmed) }
         catch { lastErrorMessage = error.localizedDescription; return }
@@ -2411,6 +2533,7 @@ final class AppStore {
         }
         if enqueue, streams[threadID] != nil {
             let preview = rawTrimmed.isEmpty ? currentAttachments.first?.displayName ?? "" : rawTrimmed
+            speakerChoices[threadID] = nil
             nextTurns[threadID] = NextTurn(preview: preview, send: send)
         } else {
             if !(await send()) { nextTurns[threadID] = NextTurn(preview: rawTrimmed, send: send) }
@@ -2923,20 +3046,46 @@ final class AppStore {
         return nil
     }
 
+    // Only explicit plans can start unattended. Never inject a command into the user's draft.
+    private func startExternalRelay(_ prompt: String, in id: String) async -> Bool {
+        guard let core = runtimeCore, let thread = threads.first(where: { $0.id == id }),
+              !isDirectBotThread(thread), projects.contains(where: { $0.id == thread.projectID }),
+              streams[id] == nil, nextTurns[id] == nil,
+              activeRelayByThread[id]?.status != .running, activeRelayByThread[id]?.status != .waitingUser,
+              let plan = collaborationRoute(prompt, in: id).plan,
+              plan == RelayLifecycle.parseIntent(from: prompt),
+              plan.participants.count >= 2 else { return false }
+        let ready = orderedOnlineEngines(in: id)
+        guard plan.participants.allSatisfy({ $0.engineID.map(ready.contains) == true }) else { return false }
+        if plan.mode == .discussion {
+            guard RelayLifecycle.explicitlyRequestsDiscussion(prompt),
+                  discussionMembers(plan).count == plan.participants.count else { return false }
+        } else if let flow = RoundWorkflow(plan.participants) {
+            guard flow.readers.allSatisfy(discussionMembers(plan).contains) else { return false }
+        }
+        guard preparingTurns.insert(id).inserted else { return false }
+        defer { preparingTurns.remove(id) }
+        await runNaturalLanguageRelay(plan: plan, rawPrompt: prompt, threadID: id, core: core, external: true)
+        return streams[id] != nil
+    }
+
     private func runNaturalLanguageRelay(
         plan: RelayIntentPlan,
         rawPrompt: String,
         threadID: String,
-        core: RitaRuntimeCore
+        core: RitaRuntimeCore,
+        external: Bool = false
     ) async {
         let thread = threads.first(where: { $0.id == threadID })
         guard let projectID = thread?.projectID ?? selectedProjectID else { return }
         let repoPath = projects.first(where: { $0.id == projectID })?.rootPath ?? selectedProject?.rootPath
-        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt, attachments: pendingAttachments)
+        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt, attachments: external ? [] : pendingAttachments)
         messagesByThread[threadID, default: []].append(userMsg)
-        composerText = ""
-        quotedMessage = nil
-        pendingAttachments = []
+        if !external {
+            composerText = ""
+            quotedMessage = nil
+            pendingAttachments = []
+        }
         errorByThread.removeValue(forKey: threadID)
         lastErrorMessage = nil
 
@@ -3017,6 +3166,13 @@ final class AppStore {
         core: RitaRuntimeCore
     ) {
         let task = startStream(threadID) {
+            guard !Task.isCancelled, let streamID = self.streams[threadID]?.id else { return }
+            let nextSpeaker: @Sendable () async -> String? = {
+                await self.takeSpeaker(in: threadID, stream: streamID)
+            }
+            defer {
+                if self.speakerChoices[threadID]?.stream == streamID { self.speakerChoices[threadID] = nil }
+            }
             var currentRun = initialRun
             while currentRun.status == .running && !Task.isCancelled {
                 // P0-2: Never silently `break` leaving `status = 'running'` & unique index locked!
@@ -3048,7 +3204,7 @@ final class AppStore {
                     let context = (self.messagesByThread[threadID] ?? []).suffix(6).filter { $0.role == .assistant && $0.timestamp >= currentRun.createdAt }.suffix(2)
                         .map { "\($0.authorName) \($0.content.prefix(1600))" }.joined(separator: "\n")
                     do {
-                        let (updated, messages) = try await core.relayCoordinator.discussStep(currentRun, models: choices, context: context, core: core)
+                        let (updated, messages) = try await core.relayCoordinator.discussStep(currentRun, models: choices, context: context, core: core, nextSpeaker: nextSpeaker)
                         guard !Task.isCancelled else { return }
                         currentRun = updated
                         self.activeRelayByThread[threadID] = updated
@@ -3122,7 +3278,7 @@ final class AppStore {
                         runID: activeRunID,
                         threadID: threadID,
                         messageID: placeholderID,
-                        model: roundModel
+                        model: roundModel, nextSpeaker: nextSpeaker
                     ) { _, _, progress in
                         let scratch = discussion ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
                         if let scratch { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false) }

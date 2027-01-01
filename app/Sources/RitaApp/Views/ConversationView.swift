@@ -21,6 +21,7 @@ struct ConversationView: View {
     @State private var savingMembers = false
     @State private var isLoadingOlderMessages = false
     @State private var isDropTargeted = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var visibleMessageLimit = 30
     @State private var hasAnchoredBottom = false
 
@@ -191,6 +192,9 @@ struct ConversationView: View {
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
+            .blur(radius: isDropTargeted && !reduceTransparency ? 3 : 0)
+            .opacity(isDropTargeted ? 0.64 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isDropTargeted)
 
             VStack(spacing: 10) {
                 if let threadID = groupThreadID, !store.isStreaming, activityRelay == nil {
@@ -250,6 +254,15 @@ struct ConversationView: View {
                     .padding(.trailing, 16)
                     .padding(.top, 10)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+        }
+        .overlay {
+            if pendingQuestion == nil {
+                Color.clear.contentShape(Rectangle())
+                    .onDrop(of: groupThreadID == nil ? [.fileURL] : [.fileURL, .json],
+                            isTargeted: $isDropTargeted, perform: receiveDrop)
+                    .onDisappear { isDropTargeted = false }
+                    .allowsHitTesting(false)
             }
         }
         .toolbar {
@@ -408,13 +421,16 @@ struct ConversationView: View {
 
     @ViewBuilder
     private func mentionSuggestionBar(query: String) -> some View {
-        let showAllOption = query.isEmpty
+        let choosing = store.isStreaming && groupThreadID != nil &&
+            store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "@" + query
+        let showAllOption = !choosing && (query.isEmpty
             || "all".contains(query)
             || "所有人".contains(query)
             || "全体".contains(query)
-            || "全部".contains(query)
+            || "全部".contains(query))
         let matches = store.bots.filter { bot in
-            query.isEmpty || bot.name.lowercased().contains(query) || (bot.engineID?.rawValue.contains(query) ?? false)
+            if choosing, let id = groupThreadID, !store.canChooseSpeaker(bot, in: id) { return false }
+            return query.isEmpty || bot.name.lowercased().contains(query) || (bot.engineID?.rawValue.contains(query) ?? false)
         }
         if showAllOption || !matches.isEmpty {
             let onlineCount = store.engines.filter { $0.status == .ready }.count
@@ -528,6 +544,25 @@ struct ConversationView: View {
         .help(label)
     }
 
+    private func receiveDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard pendingQuestion == nil else { return false }
+        if handleFileDrop(providers) { return true }
+        guard let id = groupThreadID, providers.count == 1, let provider = providers.first else { return false }
+        let stream = store.speakerStreamID
+        _ = provider.loadTransferable(type: AgentDrag.self) { result in
+            Task { @MainActor in
+                guard let item = try? result.get(), item.source == AgentDrag.session,
+                      groupThreadID == id, pendingQuestion == nil, store.speakerStreamID == stream else { return }
+                if store.chooseSpeaker(item.botID, in: id) {
+                    composerFocused = true
+                } else {
+                    store.lastErrorMessage = L10n.pick("请选择可接手的在线群成员", "Choose an available group member")
+                }
+            }
+        }
+        return true
+    }
+
     private var floatingComposer: some View {
         RitaGlassContainer(spacing: 10) {
             composerContent
@@ -538,9 +573,6 @@ struct ConversationView: View {
                 RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous)
                     .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.65) : .clear, lineWidth: 1.5)
             )
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                pendingQuestion == nil && handleFileDrop(providers)
-            }
         }
     }
 
@@ -550,6 +582,14 @@ struct ConversationView: View {
             decisionRow(pendingQuestion, relay: relay)
         } else {
             VStack(alignment: .leading, spacing: 10) {
+                if let bot = store.nextSpeaker {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.turn.down.right").foregroundStyle(.secondary)
+                        EngineIconView(engine: bot.engineID, customAvatar: bot.avatar)
+                        Text(L10n.pick("下一棒 \(bot.name)", "Next up \(bot.name)")).lineLimit(1)
+                        RitaIconButton("xmark", help: L10n.pick("取消指定", "Cancel handoff")) { store.cancelSpeaker() }
+                    }.font(.callout)
+                }
                 if let preview = store.queuedPreview, let id = store.selectedThreadID {
                     HStack(spacing: 8) {
                         Image(systemName: "text.append")
