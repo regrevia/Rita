@@ -86,6 +86,10 @@ extension RoomReplyTests {
         XCTAssertTrue(ProjectBrief.requested("你们看看这个项目"))
         XCTAssertFalse(ProjectBrief.requested("不要读取这个项目"))
         XCTAssertFalse(ProjectBrief.requested("你好"))
+        XCTAssertTrue(ProjectBrief.requested("现在呢？", previous: ["看看这个项目", "再看看"]))
+        XCTAssertFalse(ProjectBrief.requested("现在呢", previous: ["看看这个项目", "不要看了"]))
+        XCTAssertFalse(ProjectBrief.requested("现在呢"))
+        XCTAssertTrue(ProjectBrief.snapshot(nil).contains("选择工作区"))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }

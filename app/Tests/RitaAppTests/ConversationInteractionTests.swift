@@ -101,6 +101,11 @@ final class ConversationInteractionTests: XCTestCase {
         let script = #"""
         #!/bin/sh
         case "$*" in
+          *"private body"*) exit 1;;
+          *"Rita 当前项目结构摘录"*"Updated.swift"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"updated"}}'
+                         echo '{"type":"result","result":"updated"}';;
+          *"Rita 当前项目结构摘录"*"Example.swift"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"received"}}'
+                         echo '{"type":"result","result":"received"}';;
           *"只返回 ID"* ) exit 1;;
           *"群内点名"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'
                          echo '{"type":"result","result":"second"}';;
@@ -173,6 +178,14 @@ final class ConversationInteractionTests: XCTestCase {
         let parallel = store.currentMessages.suffix(2)
         XCTAssertEqual(Set(parallel.compactMap(\.engineID)), [.claude, .codex])
         XCTAssertEqual(Set(parallel.map(\.content)), ["first", "second"])
+        for (question, file, reply) in [("你们看看这个项目", "Example.swift", "received"), ("现在呢？", "Updated.swift", "updated")] {
+            try "private body".write(to: root.appendingPathComponent(file), atomically: true, encoding: .utf8)
+            store.composerText = question
+            await store.sendMessage()
+            for _ in 0..<150 where store.isStreaming || store.isSending { try await Task.sleep(for: .milliseconds(30)) }
+            XCTAssertEqual(store.currentMessages.suffix(2).map(\.content), [reply, reply])
+            try FileManager.default.removeItem(at: root.appendingPathComponent(file))
+        }
         let roster = try await control(.button, label: L10n.pick("群聊成员", "Group Members"))
         _ = roster.accessibilityPerformPress?()
         _ = try await control(.button, label: L10n.pick("全部加入", "Add All"))
@@ -280,6 +293,7 @@ final class ConversationInteractionTests: XCTestCase {
             }))
         window.makeKeyAndOrderFront(nil)
         try await press(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
+        try await press(L10n.pick("浏览器打开", "Open in browser"))
         await fulfillment(of: [opened], timeout: 1)
     }
 

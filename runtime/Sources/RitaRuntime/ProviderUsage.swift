@@ -62,11 +62,11 @@ extension RitaRuntimeCore {
         return folder
     }
 
-    public func recordWorkBuddyCredits(_ credits: Double?) throws {
+    public func recordWorkBuddyCredits(_ credits: Double?, synced: Bool = false) throws {
         let file = try usageDirectory().appendingPathComponent("workbuddy-manual.json")
         if let credits {
             guard credits.isFinite, credits >= 0 else { throw CocoaError(.fileWriteUnknown) }
-            try JSONEncoder().encode(["credits": credits]).write(to: file, options: .atomic)
+            try JSONEncoder().encode(["credits": credits, "synced": synced ? 1 : 0]).write(to: file, options: .atomic)
         } else if FileManager.default.fileExists(atPath: file.path) {
             try FileManager.default.removeItem(at: file)
         }
@@ -80,9 +80,9 @@ extension RitaRuntimeCore {
         if let observed = await cliRunner.claudeUsage.latest() { result["engine:claude"] = observed }
         let manual = folder.appendingPathComponent("workbuddy-manual.json")
         if let data = try? Data(contentsOf: manual),
-           let balance = try? JSONDecoder().decode([String: Double].self, from: data)["credits"],
+           let record = try? JSONDecoder().decode([String: Double].self, from: data), let balance = record["credits"],
            let date = try? manual.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
-            result["engine:workbuddy"] = ProviderUsage(remaining: balance, total: nil, unit: "积分", source: "manual", date: date)
+            result["engine:workbuddy"] = ProviderUsage(remaining: balance, total: nil, unit: "积分", source: record["synced"] == 1 ? "WorkBuddy" : "manual", date: date)
         }
         let sources: [String: UsageSource]
         if FileManager.default.fileExists(atPath: file.path) {
@@ -103,7 +103,7 @@ extension RitaRuntimeCore {
         for (key, spec) in sources {
             guard key.hasPrefix("engine:") || key.hasPrefix("api:"),
                   key.allSatisfy({ $0.isLetter || $0.isNumber || ":-_".contains($0) }) else { continue }
-            if result[key]?.source != "manual" { result[key] = nil }
+            if key != "engine:workbuddy" { result[key] = nil }
             if let plugin = spec.plugin {
                 if let value = responses[plugin], let usage = spec.read(value, source: plugin, date: Date()) { result[key] = usage }
             } else {

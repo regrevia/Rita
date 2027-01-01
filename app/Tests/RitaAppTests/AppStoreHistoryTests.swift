@@ -441,11 +441,12 @@ final class AppStoreHistoryTests: XCTestCase {
         let store = AppStore(runtimeCore: core)
         try await core.recordWorkBuddyCredits(8)
         await store.refreshBalances()
-        try await core.recordWorkBuddyCredits(7)
+        try await core.recordWorkBuddyCredits(7, synced: true)
         await store.refreshBalances()
         XCTAssertEqual(store.providerBalances["engine:workbuddy"]?.remaining, 8)
         await store.refreshBalances(force: true)
         XCTAssertEqual(store.providerBalances["engine:workbuddy"]?.remaining, 7)
+        XCTAssertEqual(store.providerBalances["engine:workbuddy"]?.source, "WorkBuddy")
     }
 
     private func makeCore(root: URL, databaseURL: URL) throws -> RitaRuntimeCore {

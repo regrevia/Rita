@@ -312,10 +312,10 @@ final class AppStore {
         } catch { usageError = error.localizedDescription }
     }
 
-    func recordCredits(_ credits: Double?) async {
+    func recordCredits(_ credits: Double?, synced: Bool = false) async {
         guard let core = runtimeCore else { return }
         do {
-            try await core.recordWorkBuddyCredits(credits)
+            try await core.recordWorkBuddyCredits(credits, synced: synced)
             await refreshBalances(force: true)
         } catch { usageError = error.localizedDescription }
     }
@@ -2368,8 +2368,10 @@ final class AppStore {
         nameNewThread(threadID, from: userMsg.content)
         for eng in targetEngines { markTyping(eng, in: threadID) }
 
+        let previous = messagesByThread[threadID, default: []].dropLast().suffix(40)
+            .filter { $0.role == .user }.suffix(4).map(\.content)
         startStream(threadID) {
-            let brief = readOnly && ProjectBrief.requested(userMsg.content)
+            let brief = readOnly && ProjectBrief.requested(userMsg.content, previous: previous)
                 ? await Task.detached { ProjectBrief.snapshot(workingDir) }.value : ""
             let gitTruth = needsGitContext ? await Task.detached {
                 workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
@@ -3477,7 +3479,7 @@ final class AppStore {
                 let isolated = discussion || participant.isolatedReply == true || (goal != nil && participant.isReadOnlyReviewer)
                 let root = self.projects.first { $0.id == currentRun.projectID }?.rootPath
                 let evidenceDir = currentRun.worktreePath ?? root
-                let brief = isolated && goal != nil ? await Task.detached { ProjectBrief.snapshot(evidenceDir) }.value : ""
+                let brief = isolated && (goal != nil || ProjectBrief.requested(currentRun.goal)) ? await Task.detached { ProjectBrief.snapshot(evidenceDir) }.value : ""
                 let workDir = isolated ? nil : currentRun.worktreePath ?? self.projects.first { $0.id == currentRun.projectID }?.rootPath
                 let evidence = goal != nil && isolated ? currentRun.worktreePath : workDir
                 let gitDiff = await Task.detached {

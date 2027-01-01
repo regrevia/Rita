@@ -8,6 +8,7 @@ struct QuotaPopoverView: View {
     @State private var showSources = false
     @Environment(\.openURL) private var openURL
     private let plansURL = URL(string: "https://www.workbuddy.cn/profile/plans-usage")!
+    @State private var syncBalance = false
     @State private var showCredits = false
     @State private var credits = ""
     @State private var hoveredEngineID: EngineID?
@@ -217,13 +218,13 @@ struct QuotaPopoverView: View {
                 }
             } else if engine.id == .workbuddy {
                 if let usage { balance(usage) }
-                Button { openURL(plansURL) } label: {
+                Button { syncBalance = true } label: {
                     if usage == nil, let cost = store.lastWorkBuddyCost {
                         let amount = cost.formatted(.number.precision(.fractionLength(0...6)))
                         Text(L10n.pick("上次用 \(amount) 积分", "Last used \(amount) credits"))
                             .font(.subheadline.monospacedDigit()).foregroundStyle(.primary)
                     } else if usage == nil {
-                        Text(L10n.pick("— 积分", "— credits")).font(.subheadline.monospacedDigit())
+                        Label(L10n.pick("同步积分", "Sync credits"), systemImage: "arrow.clockwise").font(.subheadline)
                     } else {
                         Image(systemName: "arrow.up.right")
                     }
@@ -232,12 +233,26 @@ struct QuotaPopoverView: View {
                 .accessibilityLabel(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
                 .help(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
                 .contextMenu {
-                    if usage == nil || usage?.source == "manual" {
+                    if usage == nil || usage?.source == "manual" || usage?.source == "WorkBuddy" {
                         Button(L10n.pick("手动记录剩余积分", "Record remaining credits")) {
                             credits = usage?.remaining.formatted(.number.grouping(.never)) ?? ""
                             showCredits = true
                         }
                     }
+                }
+                .popover(isPresented: $syncBalance) {
+                    VStack {
+                        HStack {
+                            Text(L10n.pick("登录官方页面后读取剩余积分，仅保存数值和时间", "Sign in to sync your balance. Only the amount and time are saved."))
+                            Spacer()
+                            Button(L10n.pick("浏览器打开", "Open in browser")) { openURL(plansURL) }
+                            Button(L10n.pick("关闭", "Close")) { syncBalance = false }
+                        }.padding()
+                        WorkBuddyBalanceView(url: plansURL) { amount in
+                            syncBalance = false
+                            Task { await store.recordCredits(amount, synced: true) }
+                        }
+                    }.frame(width: 700, height: 530)
                 }
                 .popover(isPresented: $showCredits) { creditsEditor }
             } else if let usage {
@@ -287,6 +302,7 @@ struct QuotaPopoverView: View {
         let manual = usage.source == "manual"
         let source = manual ? L10n.pick("手动记录", "Manual") : usage.source
         return HStack(spacing: 3) {
+            if usage.source == "WorkBuddy" { Image(systemName: "clock").help(usage.date.formatted()) }
             if manual { Image(systemName: "pencil").accessibilityLabel(source) }
             Text(usage.remaining.formatted(.number.precision(.fractionLength(0...4))) + usage.unit)
         }
