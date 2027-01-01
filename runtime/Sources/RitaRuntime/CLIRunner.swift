@@ -560,7 +560,8 @@ public struct CLIRunner: Sendable {
             let url: String
             if raw.wholeMatch(of: #/https://(?:raw\.githubusercontent\.com|github\.com)/[a-zA-Z0-9_./-]{1,300}/#) != nil {
                 url = String(raw)
-            } else if raw.wholeMatch(of: #/[a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_.-]{1,100}/#) != nil {
+            } else if raw.contains(where: { $0.isLetter }),
+                      raw.wholeMatch(of: #/[a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_.-]{1,100}/#) != nil {
                 url = "https://raw.githubusercontent.com/\(raw)/HEAD/README.md"
             } else { continue }
             let command = "curl -fsSL " + url
@@ -653,6 +654,7 @@ public struct CLIRunner: Sendable {
 
         case .antigravity:
             var args = ["-p", prompt, "--no-server"]
+            if discussion { args += ["--mode", "plan", "--disable-slash-commands"] }
             if projectDiscussion {
                 let commands = Self.publicReads(prompt)
                 args[1] = "本地源码用 read_file，搜索用 search_web。指定网址按下列命令原样读取，不加管道。\n" + commands.joined(separator: "\n") + "\n" + prompt
@@ -663,7 +665,6 @@ public struct CLIRunner: Sendable {
                     }
                 }
             }
-            if discussion { args += ["--mode", "plan", "--disable-slash-commands"] }
             if let sid = resumeSessionID, !sid.isEmpty {
                 args.append(contentsOf: ["--resume", sid])
             }

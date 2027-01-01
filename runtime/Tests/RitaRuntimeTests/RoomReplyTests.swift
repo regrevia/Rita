@@ -89,7 +89,7 @@ extension RoomReplyTests {
             XCTAssertFalse(args.contains("Bash") || args.contains("Edit"))
         }
         XCTAssertEqual(CLIRunner.publicReads("GitHub 上 regrevia/Rita 的 README.md"), ["curl -fsSL https://raw.githubusercontent.com/regrevia/Rita/HEAD/README.md"])
-        XCTAssertEqual(CLIRunner.publicReads("https://github.com/org/repo;echo https://example.org/path ../abc https://github.com/foo/*"), [])
+        XCTAssertEqual(CLIRunner.publicReads("讨论 1/3。https://github.com/org/repo;echo https://example.org/path ../abc https://github.com/foo/*"), [])
     }
 
     func testLiveProjectAccess() async throws {
