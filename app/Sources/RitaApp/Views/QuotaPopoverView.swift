@@ -240,17 +240,16 @@ struct QuotaPopoverView: View {
                     }
                 }
             } else if engine.id == .workbuddy {
+                let creditsLabel = usage.map { $0.remaining.formatted(.number.precision(.fractionLength(0...6))) + " " + $0.unit }
+                    ?? (refreshWorkBuddy ? L10n.pick("同步中…", "Syncing…") : L10n.pick("同步积分", "Sync credits"))
                 Button { refreshWorkBuddy = false; syncBalance = true } label: {
-                    if let usage {
-                        Text(usage.remaining.formatted(.number.precision(.fractionLength(0...6))) + " " + usage.unit)
-                            .foregroundStyle(.primary)
-                    } else {
-                        Text(refreshWorkBuddy ? "同步中…" : "同步积分").foregroundStyle(.secondary)
-                    }
+                    Text(creditsLabel).foregroundStyle(usage == nil ? Color.secondary : Color.primary)
                 }
+                .accessibilityLabel(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
+                .accessibilityValue(creditsLabel)
                 .font(.subheadline.monospacedDigit())
                 .buttonStyle(.plain)
-                .help(usage.map { $0.source + "  " + $0.date.formatted() } ?? "同步 WorkBuddy 剩余积分")
+                .help(usage.map { $0.source + "  " + $0.date.formatted() } ?? L10n.pick("同步 WorkBuddy 剩余积分", "Sync WorkBuddy credits"))
                 .contextMenu {
                     Button(L10n.pick("清除网页登录状态", "Clear website session")) {
                         refreshWorkBuddy = false
