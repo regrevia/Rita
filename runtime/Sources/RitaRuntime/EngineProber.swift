@@ -154,6 +154,7 @@ public struct EngineProber: Sendable {
 
     private func discoverDSHConfiguredModels() -> (String?, [DiscoveredEngineModel]) {
         let candidates = [
+            (homeDirectory as NSString).appendingPathComponent(".dsh/profiles/headless/cordis.patch.yml"),
             (homeDirectory as NSString).appendingPathComponent(".dsh/profiles/desktop/cordis.patch.yml"),
             (homeDirectory as NSString).appendingPathComponent(".dsh/settings.yaml.imported")
         ]
@@ -558,6 +559,7 @@ public struct EngineProber: Sendable {
                 guard let entries = try? fm.contentsOfDirectory(atPath: appDir) else { continue }
                 let dshApps = entries
                     .filter { $0.hasSuffix(".app") && ($0.hasPrefix("DSH") || $0.localizedCaseInsensitiveContains("DeepSeek")) }
+                    .filter { !$0.localizedCaseInsensitiveContains("backup") }
                     .sorted(by: >)
                 for app in dshApps {
                     let cliPath = "\(appDir)/\(app)/Contents/Resources/runtime/cli/bin/dsh"

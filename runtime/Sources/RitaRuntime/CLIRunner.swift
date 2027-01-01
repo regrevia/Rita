@@ -1,4 +1,5 @@
 import Foundation
+import CFNetwork
 import RitaProtocol
 
 public enum AgentPhase: Sendable, Equatable {
@@ -88,6 +89,27 @@ public struct CLIRunner: Sendable {
         self.baseEnvironment = environment
     }
 
+    static func usesDesktopProfile(_ path: String) -> Bool {
+        let launcher = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard launcher.path.hasSuffix(".app/Contents/Resources/runtime/cli/bin/dsh") else { return false }
+        let bundle = launcher.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("app/dsh/node_modules/@deepseek-ai")
+        let file = bundle.appendingPathComponent("dsh-headless/cordis.patch.yml")
+        return (try? String(contentsOf: file, encoding: .utf8))?.contains("- id: credentials\n  disabled: true") == true
+    }
+
+    static func applyLocalProxy(_ settings: [String: Any], to env: inout [String: String]) {
+        guard !env.keys.contains(where: { ["https_proxy","http_proxy","all_proxy"].contains($0.lowercased()) }),
+              settings["HTTPSEnable"] as? Int == 1,
+              let host = settings["HTTPSProxy"] as? String, ["127.0.0.1", "localhost"].contains(host),
+              let port = settings["HTTPSPort"] as? Int, (1...65535).contains(port) else { return }
+        env["HTTPS_PROXY"] = "http://\(host):\(port)"
+        let bypass = (settings["ExceptionsList"] as? [String] ?? []) + ["localhost", "127.0.0.1", "::1"]
+        let key = env["no_proxy"] != nil ? "no_proxy" : "NO_PROXY"
+        env[key] = ([env[key]].compactMap { $0 } + bypass).joined(separator: ",")
+    }
+
     public func streamEvents(
         engine: EngineID,
         prompt: String,
@@ -122,10 +144,30 @@ public struct CLIRunner: Sendable {
             model: model,
             permissionMode: permissionMode, discussion: discussion
         )
-        let env = Self.sanitizedEnvironment(from: baseEnvironment)
+        var environment = Self.sanitizedEnvironment(from: baseEnvironment)
+        if engine == .codex || engine == .antigravity,
+           let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
+            Self.applyLocalProxy(settings, to: &environment)
+        }
+        let env = environment
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var arguments = args
+                // DSH Desktop ships a headless bundle that disables its own credential
+                // resolver. Restore just that plugin for this invocation, never export keys.
+                var overlay: URL?
+                defer { if let overlay { try? FileManager.default.removeItem(at: overlay.deletingLastPathComponent()) } }
+                if engine == .dsh, Self.usesDesktopProfile(execPath) {
+                    do {
+                        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                                attributes: [.posixPermissions: 0o700])
+                        let file = dir.appendingPathComponent("rita.yml")
+                        overlay = file
+                        try "- id: credentials\n  disabled: false\n".write(to: file, atomically: true, encoding: .utf8)
+                        arguments.insert(contentsOf: ["--patch", file.path], at: 1)
+                    } catch { continuation.finish(throwing: error); return }
+                }
                 var resumed = resumeSessionID
                 var waited = 0.0
                 var retry = 0
@@ -498,7 +540,8 @@ public struct CLIRunner: Sendable {
 
         case .antigravity:
             var args = ["-p", prompt]
-            if discussion { args += ["--no-server", "--mode", "plan", "--disable-slash-commands"] }
+            args.append("--no-server")
+            if discussion { args += ["--mode", "plan", "--disable-slash-commands"] }
             if let sid = resumeSessionID, !sid.isEmpty {
                 args.append(contentsOf: ["--resume", sid])
             }
@@ -558,6 +601,13 @@ public struct CLIRunner: Sendable {
             return []
         }
 
+        // agy reports an expired binding as a zero-turn result, without a text delta.
+        if engine == .antigravity, obj["event"] as? String == "result",
+           let result = obj["result"] as? [String: Any], result["status"] as? String == "ERROR",
+           result["num_turns"] as? Int == 0, let error = result["error"] as? String,
+           error.localizedCaseInsensitiveContains("conversation"), error.localizedCaseInsensitiveContains("not found") {
+            return [.error("Antigravity session not found")]
+        }
         // Inspect the envelope already parsed above. Unknown records may represent tool calls.
         switch obj["type"] as? String {
         case "thread.started", "turn.started", "error", "turn.failed": break

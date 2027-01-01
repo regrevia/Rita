@@ -92,6 +92,11 @@ final class RitaRuntimeTests: XCTestCase {
         }
         try "#!/bin/sh\ntest $ELECTRON_RUN_AS_NODE = 1 && test $3 = --version && echo unpacked\n"
             .write(to: binary, atomically: false, encoding: .utf8)
+        let bundle = contents.appendingPathComponent("Resources/app/dsh/node_modules/@deepseek-ai/dsh-headless")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        XCTAssertFalse(CLIRunner.usesDesktopProfile(launcher.path))
+        try "- id: credentials\n  disabled: true".write(to: bundle.appendingPathComponent("cordis.patch.yml"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(CLIRunner.usesDesktopProfile(launcher.path))
         let prober = EngineProber(environment: [EngineID.dsh.envOverrideKey: launcher.path])
         let unpacked = await prober.probe(.dsh)
         XCTAssertEqual(unpacked.version, "unpacked")
@@ -2172,12 +2177,26 @@ final class RitaRuntimeTests: XCTestCase {
         try? await core.removeWorktree(repoPath: repoDir.path, worktreePath: worker2.worktreePath, force: true)
     }
 
+    func testDesktopProxyRespectsExplicitRoutesAndLocalExceptions() {
+        let settings: [String: Any] = ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7890]
+        var env = ["no_proxy": "internal"]
+        CLIRunner.applyLocalProxy(settings, to: &env)
+        XCTAssertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:7890")
+        XCTAssertEqual(env["no_proxy"], "internal,localhost,127.0.0.1,::1")
+        env = ["all_proxy": "explicit"]
+        CLIRunner.applyLocalProxy(settings, to: &env)
+        XCTAssertNil(env["HTTPS_PROXY"])
+    }
+
     func testAntigravityNativeStream() {
         func parse(_ line: String, emitted: Bool = false) -> [CLIStreamEvent] {
             CLIRunner.extractStreamEvents(engine: .antigravity, line: line, alreadyEmittedText: emitted)
         }
         XCTAssertEqual(parse(#"{"event":"init","conversation_id":"c"}"#), [.sessionID("c")])
         XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"thinking","text_delta":"hidden"}}"#), [.phase(.thinking)])
+        let missing = parse(#"{"event":"result","result":{"status":"ERROR","num_turns":0,"error":"conversation not found"}}"#)
+        XCTAssertEqual(missing, [.error("Antigravity session not found")])
+        XCTAssertFalse(CLIRetry.staleSession("Antigravity did not complete"))
         for kind in ["user_input", "tool_result"] {
             XCTAssertEqual(parse(#"{"event":"step_update","step_update":{"step_type":"\#(kind)","text_delta":"hidden"}}"#), [])
         }
