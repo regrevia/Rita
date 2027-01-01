@@ -292,6 +292,10 @@ public struct CLIRunner: Sendable {
 
             final class StreamState: @unchecked Sendable {
                 let lock = NSLock()
+                // Serialize each read through delivery with the final drain. A handler
+                // may already own the last bytes when termination removes it.
+                let pipeLock = NSLock()
+                var drained = false
                 var pending = Data()
                 var scanOffset = 0
                 var stderrBuffer = Data()
@@ -399,17 +403,27 @@ public struct CLIRunner: Sendable {
             }
 
             stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil; return }
-                state.lock.withLock {
-                    if !state.finished { consume(data, false) }
+                let eof = state.pipeLock.withLock {
+                    guard !state.drained else { return true }
+                    let data = handle.availableData
+                    guard !data.isEmpty else { return true }
+                    state.lock.withLock {
+                        if !state.finished { consume(data, false) }
+                    }
+                    return false
                 }
+                if eof { handle.readabilityHandler = nil }
             }
 
             stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil; return }
-                state.lock.withLock { state.stderrBuffer.append(data) }
+                let eof = state.pipeLock.withLock {
+                    guard !state.drained else { return true }
+                    let data = handle.availableData
+                    guard !data.isEmpty else { return true }
+                    state.lock.withLock { state.stderrBuffer.append(data) }
+                    return false
+                }
+                if eof { handle.readabilityHandler = nil }
             }
 
             process.terminationHandler = { proc in
@@ -418,6 +432,7 @@ public struct CLIRunner: Sendable {
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
 
+                state.pipeLock.withLock { state.drained = true }
                 let remOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
                 let remErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
 
