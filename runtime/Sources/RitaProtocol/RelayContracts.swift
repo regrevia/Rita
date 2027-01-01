@@ -303,6 +303,17 @@ public struct RelaySelection: Codable, Equatable, Sendable {
     public let candidates: [EngineID]
     public let next: EngineID?
 
+    public init(parallelIn threadID: String, stream: UUID, status: RelayStatus, active: [EngineID]) {
+        self.threadID = threadID
+        runID = stream.uuidString
+        generation = 0
+        round = 1
+        self.status = status
+        self.active = active
+        candidates = []
+        next = nil
+    }
+
     public init(run: RelayRunRecord, candidates: [EngineID], next: EngineID?) {
         threadID = run.threadID
         runID = run.id

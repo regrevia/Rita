@@ -34,6 +34,13 @@ rita relay next "$THREAD" cancel
 
 `start` 发起实际执行，开发成员可按原工作流权限写入。启动不会发送输入框草稿或附件。未识别分工、成员不可用、需要确认或已有任务时请求会被拒绝。启动响应只确认已接受，使用 `status` 查询进度。连接超时后先查询状态，避免重复发起。
 
+并行只读审阅直接在目标群发起，成员各自回复后，群内排序第一的在线参与者汇总。也可以写「最后由 Claude 汇总」。并行任务不支持 `next`，本次状态保留到下一次运行或桌面端退出。群成员及顺序由桌面端解析，本地 `plan` 只预览顺序接力与讨论。
+
+```bash
+rita relay start "$THREAD" '@Codex @DeepSeek Harness 并行只读审阅，各给一条建议'
+rita relay status "$THREAD"
+```
+
 Swift Package 使用 `RitaProtocol` 和 `RitaRuntime` 两个库。以下示例与上面的 CLI 启动方式任选其一。
 
 ```swift

@@ -1084,11 +1084,18 @@ final class AppStore {
 
     private var speakerChoices: [String: (stream: UUID, botIDs: [String])] = [:]
 
+    private var parallelStatus: [String: (stream: UUID, status: RelayStatus)] = [:]
+
     var relayControl: LocalServer.RelayControl {
         { [weak self] id, command in
             guard let self else { return nil }
             if case .start(let prompt) = command {
                 guard await self.startExternalRelay(prompt, in: id) else { return nil }
+            }
+            if let parallel = self.parallelStatus[id] {
+                if case .next = command { return nil }
+                return RelaySelection(parallelIn: id, stream: parallel.stream, status: parallel.status,
+                                      active: self.typingAgentsByThread[id] ?? [])
             }
             guard let run = self.activeRelayByThread[id] else { return nil }
             guard run.status == .running, let stream = self.streams[id], !stream.task.isCancelled else {
@@ -1859,6 +1866,7 @@ final class AppStore {
             self.localRevision = res.revision
             threads.removeAll { $0.id == id }
             drafts[id] = nil
+            parallelStatus[id] = nil
             roomCards[id] = nil
             turnPlans[id] = nil
             toolHistory[id] = nil
@@ -2253,8 +2261,8 @@ final class AppStore {
 
     // A cancelled relay may still be unwinding when its replacement starts.
     @discardableResult
-    private func startStream(_ threadID: String, singleMember: String? = nil, operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
-        let id = UUID()
+    private func startStream(_ threadID: String, id: UUID = UUID(), singleMember: String? = nil, operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        parallelStatus[threadID] = nil
         turnPlans[threadID] = nil
         toolHistory[threadID] = nil
         memberClocks[threadID] = nil
@@ -2461,7 +2469,8 @@ final class AppStore {
 
         let isolated = targets.count > 1 && !readOnly && job.edits
         let workerReadOnly = readOnly || (targets.count > 1 && !isolated)
-        startStream(threadID) {
+        let streamID = UUID()
+        startStream(threadID, id: streamID) {
             let memory = await self.memoryContext(userMsg.content, thread: threadID)
             await withTaskGroup(of: (EngineID, Bool).self) { group in
                 for (index, item) in placeholders.enumerated() {
@@ -2518,6 +2527,9 @@ final class AppStore {
                         complete = false
                     }
                 }
+                if self.parallelStatus[threadID]?.stream == streamID {
+                    self.parallelStatus[threadID]?.status = complete && !Task.isCancelled ? .done : .aborted
+                }
                 if !complete && !Task.isCancelled {
                     self.speakerChoices[threadID] = nil
                     if self.nextTurns[threadID] != nil {
@@ -2526,6 +2538,7 @@ final class AppStore {
                 }
             }
         }
+        parallelStatus[threadID] = (streamID, .running)
         return true
     }
 
@@ -3463,14 +3476,29 @@ final class AppStore {
 
     // Only explicit plans can start unattended. Never inject a command into the user's draft.
     private func startExternalRelay(_ prompt: String, in id: String) async -> Bool {
+        if engines.isEmpty { await backgroundProbeTask?.value }
+        if messagesByThread[id] == nil { await reloadThreadMessages(threadID: id) }
         guard let core = runtimeCore, let thread = threads.first(where: { $0.id == id }),
-              !isDirectBotThread(thread), projects.contains(where: { $0.id == thread.projectID }),
+              !isDirectBotThread(thread), let project = projects.first(where: { $0.id == thread.projectID }),
               streams[id] == nil, nextTurns[id] == nil,
               activeRelayByThread[id]?.status != .running, activeRelayByThread[id]?.status != .waitingUser,
-              let plan = collaborationRoute(prompt, in: id).plan,
-              plan == RelayLifecycle.parseIntent(from: prompt),
-              plan.participants.count >= 2 else { return false }
+              preparingTurns.insert(id).inserted else { return false }
+        defer { preparingTurns.remove(id) }
         let ready = orderedOnlineEngines(in: id)
+        let route = collaborationRoute(prompt, in: id)
+        if route.parallel.count > 1 {
+            guard route.parallel.allSatisfy(ready.contains) else { return false }
+            let job = assignment(prompt, workers: route.parallel, in: id)
+            guard !job.edits && !job.gitAction else { return false }
+            let directory = Self.reviewRoot(prompt, project: project.rootPath) ??
+                RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)
+            let targets = route.parallel.map { ($0, model(threadID: id, botID: "engine:" + $0.rawValue)) }
+            let message = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: prompt)
+            return await startParallel(message, targets: targets, readOnly: true, workingDir: directory,
+                                       replyToID: nil, threadID: id, core: core)
+        }
+        guard let plan = route.plan, plan == RelayLifecycle.parseIntent(from: prompt),
+              plan.participants.count >= 2 else { return false }
         guard plan.participants.allSatisfy({ $0.engineID.map(ready.contains) == true }) else { return false }
         if plan.mode == .discussion {
             guard RelayLifecycle.explicitlyRequestsDiscussion(prompt),
@@ -3478,8 +3506,6 @@ final class AppStore {
         } else if let flow = RoundWorkflow(plan.participants) {
             guard flow.readers.allSatisfy(discussionMembers(plan).contains) else { return false }
         }
-        guard preparingTurns.insert(id).inserted else { return false }
-        defer { preparingTurns.remove(id) }
         await runNaturalLanguageRelay(plan: plan, rawPrompt: prompt, threadID: id, core: core, external: true)
         return streams[id] != nil
     }

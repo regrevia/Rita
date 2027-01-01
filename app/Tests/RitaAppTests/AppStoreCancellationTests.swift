@@ -444,6 +444,50 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertNil(store.nextSpeaker)
     }
 
+    func testParallelExternalReviewReportsOnceInRoomOrder() async throws {
+        let f = try await makeStore()
+        let id = f.thread.id
+        f.store.threadParticipants[id] = ["claude", "dsh"]
+        f.store.engines = [EngineID.dsh, .claude].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        for name in ["claude-stub", "dsh"] {
+            let script = #"""
+            #!/bin/sh
+            case "$*" in
+              *"--tools Read"*|*"--permission-mode read-only"*) ;;
+              *) exit 9;;
+            esac
+            case "$*" in
+              *"本轮收尾负责人"*) echo '{"type":"result","result":"summary"}';;
+              *) echo '{"type":"result","result":"report"}';;
+            esac
+            """#
+            try script.write(to: f.root.appendingPathComponent(name), atomically: false, encoding: .utf8)
+        }
+        _ = try await f.core.insertMessage(MessageRecord(threadID: id, role: .user, content: "earlier"))
+        let control = f.store.relayControl
+        let rejected = await control(id, .start("@DSH @Claude 并行修复并推送"))
+        XCTAssertNil(rejected)
+        let request = LocalServer.RelayCommand.start("@DSH @Claude 并行只读审阅，各给一条建议")
+        let started = await control(id, request)
+        XCTAssertEqual(started?.status, .running)
+        XCTAssertEqual(Set(started?.active ?? []), [.claude, .dsh])
+        let duplicate = await control(id, request)
+        XCTAssertNil(duplicate)
+        let done = await waitUntil { f.store.runningThreadIDs.isEmpty }
+        XCTAssertTrue(done)
+        let end = await control(id, .status)
+        XCTAssertEqual(end?.runID, started?.runID)
+        XCTAssertEqual(end?.status, .done)
+        XCTAssertEqual(end?.active, [])
+        let runs = try await f.core.listRuns(threadID: id)
+        XCTAssertEqual(runs.count, 3)
+        XCTAssertEqual(f.store.currentMessages.first?.content, "earlier")
+        XCTAssertEqual(f.store.currentMessages.last?.engineID, .claude)
+        XCTAssertEqual(f.store.currentMessages.last?.content, "summary")
+    }
+
     func testParallelOwnerAndIsolatedHandoff() async throws {
         let f = try await makeStore()
         let store = f.store
