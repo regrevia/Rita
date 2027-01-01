@@ -8,6 +8,90 @@ import RitaRuntime
 
 @MainActor
 final class ConversationInteractionTests: XCTestCase {
+    func testRoomBrowserTakeover() async throws {
+        _ = NSApplication.shared
+        let store = AppStore()
+        let thread = UUID().uuidString
+        store.selectedThreadID = thread
+        store.openInspector(tab: .browser)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: InspectorView(store: store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        let browser = store.browser
+        try await press(L10n.pick("允许本群 Agent 操作当前页面", "Allow room agents to control this page"))
+        let page = try XCTUnwrap(browser.webView)
+        XCTAssertTrue(browser.page(thread) === page)
+        XCTAssertTrue(page.configuration.websiteDataStore.isPersistent)
+        XCTAssertEqual(page.configuration.websiteDataStore.identifier, RoomBrowser.profile(thread))
+        XCTAssertNotEqual(RoomBrowser.profile(thread), RoomBrowser.profile("other"))
+        page.loadHTMLString("<button onclick='this.innerText=42'>Run</button><input type=password value='hidden'>", baseURL: nil)
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(40))
+            if !page.isLoading { break }
+        }
+        let wrong = await browser.perform(["other","view"])
+        XCTAssertNil(wrong)
+        let snapshot = await browser.perform([browser.room,"view"])
+        XCTAssertTrue(snapshot?.contains("1 BUTTON Run") == true)
+        XCTAssertFalse(snapshot?.contains("hidden") == true)
+        let ref = try XCTUnwrap(snapshot?.split(separator: "\n").first(where: { $0.contains(" BUTTON Run") })?.split(separator: " ").first)
+        let click = await browser.perform([browser.room,"click",String(ref)])
+        XCTAssertEqual(click, "ok")
+        let changed = await browser.perform([browser.room,"view"])
+        XCTAssertTrue(changed?.contains("42") == true)
+        let stale = await browser.perform([browser.room,"click",String(ref)])
+        XCTAssertNil(stale)
+        try await press(L10n.pick("我来接管", "Take control"))
+        let blocked = await browser.perform([browser.room,"view"])
+        XCTAssertNil(blocked)
+        store.selectedThreadID = UUID().uuidString
+        XCTAssertFalse(browser.allowed)
+        XCTAssertFalse(browser.webView === page)
+    }
+
+    func testMemoryRequiresExplicitGroupAction() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(panelDefaults: defaults)
+        XCTAssertFalse(store.projectMemory)
+        XCTAssertFalse(store.globalMemory)
+        XCTAssertNil(MemoryDraft.parse("不需要沉淀这些", thread: "a"))
+        XCTAssertNil(MemoryDraft.parse("看看上次的约定", thread: "a"))
+        XCTAssertEqual(MemoryDraft.parse("沉淀：命名规范", thread: "a")?.scope, "room")
+        XCTAssertEqual(MemoryDraft.parse("沉淀项目：命名规范", thread: "a")?.scope, "project")
+        XCTAssertEqual(MemoryDraft.parse("沉淀全局：命名规范", thread: "a")?.scope, "global")
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: VStack { MemorySwitches(store: store) }.environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        let toggle = try await control(.checkBox, label: "项目记忆")
+        XCTAssertTrue(toggle.accessibilityPerformPress?() == true)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(store.projectMemory)
+        let reopened = AppStore(panelDefaults: defaults)
+        XCTAssertTrue(reopened.projectMemory)
+        XCTAssertFalse(reopened.globalMemory)
+    }
+
+    func testDSHOnlyShowsFinalAndToolProgress() {
+        let lines = [
+            #"{"type":"thinking","text":"hidden"}"#,
+            #"{"type":"text","text":"intermediate"}"#,
+            #"{"type":"tool_call","tool":"read","callId":"1","input":{"path":"/tmp/a.md"}}"#,
+            #"{"type":"tool_result","callId":"1","result":"hidden"}"#,
+            #"{"type":"final","text":"done"}"#
+        ]
+        let events = lines.flatMap { CLIRunner.extractStreamEvents(engine: .dsh, line: $0, alreadyEmittedText: false) }
+        XCTAssertEqual(events.compactMap { if case .text(let s) = $0 { return s }; return nil }, ["done"])
+        XCTAssertTrue(events.contains(.phase(.tool)))
+        XCTAssertEqual(events.count, 5)
+    }
+
     func testLiveReadOnlyHarness() async throws {
         guard ProcessInfo.processInfo.environment["RITA_LIVE_SMOKE"] == "1" else { throw XCTSkip("Live CLI smoke is opt-in") }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -787,6 +871,12 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(hits as? Int, 1)
         let count = try await web.evaluateJavaScript("office.people.size")
         XCTAssertEqual(count as? Int, 1)
+        let bounded = try await web.evaluateJavaScript("""
+            office.nameplates = [];
+            office.bubble({s:{name:"DeepSeek Harness", status:"typing"},path:[],mode:"work"}, {x:5,y:4});
+            office.nameplates.some(b=>b.yy>=8 && b.cx>=b.w/2)
+            """)
+        XCTAssertEqual(bounded as? Bool, true)
         let renderer = try await web.evaluateJavaScript("office instanceof Office && typeof Office3D === 'undefined'")
         XCTAssertEqual(renderer as? Bool, true)
         for asset in ["office3d.js", "models.js"] {
@@ -879,7 +969,7 @@ final class ConversationInteractionTests: XCTestCase {
 
         store.composerText = "/plugin release-list 发布清单"
         try await press(L10n.pick("发送", "Send"))
-        for _ in 0..<150 where store.discoveredPlugins.isEmpty || store.isStreaming {
+        for _ in 0..<150 where !store.discoveredPlugins.contains(where: { $0.id == "release-list" }) || store.isStreaming {
             try await Task.sleep(for: .milliseconds(30))
         }
         let generated = try XCTUnwrap(store.discoveredPlugins.first { $0.id == "release-list" })

@@ -19,6 +19,17 @@ struct RitaCLIMain {
         }
 
         do {
+            if command == "browser" {
+                let body = try JSONEncoder().encode(Array(args.dropFirst()))
+                guard let response = RitaRelayClient.sendUDSRequest(config: .fromEnvironment(), method: "POST", path: "/v1/browser", body: body),
+                      response.status == 200,
+                      let result = try JSONDecoder().decode([String: String].self, from: Data(response.body.utf8))["result"] else {
+                    fputs("请在当前群的侧栏浏览器允许 Agent 操作，检查页面是否就绪。\n", stderr)
+                    Darwin.exit(1)
+                }
+                print(result)
+                return
+            }
             if command == "relay" {
                 try await cmdRelay(Array(args.dropFirst()))
                 return
@@ -866,6 +877,7 @@ struct RitaCLIMain {
           rita agents                              探测并查看 5 大本地 Agent 状态
           rita quota                               查看实时额度与重置倒计时
           rita chat [-e <agent>] [-m <model>] [-t <thread>] [-C <dir>] [--] "…"  流式对话（共享 SQLite WAL）
+          rita browser <room> view|open|click|fill|scroll  操作已授权的群浏览器
           rita relay threads                       列出项目会话
           rita relay plan "…"                      预览自然语言分工，不执行
           rita relay start <thread> "…"            在已有群聊中启动明确分工

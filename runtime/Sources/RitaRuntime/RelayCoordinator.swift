@@ -20,7 +20,7 @@ public final class RelayProgress: Sendable {
     public func record(_ event: CLIStreamEvent) {
         switch event {
         case .text(let text) where text.contains(where: { !$0.isWhitespace }): break
-        case .phase(.tool): break
+        case .phase(.tool), .activity, .plan: break
         default: return
         }
         deadline.withLock { end in
@@ -298,7 +298,12 @@ public actor RelayCoordinator {
                     return (latest, "", .discardStale)
                 }
                 var timedOutRun = latest
-                let isTimeout = (error as NSError).domain == "RitaRelay" && (error as NSError).code == 408
+                let isTimeout: Bool
+                if case CLIRunnerError.processFailed(124, _) = error {
+                    isTimeout = true
+                } else {
+                    isTimeout = (error as NSError).domain == "RitaRelay" && (error as NSError).code == 408
+                }
                 if latest.isDiscussion && latest.currentRound < latest.synthesisRound && !Task.isCancelled && !(error is CancellationError) {
                     missed = isTimeout ? "超时" : "未回应"
                     rawOutput = ""

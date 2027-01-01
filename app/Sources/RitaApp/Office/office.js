@@ -1357,10 +1357,22 @@
         const extra = badge && identify ? 26 : 0;
         const w = c.measureText(tx).width + 12 + extra;
         const height = extra ? 22 : 16;
-        this.roundRect(x - w / 2, yy - height / 2, w, height, 8, bg);
+        let cx = x;
+        if (this.compact && identify) {
+          cx = Math.max(w / 2, Math.min(this.cw - w / 2, x));
+          yy = Math.max(height / 2, Math.min(this.ch - height / 2, yy));
+          const fits = y => this.nameplates.every(b => Math.abs(b.cx - cx) >= (w + b.w) / 2 || Math.abs(b.yy - y) >= height);
+          for (let i = 1; !fits(yy) && i * height < this.ch; i++) {
+            const dy = i * height;
+            if (yy - dy >= height / 2 && fits(yy - dy)) { yy -= dy; break; }
+            if (yy + dy <= this.ch - height / 2 && fits(yy + dy)) { yy += dy; break; }
+          }
+          this.nameplates.push({cx, yy, w});
+        }
+        this.roundRect(cx - w / 2, yy - height / 2, w, height, 8, bg);
         c.fillStyle = fg;
-        c.fillText(tx, x + extra / 2, yy + 0.5);
-        if (extra) this.agentBadge(badge, x - w / 2 + 13, yy);
+        c.fillText(tx, cx + extra / 2, yy + 0.5);
+        if (extra) this.agentBadge(badge, cx - w / 2 + 13, yy);
         c.globalAlpha = 1;
         return yy - 8;
       };
@@ -1606,6 +1618,8 @@
         // Keep labels readable when the room is scaled down for PiP.
         c.save();
         c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+        this.nameplates = [];
+        heads.sort(([a], [b]) => Number(a.s?.status === 'typing') - Number(b.s?.status === 'typing'));
         for (const [p, at] of heads) this.bubble(p, {
           ...at, x: at.x * this.cam.zoom + this.cam.ox, y: at.y * this.cam.zoom + this.cam.oy,
         });

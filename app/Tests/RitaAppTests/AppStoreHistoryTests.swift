@@ -163,14 +163,14 @@ final class AppStoreHistoryTests: XCTestCase {
         let store = AppStore(runtimeCore: core)
         store.threads = [thread]
         await store.reloadThreadMessages(threadID: thread.id)
-        XCTAssertEqual(store.messagesByThread[thread.id]?.count, 160)
+        XCTAssertEqual(store.messagesByThread[thread.id]?.count, 30)
         XCTAssertTrue(store.hasOlderMessages(threadID: thread.id))
 
         XCTAssertEqual(renameMessagesTable(of: databaseURL, to: "messages_unavailable"), SQLITE_OK)
         await store.loadOlderMessages(threadID: thread.id)
         XCTAssertTrue(store.hasOlderMessages(threadID: thread.id), "分页失败不能把重试游标丢掉")
         XCTAssertNotNil(store.lastErrorMessage)
-        XCTAssertEqual(store.messagesByThread[thread.id]?.count, 160)
+        XCTAssertEqual(store.messagesByThread[thread.id]?.count, 30)
 
         XCTAssertEqual(renameMessagesTable(of: databaseURL, to: "messages"), SQLITE_OK)
         await store.loadOlderMessages(threadID: thread.id)

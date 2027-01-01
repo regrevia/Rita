@@ -29,8 +29,7 @@ struct InspectorView: View {
     @State private var chromeTabs: [ChromeCDPTab] = []
     @State private var chromeStatusNote: String?
     @State private var urlDraft: String = ""
-    @State private var webReloadToken = UUID()
-    @State private var browserController = InspectorBrowserController()
+    private var browserController: RoomBrowser { store.browser }
     @State private var pluginDescriptorByPanelID: [String: UIElementDescriptor] = [:]
     @State private var pluginErrorByPanelID: [String: String] = [:]
     @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
@@ -61,7 +60,11 @@ struct InspectorView: View {
             urlDraft = store.browserURLString
             refreshCurrentPanel()
         }
+        .onDisappear { browserController.allowed = false }
+        .onChange(of: store.browserMode) { _, _ in browserController.allowed = false }
+        .onChange(of: store.browserURLString) { _, address in urlDraft = address }
         .onChange(of: store.activeInspectorTabID) { _, _ in
+            browserController.allowed = false
             refreshCurrentPanel()
         }
         .onChange(of: store.previewFileURL) { _, url in loadPreview(for: url) }
@@ -124,7 +127,7 @@ struct InspectorView: View {
                             store.activeInspectorTabID = tab.id
                         }
                         .contextMenu {
-                            Button(L10n.t("toolbar.refresh")) { refreshCurrentPanel() }
+                            Button(L10n.t("toolbar.refresh")) { refreshCurrentPanel(reload: true) }
                             Button(L10n.pick("新建标签页", "New Tab")) { store.openNewInspectorStartTab() }
                             Divider()
                             Button(L10n.pick("关闭标签页", "Close Tab")) { store.closeInspectorTab(id: tab.id) }
@@ -148,7 +151,7 @@ struct InspectorView: View {
 
             if store.activeInspectorTab?.panelID != nil {
                 Button {
-                    refreshCurrentPanel()
+                    refreshCurrentPanel(reload: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.caption)
@@ -454,6 +457,16 @@ struct InspectorView: View {
                         .font(.caption)
                         .onSubmit { applyBrowserURL() }
 
+                    let label = browserController.allowed ? L10n.pick("接管浏览器", "Take control") : L10n.pick("允许本群 Agent 操作当前页面", "Allow room agents to control this page")
+                    Button {
+                        browserController.allowed.toggle()
+                    } label: {
+                        Label(label, systemImage: browserController.allowed ? "hand.raised.fill" : "cursorarrow.rays")
+                            .labelStyle(.iconOnly)
+                    }
+                    .disabled(store.selectedThreadID == nil)
+                    .help(label)
+                    .accessibilityLabel(label)
                     RitaIconButton("camera.viewfinder", help: L10n.pick("截屏附件发给 Agent", "Snapshot Page to Chat")) {
                         Task { await browserController.captureSnapshot(into: store) }
                     }
@@ -479,10 +492,18 @@ struct InspectorView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
 
+            if browserController.allowed && store.browserMode == .embedded {
+                HStack {
+                    Text(L10n.pick("本群 Agent 可读取和操作网页", "Room agents can read and control this page"))
+                    Spacer()
+                    Button(L10n.pick("我来接管", "Take control")) { browserController.allowed = false }
+                }.font(.caption).padding(.horizontal, 10).padding(.bottom, 6)
+            }
             Divider()
 
             if store.browserMode == .embedded {
-                NativeWebView(urlString: store.browserURLString, reloadToken: webReloadToken, controller: browserController)
+                RoomBrowserView(controller: browserController, thread: store.selectedThreadID)
+                    .id(store.selectedThreadID)
                     .contextMenu {
                         Button(L10n.pick("截屏附件发给 Agent", "Snapshot Page to Chat")) {
                             Task { await browserController.captureSnapshot(into: store) }
@@ -574,7 +595,7 @@ struct InspectorView: View {
 
     // MARK: - Data Loaders
 
-    private func refreshCurrentPanel() {
+    private func refreshCurrentPanel(reload: Bool = false) {
         guard let panelID = store.activeInspectorTab?.panelID,
               let def = store.registeredInspectorPanels.first(where: { $0.id == panelID }) else { return }
         switch def.builtInTab {
@@ -584,7 +605,7 @@ struct InspectorView: View {
             loadGitStatus()
         case .browser:
             if store.browserMode == .embedded {
-                webReloadToken = UUID()
+                if reload { browserController.reload() }
             } else {
                 Task { await fetchChromeTabs() }
             }
@@ -600,7 +621,7 @@ struct InspectorView: View {
         }
         store.browserURLString = trimmed
         urlDraft = trimmed
-        webReloadToken = UUID()
+
     }
 
     private func loadWorkspaceFiles() {
@@ -873,83 +894,6 @@ private struct ChromeCDPTab: Codable, Identifiable {
     let title: String
     let url: String
     let type: String
-}
-
-@MainActor
-private final class InspectorBrowserController {
-    weak var webView: WKWebView?
-
-    func goBack() { webView?.goBack() }
-    func goForward() { webView?.goForward() }
-    func reload() { webView?.reload() }
-
-    func captureSnapshot(into store: AppStore) async {
-        guard let webView else { return }
-        do {
-            let image = try await webView.takeSnapshot(configuration: nil)
-            guard let tiff = image.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let png = rep.representation(using: .png, properties: [:]) else { return }
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("rita-page-\(UUID().uuidString.prefix(8)).png")
-            try png.write(to: url, options: .atomic)
-            store.attachFile(path: url.path)
-        } catch {
-            store.lastErrorMessage = error.localizedDescription
-        }
-    }
-
-    func extractText(into store: AppStore) async {
-        guard let webView else { return }
-        let js = """
-        JSON.stringify({
-          title: document.title || '',
-          url: location.href || '',
-          text: (document.body ? document.body.innerText : '').trim().slice(0, 5000)
-        })
-        """
-        do {
-            let raw = try await webView.evaluateJavaScript(js) as? String ?? ""
-            guard let data = raw.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return }
-            let title = obj["title"] ?? ""
-            let url = obj["url"] ?? ""
-            let text = obj["text"] ?? ""
-            let block = L10n.pick(
-                "网页「\(title)」(\(url)) 内容摘要：\n\(text)\n\n",
-                "Page \"\(title)\" (\(url)):\n\(text)\n\n"
-            )
-            store.appendToComposer(block)
-        } catch {
-            store.lastErrorMessage = error.localizedDescription
-        }
-    }
-}
-
-private struct NativeWebView: NSViewRepresentable {
-    let urlString: String
-    let reloadToken: UUID
-    let controller: InspectorBrowserController
-
-    func makeNSView(context: Context) -> WKWebView {
-        let webView = WKWebView()
-        webView.allowsBackForwardNavigationGestures = true
-        controller.webView = webView
-        load(in: webView)
-        return webView
-    }
-
-    func updateNSView(_ webView: WKWebView, context: Context) {
-        controller.webView = webView
-        load(in: webView)
-    }
-
-    private func load(in webView: WKWebView) {
-        guard let url = URL(string: urlString), url.scheme != nil else { return }
-        if webView.url != url {
-            webView.load(URLRequest(url: url))
-        }
-    }
 }
 
 /// Native SwiftUI renderer for declarative `UIElementDescriptor` emitted by JSON-RPC 2.0 plugins.

@@ -1,0 +1,7 @@
+{
+  "id": "lite-memory",
+  "name": "Lite Memory",
+  "version": "0.1.0",
+  "entrypoint": "run.mjs",
+  "category": "room-memory"
+}

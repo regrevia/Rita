@@ -102,6 +102,7 @@ struct ConversationView: View {
         isLoadingOlderMessages = true
         Task {
             await store.loadOlderMessages(threadID: threadID)
+            guard store.selectedThreadID == threadID else { return }
             visibleMessageLimit += 30
             await MainActor.run {
                 if let anchorID {
@@ -144,7 +145,10 @@ struct ConversationView: View {
 
                         let rows = visibleMessages
                         if rows.isEmpty {
-                            if groupThreadID == nil, let bot = store.activeBot, !bot.isOnline {
+                            if let id = store.selectedThreadID, store.historyRequests[id] != nil {
+                                ProgressView(L10n.pick("加载会话中", "Loading conversation"))
+                                    .controlSize(.small).frame(maxWidth: .infinity)
+                            } else if groupThreadID == nil, let bot = store.activeBot, !bot.isOnline {
                                 Text(L10n.pick("未就绪，请检查 CLI 安装和登录状态", "Check CLI installation and sign-in"))
                                     .font(.subheadline)
                                     .foregroundStyle(RitaPalette.statusError)
@@ -205,6 +209,7 @@ struct ConversationView: View {
                 }
                 .task(id: store.selectedThreadID) {
                     transcriptSelection.clear()
+                    isLoadingOlderMessages = false
                     guard store.searchTargetID == nil else { hasAnchoredBottom = true; return }
                     hasAnchoredBottom = false
                     visibleMessageLimit = 30
@@ -282,6 +287,7 @@ struct ConversationView: View {
             }
         }
         .environment(store)
+        .sheet(item: $store.memoryDraft) { MemoryReview(store: store, draft: $0) }
         .sheet(isPresented: $showGoal) {
             if let id = groupThreadID {
                 let run = store.currentThreadRelay
@@ -1575,7 +1581,8 @@ struct ReplyClock: View {
         case .tool: state = L10n.pick("执行中", "Working")
         case .replying: state = L10n.pick("回复中", "Replying")
         }
-        return "\(state) \(max(0, Int(now.timeIntervalSince(started))))s"
+        let seconds = max(0, Int(now.timeIntervalSince(started)))
+        return "\(state) \(seconds)s"
     }
 }
 
@@ -1686,6 +1693,9 @@ private struct MessageRowView: View, Equatable {
                     .foregroundStyle(.secondary)
 
                 if let phase {
+                    if message.content.isEmpty {
+                        ProgressView().controlSize(.mini)
+                    }
                     ReplyClock(phase: phase, started: message.timestamp)
                 } else if copied || message.latencyText != nil || isLatest || isHovered {
                     Text(copied ? L10n.pick("已复制", "Copied") : message.latencyText.map {

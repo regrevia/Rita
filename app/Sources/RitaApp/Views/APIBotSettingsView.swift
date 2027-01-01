@@ -35,6 +35,19 @@ struct APIBotSettingsView: View {
                     Label(L10n.pick("连接 iPhone", "Connect iPhone"), systemImage: "qrcode")
                 }
                 .popover(isPresented: $showingPhone) { PhonePairingView(store: store) }
+                Section(L10n.pick("记忆", "Memory")) {
+                    MemorySwitches(store: store)
+                    if store.memoryProviders.isEmpty {
+                        Text("尚未启用记忆插件").foregroundStyle(.secondary)
+                    } else {
+                        Picker("记忆插件", selection: $store.memoryProviderID) {
+                            ForEach(store.memoryProviders, id: \.id) { Text($0.manifest.name).tag($0.id) }
+                        }
+                    }
+                    LabeledContent("自进化", value: "已关闭")
+                    Text("群里输入「沉淀：内容」并确认后保存，默认仅本群。可指定「沉淀项目：内容」或「沉淀全局：内容」。输入「忘掉：标题」可归档。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section(L10n.pick("内置插件", "Built-in Plugins")) {
                     Toggle(L10n.pick("Agent 办公室", "Agent Office"), isOn: $officeEnabled)
                     if officeEnabled { OfficeIntervalPicker() }
@@ -278,5 +291,14 @@ struct APIBotSettingsView: View {
         } else {
             validationError = store.lastErrorMessage ?? L10n.pick("保存失败", "Failed to save")
         }
+    }
+}
+
+
+struct MemorySwitches: View {
+    @Bindable var store: AppStore
+    var body: some View {
+        Toggle("项目记忆", isOn: $store.projectMemory).accessibilityLabel("项目记忆")
+        Toggle("全局记忆", isOn: $store.globalMemory).accessibilityLabel("全局记忆")
     }
 }

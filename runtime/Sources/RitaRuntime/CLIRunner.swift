@@ -213,6 +213,11 @@ public struct CLIRunner: Sendable {
                                                                 attributes: [.posixPermissions: 0o700])
                         let file = dir.appendingPathComponent("rita.yml")
                         overlay = file
+                        let lib = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().deletingLastPathComponent()
+                            .appendingPathComponent("../../../app/dsh/node_modules/@deepseek-ai/dsh-headless/lib")
+                        if (try? FileManager.default.contentsOfDirectory(atPath: lib.standardizedFileURL.path))?.contains(where: { $0.hasPrefix("json-stream") }) == true {
+                            arguments.insert("--json", at: 1)
+                        }
                         try "- id: credentials\n  disabled: false\n".write(to: file, atomically: true, encoding: .utf8)
                         arguments.insert(contentsOf: ["--patch", file.path], at: 1)
                     } catch { continuation.finish(throwing: error); return }
@@ -280,7 +285,7 @@ public struct CLIRunner: Sendable {
                          _ env: [String: String], _ workingDirectory: String?,
                          resumed: String?, workspaceLease: WorkspaceLease?,
                          output: AsyncThrowingStream<CLIStreamEvent, Error>.Continuation) -> AsyncThrowingStream<Void, Error> {
-        let usesLineParser = (engine == .codex || engine == .claude || engine == .antigravity || engine == .workbuddy)
+        let usesLineParser = (engine == .dsh && args.prefix(while: { $0 != "--" }).contains("--json")) || (engine == .codex || engine == .claude || engine == .antigravity || engine == .workbuddy)
 
         return AsyncThrowingStream { continuation in
             let process = Process()
@@ -745,6 +750,19 @@ public struct CLIRunner: Sendable {
         default: onActivity()
         }
         var events: [CLIStreamEvent] = []
+
+        if engine == .dsh {
+            switch obj["type"] as? String {
+            case "tool_call": return [.phase(.tool)] + ToolActivity.extract(engine, obj).map(CLIStreamEvent.activity)
+            case "tool_result": return ToolActivity.extract(engine, obj).map(CLIStreamEvent.activity) + [.phase(.waiting)]
+            case "status" where obj["phase"] as? String == "step_start": return [.phase(.thinking)]
+            case "final":
+                guard let text = obj["text"] as? String, !text.isEmpty else { return [] }
+                return [.text(text)]
+            case "error": return [.error("DeepSeek Harness 执行失败，请检查供应商配置与连接。")]
+            default: return []
+            }
+        }
 
         // Capture native upstream session IDs from any event envelope
         if let sid = (obj["session_id"] as? String)

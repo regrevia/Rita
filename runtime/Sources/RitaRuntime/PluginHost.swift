@@ -411,7 +411,7 @@ public actor PluginHost {
                     process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
                     process.arguments = [entrypointPath]
                 } else if entrypointPath.hasSuffix(".js") || entrypointPath.hasSuffix(".mjs") {
-                    let nodePath = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first {
+                    let nodePath = ["/opt/homebrew/bin/node", "/usr/local/bin/node", homeDirectory + "/.local/opt/node-current/bin/node"].first {
                         FileManager.default.isExecutableFile(atPath: $0)
                     }
                     if let nodePath {

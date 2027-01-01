@@ -72,8 +72,8 @@ public struct RitaRelayClient: Sendable {
         defer { Darwin.close(fd) }
         var noSignal: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
-        if path.hasPrefix("/v1/events/notify?") || path.hasPrefix("/v1/relay/") || path == "/v1/threads" {
-            var timeout = timeval(tv_sec: path == "/v1/relay/start" ? 30 : 1, tv_usec: 0)
+        if path == "/v1/browser" || path.hasPrefix("/v1/events/notify?") || path.hasPrefix("/v1/relay/") || path == "/v1/threads" {
+            var timeout = timeval(tv_sec: path == "/v1/browser" ? 5 : (path == "/v1/relay/start" ? 30 : 1), tv_usec: 0)
             for option in [SO_SNDTIMEO, SO_RCVTIMEO] {
                 _ = setsockopt(fd, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
             }

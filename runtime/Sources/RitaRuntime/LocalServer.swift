@@ -60,9 +60,12 @@ public final class LocalServer: @unchecked Sendable {
         case start(String)
     }
     public typealias RelayControl = @MainActor @Sendable (String, RelayCommand) async -> RelaySelection?
+    public typealias BrowserControl = @MainActor @Sendable ([String]) async -> String?
+    private let browserControl: BrowserControl?
     private let relayControl: RelayControl?
 
-    public init(core: RitaRuntimeCore, config: RuntimeConfig, webDir: URL? = nil, relayControl: RelayControl? = nil) {
+    public init(core: RitaRuntimeCore, config: RuntimeConfig, webDir: URL? = nil, relayControl: RelayControl? = nil, browserControl: BrowserControl? = nil) {
+        self.browserControl = browserControl
         self.relayControl = relayControl
         self.core = core
         self.authToken = config.authToken
@@ -575,6 +578,15 @@ public final class LocalServer: @unchecked Sendable {
                 } else {
                     sendRawResponse(fd: fd, status: 200, statusText: "OK", body: Data("null".utf8))
                 }
+
+            case ("POST", "/v1/browser"):
+                guard localSocket, request.body.count <= 8192,
+                      let args = try? JSONDecoder().decode([String].self, from: request.body),
+                      let result = await browserControl?(args) else {
+                    sendJSON(fd: fd, status: 403, statusText: "Forbidden", payload: ["error": "browser_unavailable"])
+                    return
+                }
+                sendJSON(fd: fd, status: 200, statusText: "OK", payload: ["result": result])
 
             case ("POST", "/v1/relay/status"), ("POST", "/v1/relay/next"), ("POST", "/v1/relay/start"):
                 guard localSocket else {

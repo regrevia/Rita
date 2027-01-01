@@ -63,6 +63,18 @@ public struct ToolActivity: Sendable, Equatable {
             return [Self(id: id, kind: kind, file: file, ended: ended, failed: failed, time: .now)]
         }
         let type = obj["type"] as? String
+        if engine == .dsh, type == "tool_call" || type == "tool_result" {
+            let input = obj["input"] as? [String: Any]
+            let kind: Kind = switch (obj["tool"] as? String)?.lowercased() {
+            case "read", "read_file": .read
+            case "write", "edit", "write_file": .edit
+            case "bash", "shell": .command
+            case "grep", "search": .search
+            default: .tool
+            }
+            return signal(obj["callId"], kind, path: input?["path"] ?? input?["file_path"],
+                          ended: type == "tool_result", failed: obj["status"] as? String == "error")
+        }
         if engine == .codex, let item = obj["item"] as? [String: Any],
            type == "item.started" || type == "item.completed" {
             let kind: Kind
