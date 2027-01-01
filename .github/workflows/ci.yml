@@ -2,11 +2,6 @@ name: Rita CI
 
 on:
   workflow_dispatch:
-    inputs:
-      local_mac:
-        description: "Use the dedicated Rita Mac (main only, build artifacts only)"
-        type: boolean
-        default: false
   push:
     branches: [ main ]
   pull_request:
@@ -18,7 +13,8 @@ permissions:
 jobs:
   verify:
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.local_mac && github.repository == 'regrevia/Rita' && 'rita-mac-arm64' || 'macos-26' }}
+    # Run only trusted main revisions on the project Mac. PRs always use hosted runners.
+    runs-on: ${{ github.repository == 'regrevia/Rita' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'rita-mac-arm64' || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - name: Isolate build settings
@@ -31,6 +27,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Select Xcode 26 for hosted verification
+        if: runner.environment == 'github-hosted'
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          test -d "$xcode/Contents/Developer"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
 
       - name: Show build environment
         run: |
