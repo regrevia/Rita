@@ -524,6 +524,7 @@ function getRoomMembers(threadId) {
   if (!threadId) return [];
   const persisted = state.workspace?.thread_participants?.[threadId] || [];
   const set = new Set(persisted.filter((id) => ENGINE_ORDER.includes(id)));
+  if (set.size) return ENGINE_ORDER.filter((id) => set.has(id));
   const thread = state.workspace?.threads?.find((t) => t.id === threadId);
   if (thread?.engine_id) set.add(thread.engine_id);
   for (const m of state.messages || []) {
@@ -542,26 +543,28 @@ async function persistRoomMembers(threadId, membersArray) {
 }
 
 function parseMentionedTargets(prompt) {
-  const regex = /(?<![\w.+-])@([A-Za-z0-9_-]+)(?![\w.-])/g;
-  const found = [];
-  const seen = new Set();
-  let match;
-  while ((match = regex.exec(prompt)) !== null) {
-    const token = match[1].toLowerCase();
-    const eng = state.engines.find((e) => {
-      const handle = (ENGINE_HANDLE[e.id] || '').toLowerCase();
-      return e.id.toLowerCase() === token
-        || (eng.id === 'dsh' && token === 'deepseek')
-        || handle === token
-        || e.display_name.toLowerCase().replace(/\s+/g, '') === token;
-    });
-    if (eng && !seen.has(eng.id)) {
-      seen.add(eng.id);
-      const model = state.modelChoices.get(JSON.stringify([state.activeThreadId, null, eng.id]));
-      found.push({ engine_id: eng.id, api_bot_id: null, model: model || null });
+  const thread = state.workspace?.threads?.find((t) => t.id === state.activeThreadId);
+  if (!prompt.includes('@') || (thread && isDirectBotThread(thread))) return [];
+  const members = getRoomMembers(state.activeThreadId);
+  const ready = members.filter((id) => state.engines.some((e) => e.id === id && e.status === 'ready'));
+  const all = /(?<![A-Za-z0-9_.+@-])(?:@所有人|@全体|@全部|@all\b)/i.test(prompt);
+  const targets = new Set(all ? ready : []);
+  if (!all) {
+    const aliases = new Map([['deepseek', 'dsh'], ['deepseekharness', 'dsh'],
+      ['claudecode', 'claude'], ['agy', 'antigravity']]);
+    for (const match of prompt.matchAll(/(?<![\w.+@-])@([A-Za-z0-9_-]+)(?![\w.-])/g)) {
+      const token = match[1].toLowerCase();
+      const id = aliases.get(token) || token;
+      if (!ENGINE_ORDER.includes(id)) continue;
+      if (!state.engines.some(e => e.id === id && e.status === 'ready')) throw new Error('点名的成员未就绪');
+      targets.add(id);
     }
   }
-  return found;
+  if (!targets.size && (all || prompt.trimStart().startsWith('@'))) throw new Error('未找到在线的群成员');
+  return Array.from(targets, (id) => ({
+    engine_id: id, api_bot_id: null,
+    model: state.modelChoices.get(JSON.stringify([state.activeThreadId, null, id])) || null,
+  }));
 }
 
 function renderRoomParticipants() {
@@ -660,6 +663,8 @@ function renderPinned() {
 }
 
 function isDirectBotThread(t) {
+  if (t.bot_id || t.worktree_path === '__direct_bot__') return true;
+  if (state.workspace?.thread_participants?.[t.id]) return false;
   const engineNames = new Set(state.engines.map((e) => e.display_name));
   const botNames = new Set(state.apiBots.map((b) => b.name));
   return engineNames.has(t.title) || botNames.has(t.title);

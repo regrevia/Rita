@@ -62,7 +62,9 @@ jobs:
 
       - name: Web JS Syntax Check
         working-directory: source-${{ github.run_id }}-${{ github.run_attempt }}
-        run: node --check web/app.js
+        run: |
+          node --check web/app.js
+          node scripts/check-room-mentions.js
 
       - name: Stateless & Hygiene Scan (Zero Hardcoded Personal Paths)
         working-directory: source-${{ github.run_id }}-${{ github.run_attempt }}

@@ -3685,6 +3685,19 @@ extension AppStore {
         return true
     }
 
+    func phoneTargets(_ command: MobilePacket, in thread: ThreadRecord) -> [EngineID] {
+        let online = phoneAgents(thread.id)
+        guard !online.isEmpty else { return [] }
+        if !isDirectBotThread(thread) {
+            let text = canonicalMentions(command.prompt, in: thread.id).trimmingCharacters(in: .whitespacesAndNewlines)
+            let targets = RitaRuntimeCore.parseMentionedEngines(in: text, availableEngines: online)
+            if !targets.isEmpty || text.hasPrefix("@") {
+                return targets.allSatisfy(online.contains) ? targets : []
+            }
+        }
+        return online.filter { $0.displayName == command.engine }
+    }
+
     private func receiveMobile(_ command: MobilePacket) async {
         guard let core = runtimeCore else { return }
         if command.action == "browse" { await pushPhone(browse: true); return }
@@ -3714,18 +3727,30 @@ extension AppStore {
             let text = command.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !mobileBusy(id), !text.isEmpty, text.count <= 8000,
                   let thread = threads.first(where: { $0.id == id }),
-                  let project = projects.first(where: { $0.id == thread.projectID }),
-                  let engine = phoneAgents(id).first(where: { $0.displayName == command.engine }) else {
+                  let project = projects.first(where: { $0.id == thread.projectID }) else {
+                await pushPhone(error: true)
+                return
+            }
+            let targets = phoneTargets(command, in: thread)
+            guard let engine = targets.first else {
                 await pushPhone(error: true)
                 return
             }
             preparingTurns.insert(id)
             let item = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: text)
             let directory = RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)
-            let sent = await sendSingle(item, threadID: id, replyToID: nil, basePrompt: text, draft: nil,
-                                        selectedBot: nil, selectedEngine: engine, workingDir: directory,
-                                        chosenModel: model(threadID: id, botID: "engine:" + engine.rawValue),
-                                        needsGitContext: includeGitContext, core: core)
+            let sent: Bool
+            if targets.count > 1 {
+                let choices = targets.map { ($0, model(threadID: id, botID: "engine:" + $0.rawValue)) }
+                sent = await startParallel(item, targets: choices, readOnly: false, required: false,
+                                           needsGitContext: includeGitContext, workingDir: directory,
+                                           replyToID: nil, threadID: id, core: core)
+            } else {
+                sent = await sendSingle(item, threadID: id, replyToID: nil, basePrompt: text, draft: nil,
+                                            selectedBot: nil, selectedEngine: engine, workingDir: directory,
+                                            chosenModel: model(threadID: id, botID: "engine:" + engine.rawValue),
+                                            needsGitContext: includeGitContext, core: core)
+            }
             preparingTurns.remove(id)
             guard mobileThread == id else { return }
             guard sent else { await pushPhone(error: true); return }

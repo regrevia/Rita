@@ -47,6 +47,34 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(Set(history.map(\.content)), ["PRIVATE_QUESTION", "PRIVATE_ANSWER"])
     }
 
+    func testMobileRoomTargetsOverridePickerAndRespectRoster() async throws {
+        let f = try await makeStore()
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(runtimeCore: f.core, panelDefaults: defaults)
+        store.threads = [f.thread]
+        let id = f.thread.id
+        store.threadParticipants[id] = ["claude", "dsh", "codex"]
+        store.engines = [EngineID.dsh, .claude, .workbuddy].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        try await store.saveCard(RoomCard(nickname: "大肥鱼"), engine: .dsh, in: id)
+        func targets(_ text: String) -> [EngineID] {
+            store.phoneTargets(MobilePacket(action: "send", threadID: id, prompt: text,
+                                            engine: EngineID.claude.displayName), in: f.thread)
+        }
+        XCTAssertEqual(targets("联系 a@example.com"), [.claude])
+        XCTAssertEqual(targets("你是啥模型@DeepSeek Harness"), [.dsh])
+        XCTAssertEqual(targets("@大肥鱼 @Claude @DSH"), [.dsh, .claude])
+        XCTAssertEqual(Set(targets("@所有人 请报数")), [.dsh, .claude])
+        XCTAssertEqual(targets("@WorkBuddy 请报数"), [])
+        XCTAssertEqual(targets("@DSH @Codex"), [])
+        XCTAssertEqual(targets("@未知"), [])
+        store.engines = []
+        XCTAssertEqual(targets("@all"), [])
+    }
+
     func testMobileSwitchValidatesProjectAndPreservesDesktopSelection() async throws {
         let f = try await makeStore()
         let suite = UUID().uuidString
