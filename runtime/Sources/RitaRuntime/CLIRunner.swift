@@ -75,6 +75,7 @@ enum CLIRetry {
 /// capture and resumption (`codex exec resume`, `claude --resume`, `agy --resume`).
 public struct CLIRunner: Sendable {
     let claudeUsage = ClaudeUsage()
+    private let capacity = DiscussionCapacity()
     private let prober: EngineProber
     private let baseEnvironment: [String: String]
 
@@ -130,16 +131,21 @@ public struct CLIRunner: Sendable {
                 do {
                     while true {
                         try Task.checkCancellation()
+                        if discussion { try await capacity.acquire() }
                         do {
+                            try Task.checkCancellation()
                             // Deliver deltas directly. Only process completion crosses the retry loop.
                             let isolated = discussion && engine == .antigravity
                             let launchArgs = isolated ? Self.readOnlyAgy(execPath, arguments) : arguments
                             let completion = attempt(engine, isolated ? "/usr/bin/sandbox-exec" : execPath, launchArgs, env, workingDirectory, resumed: resumed, workspaceLease: workspaceLease, output: continuation)
                             for try await _ in completion {}
+                            try Task.checkCancellation()
+                            if discussion { await capacity.release(.success) }
                             continuation.finish()
                             return
                         } catch let failure as BeforeWork {
                             if failure.error.isStaleSession {
+                                if discussion { await capacity.release(.other) }
                                 guard resumed != nil, let freshPrompt else { throw failure.error }
                                 try Task.checkCancellation()
                                 try await onStale()
@@ -150,12 +156,15 @@ public struct CLIRunner: Sendable {
                                 continue
                             }
                             retry += 1
-                            guard let delay = CLIRetry.delay(failure.error.localizedDescription, retry: retry,
-                                                           waited: waited, jitter: .random(in: 0.85...1.15)) else {
-                                throw failure.error
-                            }
+                            let delay = CLIRetry.delay(failure.error.localizedDescription, retry: retry,
+                                                       waited: waited, jitter: .random(in: 0.85...1.15))
+                            if discussion { await capacity.release(delay == nil ? .other : .transientFailure) }
+                            guard let delay else { throw failure.error }
                             waited += delay
                             try await Task.sleep(for: .seconds(delay))
+                        } catch {
+                            if discussion { await capacity.release(.other) }
+                            throw error
                         }
                     }
                 } catch {

@@ -33,6 +33,10 @@ rita plugins preview parallel-agents
 
 停止使用时运行 `rita plugins disable parallel-agents`。确认无需保留安装目录的修改后，可运行 `rita plugins uninstall parallel-agents`。
 
+同一项目的同一插件面板在侧栏和预览中同时加载时，共用一次读取。读取结束后再刷新会启动新进程。停用后重新启用插件会丢弃旧面板的迟到结果。
+
+插件连续 3 次 RPC 失败后，宿主会暂停调用 30 秒。刷新插件列表会保留未变更插件的失败计数和暂停时间。
+
 ## 在聊天中生成静态面板
 
 在目标项目中选择支持只读调用的 Agent，单独发送 `/plugin release-list 做一份发布前检查清单`。也可在项目根目录运行以下命令。

@@ -463,6 +463,118 @@ final class PipelineCLITests: XCTestCase {
         XCTAssertNil(afterMerge?.worktreePath)
     }
 
+    func testDiscussionCapacityBacksOffRecoversAndCancelsWaiters() async throws {
+        let slots = DiscussionCapacity(processors: 12)
+        for _ in 0..<4 { try await slots.acquire() }
+        let cancelled = Task { try await slots.acquire() }
+        await Task.yield()
+        cancelled.cancel()
+        do {
+            try await cancelled.value
+            XCTFail("Cancelled waiter acquired a full slot")
+        } catch is CancellationError {}
+        var limits: [Int] = []
+        for outcome in [DiscussionCapacity.Outcome.transientFailure, .transientFailure, .other, .other] {
+            await slots.release(outcome)
+            limits.append(await slots.limit)
+        }
+        for _ in 0..<6 {
+            try await slots.acquire()
+            await slots.release(.success)
+            limits.append(await slots.limit)
+        }
+        XCTAssertEqual(limits, [2, 1, 1, 1, 2, 2, 3, 3, 3, 4])
+    }
+
+    func testDiscussionBoundsRealProcessesWithoutDroppingReplies() async throws {
+        let dir = try makeTempDir()
+        let cli = dir.appendingPathComponent("claude")
+        try writeExecutable(at: cli, script: #"""
+        #!/bin/sh
+        cd "$(dirname "$0")" || exit 1
+        echo start >> events
+        sleep 0.15
+        echo end >> events
+        echo '{"type":"result","result":"ok"}'
+        """#)
+        let core = try makeCore(dir: dir, environment: ["RITA_CLI_CLAUDE_PATH": cli.path])
+        try await withThrowingTaskGroup(of: String.self) { group in
+            for i in 0..<12 {
+                group.addTask {
+                    try await core.readOnlyReply(.claude, model: nil, prompt: "task \(i)", timeout: 10)
+                }
+            }
+            for try await reply in group { XCTAssertEqual(reply, "ok") }
+        }
+        var active = 0, peak = 0
+        let events = try String(contentsOf: dir.appendingPathComponent("events"), encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(events.count, 24)
+        for event in events {
+            active += event == "start" ? 1 : -1
+            peak = max(peak, active)
+        }
+        XCTAssertEqual(active, 0)
+        XCTAssertTrue((2...4).contains(peak), "Peak \(peak)")
+    }
+
+    func testPanelReadsShareOnlyConcurrentIdenticalRequests() async throws {
+        let dir = try makeTempDir()
+        let folder = try PluginInstaller.createProjectPlugin(id: "counter", projectRoot: dir.path)
+        let calls = folder.appendingPathComponent("calls")
+        try """
+        import json, sys, time
+        request = json.load(sys.stdin)
+        with open('calls', 'a') as f:
+            f.write('x')
+        time.sleep(0.15)
+        value = request['params']['project_root']
+        print(json.dumps({'jsonrpc':'2.0','id':1,'result':{'label':{'text':value,'tone':'neutral'}}}))
+        """.write(to: folder.appendingPathComponent("run.py"), atomically: true, encoding: .utf8)
+        let db = try SQLiteStore(path: dir.appendingPathComponent("test.db").path)
+        let host = PluginHost(store: db, homeDirectory: dir.path)
+        _ = await host.discover(projectRoot: dir.path)
+        let plugin = try await host.setPluginEnabled(id: "counter", enabled: true)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for index in 0..<12 {
+                group.addTask {
+                    let root = index.isMultiple(of: 2) ? "/one" : "/two"
+                    let result = try await host.previewPanel(plugin, panelID: nil, projectRoot: root)
+                    XCTAssertEqual(result, .label(text: root))
+                }
+            }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(try Data(contentsOf: calls).count, 2)
+        _ = try await host.previewPanel(plugin, panelID: nil, projectRoot: "/one")
+        XCTAssertEqual(try Data(contentsOf: calls).count, 3)
+        let stale = Task { try await host.previewPanel(plugin, panelID: nil, projectRoot: "/one") }
+        for _ in 0..<100 {
+            if try Data(contentsOf: calls).count == 4 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        _ = try await host.setPluginEnabled(id: "counter", enabled: false)
+        _ = try await host.setPluginEnabled(id: "counter", enabled: true)
+        do {
+            _ = try await stale.value
+            XCTFail("Do not publish pre-toggle output")
+        } catch is CancellationError {}
+
+        // Reloading an edited script must not join an old read, even with the same manifest.
+        let old = Task { try await host.previewPanel(plugin, panelID: nil, projectRoot: "/one") }
+        for _ in 0..<200 {
+            if try Data(contentsOf: calls).count == 5 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let script = folder.appendingPathComponent("run.py")
+        let source = try String(contentsOf: script, encoding: .utf8)
+        try source.replacingOccurrences(of: "'text':value", with: "'text':'updated'")
+            .write(to: script, atomically: true, encoding: .utf8)
+        _ = await host.discover(projectRoot: dir.path)
+        let refreshed = try await host.previewPanel(plugin, panelID: nil, projectRoot: "/one")
+        XCTAssertEqual(refreshed, .label(text: "updated"))
+        _ = try await old.value
+    }
+
     func testPluginHostQuarantinesAfterThreeConsecutiveFailuresAndResetsOnToggle() async throws {
         let dir = try makeTempDir()
         let store = try SQLiteStore(path: dir.appendingPathComponent("plugins.db").path)
@@ -484,6 +596,7 @@ final class PipelineCLITests: XCTestCase {
             }
         }
 
+        _ = await host.discover()
         // 4th call must fail fast with .quarantined without spawning.
         do {
             _ = try await host.invokeRPC(pluginID: "flaky", method: "hook/before_run")

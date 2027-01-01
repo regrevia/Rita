@@ -55,6 +55,20 @@ public actor PluginHost {
     }
 
     private var discoveryGeneration = 0
+    private var revisions: [String: UUID] = [:]
+    private struct PanelRead: Hashable {
+        let revision: UUID
+        let discovery: Int
+        let panel: String
+        let root: String?
+    }
+    private var panelReads: [PanelRead: Task<UIElementDescriptor, Error>] = [:]
+
+    private func invalidate(_ id: String) {
+        revisions[id] = UUID()
+        consecutiveFailures[id] = nil
+        quarantineUntil[id] = nil
+    }
 
     // MARK: - Discovery & Trust Boundary
 
@@ -107,9 +121,13 @@ public actor PluginHost {
         }
 
         guard generation == discoveryGeneration else { return listPlugins() }
+        for (id, plugin) in discovered where plugin != pluginsByID[id] { invalidate(id) }
+        for id in pluginsByID.keys where discovered[id] == nil {
+            revisions[id] = nil
+            consecutiveFailures[id] = nil
+            quarantineUntil[id] = nil
+        }
         self.pluginsByID = discovered
-        self.consecutiveFailures.removeAll()
-        self.quarantineUntil.removeAll()
         return listPlugins()
     }
 
@@ -159,8 +177,7 @@ public actor PluginHost {
             enabled: enabled
         )
         pluginsByID[id] = updated
-        consecutiveFailures.removeValue(forKey: id)
-        quarantineUntil.removeValue(forKey: id)
+        invalidate(id)
         return updated
     }
 
@@ -261,6 +278,7 @@ public actor PluginHost {
             entrypoint: plugin.manifest.entrypoint
         )
 
+        let revision = revisions[pluginID]
         let request = JSONRPCRequest(id: 1, method: method, params: params)
         let requestData = try RitaJSON.makeEncoder().encode(request)
         var payloadWithNewline = requestData
@@ -276,10 +294,12 @@ public actor PluginHost {
                 verifyResponse: plugin.manifest.tools.contains { $0.pipelineVerifier == true && method == "tool/" + $0.name },
                 timeoutSeconds: timeoutSeconds
             )
+            guard revisions[pluginID] == revision else { throw CancellationError() }
             consecutiveFailures[pluginID] = 0
             quarantineUntil.removeValue(forKey: pluginID)
             return value
         } catch {
+            guard revisions[pluginID] == revision else { throw CancellationError() }
             let next = (consecutiveFailures[pluginID] ?? 0) + 1
             consecutiveFailures[pluginID] = next
             if next >= Self.maxConsecutiveFailures {
@@ -345,13 +365,32 @@ public actor PluginHost {
         panelID: String,
         projectRoot: String?
     ) async throws -> UIElementDescriptor {
-        let params: JSONValue = .object([
-            "panel_id": .string(panelID),
-            "project_root": projectRoot.map(JSONValue.string) ?? .null
-        ])
-        let result = try await invokeRPC(pluginID: pluginID, method: "ui/renderPanel", params: params)
-        let data = try RitaJSON.makeEncoder().encode(result)
-        return try RitaJSON.makeDecoder().decode(UIElementDescriptor.self, from: data)
+        try Task.checkCancellation()
+        guard let revision = revisions[pluginID] else { throw PluginHostError.pluginNotFound(pluginID) }
+        // An explicit refresh can follow an entrypoint edit with an unchanged manifest.
+        let key = PanelRead(revision: revision, discovery: discoveryGeneration, panel: panelID, root: projectRoot)
+        // Only overlapping renders share work. A later refresh must re-read live data.
+        let task: Task<UIElementDescriptor, Error>
+        if let pending = panelReads[key] {
+            task = pending
+        } else {
+            task = Task {
+                defer { panelReads[key] = nil }
+                guard revisions[pluginID] == revision else { throw CancellationError() }
+                let params: JSONValue = .object([
+                    "panel_id": .string(panelID),
+                    "project_root": projectRoot.map(JSONValue.string) ?? .null
+                ])
+                let result = try await invokeRPC(pluginID: pluginID, method: "ui/renderPanel", params: params)
+                let data = try RitaJSON.makeEncoder().encode(result)
+                return try RitaJSON.makeDecoder().decode(UIElementDescriptor.self, from: data)
+            }
+            panelReads[key] = task
+        }
+        let panel = try await task.value
+        try Task.checkCancellation()
+        guard revisions[pluginID] == revision else { throw CancellationError() }
+        return panel
     }
 
     // MARK: - Subprocess Isolation (Concurrent Pipe Draining — Zero 64KB Deadlock)
