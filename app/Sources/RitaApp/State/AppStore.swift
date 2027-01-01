@@ -256,6 +256,7 @@ private struct ParallelMentionWorkItem: Sendable {
 final class AppStore {
     init(runtimeCore: RitaRuntimeCore? = nil, panelDefaults: UserDefaults = .standard) {
         self.panelDefaults = panelDefaults
+        self.mobileThread = panelDefaults.string(forKey: "rita.mobile.thread")
         self.runtimeCore = runtimeCore
     }
 
@@ -408,10 +409,10 @@ final class AppStore {
     var activeAPIBotID: String?
 
     let phone = DeviceLink()
-    private var phoneStream: UUID?
+    private var phoneStreams: [String: UUID] = [:]
     private var phoneUpdate: Task<Void, Never>?
-    private(set) var mobileThread: String? = UserDefaults.standard.string(forKey: "rita.mobile.thread") {
-        didSet { UserDefaults.standard.set(mobileThread, forKey: "rita.mobile.thread") }
+    private(set) var mobileThread: String? {
+        didSet { panelDefaults.set(mobileThread, forKey: "rita.mobile.thread") }
     }
 
     var messagesByThread: [String: [PrototypeMessage]] = [:] {
@@ -1245,12 +1246,12 @@ final class AppStore {
             }
 
             configurePhone()
-            phone.restore()
+            async let pairing: Void = phone.restoreFromDisk()
             // All non-visual startup work happens after the recent conversation is usable.
             async let controlPlane: Void = startLocalControlPlane(core: core, config: config)
             async let plugins: Void = loadPlugins()
             backgroundProbeTask = Task { [weak self] in await self?.probeEngines() }
-            _ = await (controlPlane, plugins)
+            _ = await (controlPlane, plugins, pairing)
             self.health = try? await core.health()
         } catch {
             hasBootstrapped = false
@@ -1870,6 +1871,12 @@ final class AppStore {
         return try await core.pluginInstaller.checkLocal(path: path)
     }
 
+    func projectRootChanged() async {
+        // Bootstrap already discovers the initially selected project.
+        guard discoveryRequest > 0, pluginRoot != selectedProject?.rootPath || pluginRevision == 0 else { return }
+        await loadPlugins()
+    }
+
     func loadPlugins() async {
         guard let core = runtimeCore else { return }
         let root = selectedProject?.rootPath
@@ -2077,6 +2084,7 @@ final class AppStore {
             let speaker = takeSpeaker(in: threadID, stream: id)
             let tail = speakerChoices.removeValue(forKey: threadID)?.botIDs ?? []
             streams[threadID] = nil
+            phoneStreams[threadID] = nil
             schedulePhoneUpdate(threadID)
             if let speaker, !Task.isCancelled, nextTurns[threadID] == nil,
                activeRelayByThread[threadID]?.status != .waitingUser,
@@ -3010,24 +3018,24 @@ final class AppStore {
     // MARK: - Private Seeding
 
     private func loadWorkspaceData(core: RitaRuntimeCore) async throws {
-        let authoritative = try await core.dumpWorkspaceState()
+        let authoritative = try await core.store.desktopWorkspace()
         self.localRevision = authoritative.revision
         self.activeStateLease = authoritative.activeLease
-        self.botAliases = authoritative.botAliases
-        self.projectModels = authoritative.projectModels
-        self.agentAvatars = authoritative.agentAvatars
-        self.pinnedThreadIDs = Set(authoritative.pinnedThreadIDs)
-        self.collapsedProjectIDs = Set(authoritative.collapsedProjectIDs)
-        self.threadParticipants = authoritative.threadParticipants
+        self.botAliases = authoritative.payload.botAliases
+        self.projectModels = authoritative.payload.projectModels
+        self.agentAvatars = authoritative.payload.agentAvatars
+        self.pinnedThreadIDs = Set(authoritative.payload.pinnedThreadIDs)
+        self.collapsedProjectIDs = Set(authoritative.payload.collapsedProjectIDs)
+        self.threadParticipants = authoritative.payload.threadParticipants
 
-        let loadedProjects = try await core.listProjects()
+        let loadedProjects = authoritative.projects
         self.projects = loadedProjects
         self.selectedProjectID = loadedProjects.first?.id
 
-        let loadedThreads = try await core.listThreads()
+        let loadedThreads = authoritative.threads
         self.threads = loadedThreads
-        self.apiBots = try await core.listAPIBots()
-        self.engines = try await core.listEngines()
+        self.apiBots = authoritative.bots
+        self.engines = authoritative.engines
         if let firstProjectThread = loadedThreads.first(where: { !isDirectBotThread($0) }) {
             self.selectedThreadID = firstProjectThread.id
             self.sidebarSelection = .thread(firstProjectThread.id)
@@ -3507,7 +3515,7 @@ final class AppStore {
 
 extension AppStore {
     func bindPhone() -> Pairing? {
-        guard !phone.paired, !phone.pairing, let selectedThreadID else { return nil }
+        guard !phone.paired, !phone.pairing else { return nil }
         let key = Pairing()
         configurePhone()
         mobileThread = selectedThreadID
@@ -3518,7 +3526,6 @@ extension AppStore {
     func shareCurrentThread() async {
         guard phone.paired, let selectedThreadID else { return }
         mobileThread = selectedThreadID
-        phoneStream = nil
         phone.suspend()
         phone.restore()
     }
@@ -3526,7 +3533,7 @@ extension AppStore {
     private func configurePhone() {
         phone.onUnpair = { [weak self] in
             self?.mobileThread = nil
-            self?.phoneStream = nil
+            self?.phoneStreams.removeAll()
         }
         phone.handler = { [weak self] command in
             await self?.receiveMobile(command)
@@ -3553,14 +3560,56 @@ extension AppStore {
         return registeredInspectorPanels.filter { $0.pluginID != nil && $0.renderMode == .declarative }
     }
 
+    var phoneProjects: [PhoneProject] {
+        let grouped = Dictionary(grouping: threads, by: \.projectID)
+        return projects.map { project in
+            PhoneProject(id: project.id, title: project.name, chats: (grouped[project.id] ?? []).map {
+                PhonePanel(id: $0.id, title: String($0.title.prefix(100)))
+            })
+        }
+    }
+
+    func selectPhoneChat(_ command: MobilePacket) async -> Bool {
+        guard let core = runtimeCore, command.threadID == mobileThread,
+              projects.contains(where: { $0.id == command.engine }) else { return false }
+        let id: String
+        if command.action == "create" {
+            let request = CreateThreadRequest(projectID: command.engine, title: L10n.t("composer.new_session"),
+                                              engineID: nil, apiBotID: nil)
+            guard let created = try? await core.createThread(request, members: EngineID.allCases) else { return false }
+            id = created.id
+            threadParticipants[id] = EngineID.allCases.map(\.rawValue).sorted()
+            if !threads.contains(where: { $0.id == id }) { threads.insert(created, at: 0) }
+            messagesByThread[id] = []
+        } else {
+            id = command.prompt
+            guard command.action == "select", threads.contains(where: { $0.id == id && $0.projectID == command.engine }) else { return false }
+            if streams[id] == nil { await reloadThreadMessages(threadID: id) }
+        }
+        guard mobileThread == command.threadID, messagesByThread[id] != nil,
+              threads.contains(where: { $0.id == id && $0.projectID == command.engine }) else { return false }
+        mobileThread = id
+        return true
+    }
+
     private func receiveMobile(_ command: MobilePacket) async {
         guard let core = runtimeCore else { return }
+        if command.action == "browse" { await pushPhone(browse: true); return }
+        if command.action == "select" || command.action == "create" {
+            let success = await selectPhoneChat(command)
+            await pushPhone(error: !success)
+            return
+        }
         guard let id = mobileThread else { await pushPhone(); return }
+        guard command.action == "sync" || command.action == "refresh" || command.threadID == id else {
+            await pushPhone(error: true)
+            return
+        }
         switch command.action {
         case "sync", "refresh":
             if streams[id] == nil { await reloadThreadMessages(threadID: id) }
         case "stop":
-            if let owner = phoneStream, streams[id]?.id == owner { streams[id]?.task.cancel() }
+            if let owner = phoneStreams[id], streams[id]?.id == owner { streams[id]?.task.cancel() }
         case "panel":
             guard let panel = mobilePanels(id).first(where: { $0.id == command.engine }),
                   let plugin = panel.pluginID,
@@ -3587,16 +3636,18 @@ extension AppStore {
             preparingTurns.remove(id)
             guard mobileThread == id else { return }
             guard sent else { await pushPhone(error: true); return }
-            phoneStream = streams[id]?.id
+            phoneStreams[id] = streams[id]?.id
         default: return
         }
         await pushPhone()
     }
 
-    private func pushPhone(error: Bool = false, detail: String = "") async {
+    private func pushPhone(error: Bool = false, detail: String = "", browse: Bool = false) async {
         guard phone.connected else { return }
+        let catalog = browse ? phoneProjects : nil
         guard let id = mobileThread, let thread = threads.first(where: { $0.id == id }) else {
-            await phone.publish(MobilePacket(action: "state", title: L10n.pick("请在 Mac 选择会话", "Choose a chat on Mac")))
+            await phone.publish(MobilePacket(action: "state", threadID: mobileThread, projects: catalog,
+                                             title: L10n.pick("选择会话", "Choose a chat"), error: error))
             return
         }
         let lines = (messagesByThread[id] ?? []).suffix(32).compactMap { message -> MobileLine? in
@@ -3607,9 +3658,9 @@ extension AppStore {
             return MobileLine(id: message.id, author: message.authorName, text: preview, mine: message.role == .user)
         }
         let panels = mobilePanels(id).map { PhonePanel(id: $0.id, title: $0.title) }
-        await phone.publish(MobilePacket(action: "state", title: thread.title, agents: phoneAgents(id).map(\.displayName),
+        await phone.publish(MobilePacket(action: "state", threadID: id, projects: catalog, title: thread.title, agents: phoneAgents(id).map(\.displayName),
                                          lines: lines, panels: panels, detail: detail, busy: mobileBusy(id),
-                                         canStop: phoneStream != nil && streams[id]?.id == phoneStream, error: error))
+                                         canStop: phoneStreams[id] != nil && streams[id]?.id == phoneStreams[id], error: error))
     }
 
     private func schedulePhoneUpdate(_ id: String) {
@@ -3617,6 +3668,7 @@ extension AppStore {
         phoneUpdate = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(180))
             self?.phoneUpdate = nil
+            guard self?.phone.processingRequest == false else { return }
             await self?.pushPhone()
         }
     }

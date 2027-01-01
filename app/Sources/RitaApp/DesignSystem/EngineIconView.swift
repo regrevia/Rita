@@ -2,62 +2,37 @@ import SwiftUI
 import AppKit
 import RitaProtocol
 
-/// Resolves and caches authentic macOS `.app` icons from `/Applications` and `~/Applications`
-/// rendered at an exact Retina size so native `NSMenu`, Liquid Glass capsules, sidebar rows,
-/// and popovers display crisp, authentic brand trademarks at uniform proportions.
-@MainActor
-final class EngineAppIconStore {
-    static let shared = EngineAppIconStore()
-    private var appIconCache: [EngineID: NSImage] = [:]
-    private var resolvedEngines: Set<EngineID> = []
-    private var sizedCache: [String: NSImage] = [:]
+import ImageIO
 
-    private init() {}
+// LaunchServices can block for minutes resolving an installed app. Read
+// bundled artwork directly off the UI thread and share it across all sizes.
+private actor EngineArtwork {
+    static let shared = EngineArtwork()
+    private var catalog: [URL]?
+    private var resolved: Set<EngineID> = []
+    private var icons: [EngineID: CGImage] = [:]
+    private let avatars = NSCache<NSString, CGImage>()
 
-    func sizedIcon(for engine: EngineID?, size: CGFloat) -> NSImage {
-        let key = "\(engine?.rawValue ?? "api")_\(Int(size.rounded()))"
-        if let cached = sizedCache[key] {
-            return cached
+    func image(engine: EngineID?, path: String?) -> CGImage? {
+        if let path {
+            let url = URL(fileURLWithPath: path)
+            let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            let key = "\(path):\(modified?.timeIntervalSince1970 ?? 0)" as NSString
+            if let cached = avatars.object(forKey: key) { return cached }
+            let image = thumbnail(url)
+            avatars.countLimit = 64
+            if let image { avatars.setObject(image, forKey: key) }
+            return image
         }
-
-        if let engine, let rawAppIcon = resolveAppIcon(for: engine) {
-            let resized = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
-                rawAppIcon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
-                return true
+        guard let engine else { return nil }
+        guard resolved.insert(engine).inserted else { return icons[engine] }
+        if catalog == nil {
+            catalog = ["/Applications", NSHomeDirectory() + "/Applications"].flatMap { dir in
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+                return names.filter { $0.hasSuffix(".app") && !$0.localizedCaseInsensitiveContains("backup") }
+                    .sorted(by: >).map { URL(fileURLWithPath: dir + "/" + $0, isDirectory: true) }
             }
-            resized.isTemplate = false
-            sizedCache[key] = resized
-            return resized
         }
-
-        // Crisp fallback for custom API Bots or uninstalled engines
-        let symbolName: String
-        switch engine {
-        case nil: symbolName = "sparkles"
-        case .codex: symbolName = "bubble.left.and.text.bubble.right"
-        case .claude: symbolName = "sun.max"
-        case .antigravity: symbolName = "a.circle"
-        case .dsh: symbolName = "cpu"
-        case .workbuddy: symbolName = "person.2"
-        }
-        let fallback = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
-            ?? NSImage(size: NSSize(width: size, height: size))
-        fallback.size = NSSize(width: size, height: size)
-        sizedCache[key] = fallback
-        return fallback
-    }
-
-    private func resolveAppIcon(for engine: EngineID) -> NSImage? {
-        if resolvedEngines.contains(engine) {
-            return appIconCache[engine]
-        }
-        resolvedEngines.insert(engine)
-
-        let searchDirs = [
-            "/Applications",
-            (NSHomeDirectory() as NSString).appendingPathComponent("Applications")
-        ]
-
         let prefixes: [String]
         switch engine {
         case .codex:
@@ -72,22 +47,31 @@ final class EngineAppIconStore {
             prefixes = ["WorkBuddy"]
         }
 
-        let fm = FileManager.default
+
         for prefix in prefixes {
-            for dir in searchDirs {
-                guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-                let matches = entries
-                    .filter { $0.hasSuffix(".app") && $0.range(of: prefix, options: [.anchored, .caseInsensitive]) != nil }
-                    .sorted(by: >)
-                if let match = matches.first {
-                    let fullPath = (dir as NSString).appendingPathComponent(match)
-                    let icon = NSWorkspace.shared.icon(forFile: fullPath)
-                    appIconCache[engine] = icon
-                    return icon
+            for app in catalog ?? [] where app.lastPathComponent.lowercased().hasPrefix(prefix.lowercased()) {
+                let contents = app.appendingPathComponent("Contents", isDirectory: true)
+                guard let data = try? Data(contentsOf: contents.appendingPathComponent("Info.plist")),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                      let name = plist["CFBundleIconFile"] as? String, !name.isEmpty, !name.contains("/") else { continue }
+                let file = name.hasSuffix(".icns") ? name : name + ".icns"
+                if let image = thumbnail(contents.appendingPathComponent("Resources/" + file)) {
+                    icons[engine] = image
+                    return image
                 }
             }
         }
         return nil
+    }
+
+    private func thumbnail(_ url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 192,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
     }
 }
 
@@ -107,40 +91,47 @@ struct EngineIconView: View {
         (size * scale).rounded()
     }
 
+    @State private var artwork: CGImage?
+
+    private var fallback: String {
+        switch engine {
+        case nil: "sparkles"
+        case .codex: "bubble.left.and.text.bubble.right"
+        case .claude: "sun.max"
+        case .antigravity: "a.circle"
+        case .dsh: "cpu"
+        case .workbuddy: "person.2"
+        }
+    }
+
     var body: some View {
+        let avatar = customAvatar ?? ""
+        let path = avatar.hasPrefix("file://") ? URL(string: avatar)?.path : (avatar.hasPrefix("/") ? avatar : nil)
         Group {
-            if let customAvatar, !customAvatar.isEmpty {
-                if customAvatar.hasPrefix("file://") || customAvatar.hasPrefix("/") {
-                    let path = customAvatar.hasPrefix("file://")
-                        ? (URL(string: customAvatar)?.path ?? customAvatar)
-                        : customAvatar
-                    if let img = NSImage(contentsOfFile: path) {
-                        Image(nsImage: img)
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: effectiveSize, height: effectiveSize)
-                            .clipShape(RoundedRectangle(cornerRadius: effectiveSize * 0.24, style: .continuous))
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: effectiveSize * 0.82, weight: .medium))
-                            .foregroundStyle(.primary)
-                    }
-                } else {
-                    Image(systemName: customAvatar)
-                        .font(.system(size: effectiveSize * 0.82, weight: .medium))
-                        .foregroundStyle(RitaPalette.slateIndigo)
-                }
-            } else {
-                Image(nsImage: EngineAppIconStore.shared.sizedIcon(for: engine, size: effectiveSize))
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
+            if !avatar.isEmpty && path == nil {
+                Image(systemName: avatar)
+                    .font(.system(size: effectiveSize * 0.82, weight: .medium))
+                    .foregroundStyle(RitaPalette.slateIndigo)
+            } else if let artwork {
+                Image(decorative: artwork, scale: 2)
+                    .resizable().interpolation(.high)
+                    .aspectRatio(contentMode: path == nil ? .fit : .fill)
                     .frame(width: effectiveSize, height: effectiveSize)
+                    .clipShape(RoundedRectangle(cornerRadius: path == nil ? 0 : effectiveSize * 0.24, style: .continuous))
+            } else {
+                Image(systemName: fallback)
+                    .font(.system(size: effectiveSize * 0.82, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(width: effectiveSize, height: effectiveSize)
         .accessibilityHidden(true)
+        .task(id: avatar.isEmpty ? engine?.rawValue : avatar) {
+            artwork = nil
+            guard path != nil || avatar.isEmpty, !Task.isCancelled else { return }
+            let result = await EngineArtwork.shared.image(engine: engine, path: path)
+            if !Task.isCancelled { artwork = result }
+        }
     }
 }
 

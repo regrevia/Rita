@@ -15,10 +15,18 @@ struct PhonePanel: Codable, Equatable, Identifiable {
     let title: String
 }
 
+struct PhoneProject: Codable, Equatable, Identifiable {
+    let id: String
+    let title: String
+    let chats: [PhonePanel]
+}
+
 struct MobilePacket: Codable, Equatable {
     var action: String
     var revision: Int? = nil
     var ticket = UUID().uuidString
+    var threadID: String?
+    var projects: [PhoneProject]?
     var title = ""
     var agents: [String] = []
     var lines: [MobileLine] = []
@@ -99,6 +107,15 @@ final class DeviceLink {
     private var revision = 0
     private var pendingKey: Pairing?
     private var sentTicket: String?
+    private var responding = false
+
+    func restoreFromDisk() async {
+        guard key == nil else { return }
+        let saved = await Task.detached(priority: .utility) { Pairing.load() }.value
+        guard key == nil, let saved else { return }
+        key = saved
+        restore()
+    }
 
     func restore() {
         if key == nil { key = Pairing.load() }
@@ -174,6 +191,7 @@ final class DeviceLink {
         revision = 0
         pendingKey = nil
         sentTicket = nil
+        responding = false
     }
 
     private func connect() {
@@ -245,9 +263,12 @@ final class DeviceLink {
                                 connected = true
                                 await handler?(packet)
                             } else if connected, !ticket.isEmpty, packet.ticket == ticket,
-                                      ["send", "stop", "refresh", "panel"].contains(packet.action) {
+                                      ["send", "stop", "refresh", "panel", "select", "create", "browse"].contains(packet.action) {
                                 ticket = ""
+                                responding = true
                                 await handler?(packet)
+                                guard socket === ws else { return }
+                                responding = false
                             }
                             delay = 1
                         default: break
@@ -269,6 +290,8 @@ final class DeviceLink {
         try await socket.send(.data(key.seal(packet, from: side)))
     }
 
+    var processingRequest: Bool { responding }
+
     func publish(_ snapshot: MobilePacket) async {
         guard connected, side == "mac" else { return }
         var packet = snapshot
@@ -286,7 +309,7 @@ final class DeviceLink {
         available = false
         sentTicket = state.ticket
         let current = socket
-        do { try await send(MobilePacket(action: action, ticket: state.ticket, prompt: text, engine: engine)) }
+        do { try await send(MobilePacket(action: action, ticket: state.ticket, threadID: state.threadID, prompt: text, engine: engine)) }
         catch { current?.cancel(); problem = true }
     }
 }

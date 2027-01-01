@@ -6,6 +6,36 @@ import XCTest
 
 @MainActor
 final class AppStoreCancellationTests: XCTestCase {
+    func testMobileSwitchValidatesProjectAndPreservesDesktopSelection() async throws {
+        let f = try await makeStore()
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(runtimeCore: f.core, panelDefaults: defaults)
+        let second = try await f.core.createProject(CreateProjectRequest(name: "Two", rootPath: f.root.appendingPathComponent("two").path))
+        store.projects = f.store.projects + [second]
+        store.threads = [f.thread]
+        store.selectedThreadID = f.thread.id
+        store.composerText = "Mac draft"
+        let create = MobilePacket(action: "create", engine: second.id)
+        let created = await store.selectPhoneChat(create)
+        XCTAssertTrue(created)
+        let id = try XCTUnwrap(store.mobileThread)
+        XCTAssertEqual(store.phoneProjects.last?.chats.map(\.id), [id])
+        let duplicate = await store.selectPhoneChat(create)
+        XCTAssertFalse(duplicate)
+        let invalid = await store.selectPhoneChat(MobilePacket(action: "select", threadID: id, prompt: f.thread.id, engine: second.id))
+        XCTAssertFalse(invalid)
+        XCTAssertEqual(store.mobileThread, id)
+        _ = try await f.core.insertMessage(MessageRecord(threadID: f.thread.id, role: .user, content: "correct history"))
+        let selected = await store.selectPhoneChat(MobilePacket(action: "select", threadID: id, prompt: f.thread.id, engine: f.thread.projectID))
+        XCTAssertTrue(selected)
+        XCTAssertEqual(store.messagesByThread[f.thread.id]?.last?.content, "correct history")
+        XCTAssertEqual(store.selectedThreadID, f.thread.id)
+        XCTAssertEqual(store.composerText, "Mac draft")
+        XCTAssertEqual(AppStore(runtimeCore: f.core, panelDefaults: defaults).mobileThread, f.thread.id)
+    }
+
     func testPhonePairingIsDirectionalAndDoesNotReplaceAnOpenInvitation() throws {
         let key = Pairing()
         let scanned = try XCTUnwrap(Pairing(code: key.code))

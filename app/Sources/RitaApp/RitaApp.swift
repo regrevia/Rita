@@ -34,7 +34,7 @@ struct RitaDesktopApp: App {
                     store.phone.restore()
                 }
                 .onChange(of: store.selectedProject?.rootPath) { _, _ in
-                    Task { await store.loadPlugins() }
+                    Task { await store.projectRootChanged() }
                 }
                 .onAppear {
                     installZoomScrollMonitor()

@@ -8,6 +8,50 @@ import RitaRuntime
 
 @MainActor
 final class ConversationInteractionTests: XCTestCase {
+    func testLiveDesktopSend() async throws {
+        guard ProcessInfo.processInfo.environment["RITA_LIVE_SMOKE"] == "1" else { throw XCTSkip("Live CLI smoke is opt-in") }
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                   socketPath: nil, tcpAddress: nil, authToken: "offline")
+        let core = try RitaRuntimeCore(config: config)
+        let project = try await core.createProject(CreateProjectRequest(name: "Smoke", rootPath: root.path))
+        let store = AppStore(runtimeCore: core)
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.engines = try await core.probeEngines()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 680),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(\.accessibilityEnabled, true))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        for engine in [EngineID.dsh, .antigravity, .codex, .workbuddy, .claude] {
+            let bot = try XCTUnwrap(store.bots.first { $0.engineID == engine && $0.isOnline })
+            await store.createDirectThread(for: bot, workingDirectory: root.path)
+            let id = try XCTUnwrap(store.selectedThreadID)
+            for _ in 0..<(engine == .antigravity ? 2 : 1) {
+                let start = Date()
+                let count = store.currentMessages.count
+                store.composerText = "Reply exactly RITA_OK. No tools, no files."
+                try await press(L10n.pick("发送", "Send"))
+                for _ in 0..<1450 {
+                    try await Task.sleep(for: .milliseconds(100))
+                    if store.currentMessages.count > count && !store.isSending && !store.isStreaming { break }
+                }
+                let runs = try await core.listRuns(threadID: id)
+                XCTAssertEqual(runs.last?.targetID, engine.rawValue)
+                XCTAssertEqual(runs.last?.status, .completed, engine.rawValue)
+                let messages = try await core.store.listMessages(threadID: id)
+                XCTAssertTrue(messages.last?.role == .assistant && messages.last?.content.contains("RITA_OK") == true, engine.rawValue)
+                print("SMOKE", engine.rawValue, runs.last?.status.rawValue ?? "none", Date().timeIntervalSince(start))
+            }
+        }
+    }
+
     func testAutomaticRoutingAndDismissibleFallback() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

@@ -1721,6 +1721,17 @@ public actor SQLiteStore {
         return map
     }
 
+    // Read native records once. The control-plane dump builds summaries and
+    // plugin metadata which the desktop would discard and then query again.
+    public func desktopWorkspace() throws -> (
+        revision: Int64, activeLease: WorkspaceStateLease?, payload: WorkspaceStatePayload,
+        projects: [ProjectRecord], threads: [ThreadRecord], bots: [APIBotRecord], engines: [EngineRecord]
+    ) {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        let row = try readOrSeedWorkspaceRow(db)
+        return try (row.revision, row.lease, row.payload, listProjects(), listThreads(), listAPIBots(), listEngines())
+    }
+
     public func dumpWorkspaceState() throws -> RitaWorkspaceState {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let row = try readOrSeedWorkspaceRow(db)

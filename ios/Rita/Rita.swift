@@ -21,6 +21,11 @@ struct RitaMobile: App {
 struct Chat: View {
     let link: DeviceLink
     @State private var scan = false
+    @State private var browser = false
+    @State private var projects: [PhoneProject]?
+    @State private var drafts: [String: String] = [:]
+    @State private var draftID: String?
+    @State private var picking = false
     @State private var alert = false
     @State private var demo = false
     @State private var forget = false
@@ -42,8 +47,10 @@ struct Chat: View {
                     transcript([MobileLine(id: "a", author: "", text: "把上线前的检查整理成三步。", mine: true),
                                 MobileLine(id: "b", author: "Rita", text: "1. 在隔离工作区验证变更。\n2. 运行测试并复核结果。\n3. 确认版本和回滚方式。", mine: false)])
                 } else if let state = link.state {
-                    transcript(state.lines)
-                        .safeAreaInset(edge: .bottom) { composer(state) }
+                    transcript(state.lines).id(state.threadID)
+                        .safeAreaInset(edge: .bottom) {
+                            if state.threadID != nil { composer(state) }
+                        }
                 } else if link.pairing {
                     ProgressView("正在配对")
                     Button("取消") { link.cancelPairing() }
@@ -69,6 +76,16 @@ struct Chat: View {
             .navigationTitle(demo ? "示例会话" : link.state?.title ?? "Rita")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !demo && link.state != nil {
+                        Button("项目与会话", systemImage: "sidebar.left") {
+                            projects = nil
+                            browser = true
+                            Task { await link.request("browse") }
+                        }.disabled(!link.available)
+                    }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
                 if demo {
                     Button("完成") { demo = false }
                 } else if link.paired {
@@ -89,13 +106,56 @@ struct Chat: View {
                     } label: { Image(systemName:"ellipsis") }
                 }
             }
+            }
+            .sheet(isPresented: $browser) {
+                NavigationStack {
+                    Group {
+                        if let projects {
+                            List {
+                                ForEach(projects) { project in
+                                    Section(project.title) {
+                                        Button("新建会话", systemImage: "square.and.pencil") {
+                                            choose(project.id, nil)
+                                        }
+                                        ForEach(project.chats) { chat in
+                                            Button { choose(project.id, chat.id) } label: {
+                                                HStack {
+                                                    Text(chat.title).foregroundStyle(.primary).lineLimit(2)
+                                                    Spacer()
+                                                    if chat.id == link.state?.threadID { Image(systemName: "checkmark") }
+                                                }.contentShape(Rectangle())
+                                            }
+                                        }
+                                    }
+                                }
+                            }.disabled(picking || !link.available)
+                            .overlay { if projects.isEmpty { ContentUnavailableView("暂无项目", systemImage: "folder") } }
+                        } else { ProgressView() }
+                    }
+                    .navigationTitle("项目与会话")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("关闭") { browser = false } }
+                }
+            }
             .confirmationDialog("解除与 Mac 的配对？", isPresented:$forget) {
                 Button("解除配对",role:.destructive) { Task { await link.unpair() } }
             }
             .onChange(of: link.paired) { _, paired in
-                if !paired { draft = ""; selected = ""; detail = "" }
+                if !paired { draft = ""; drafts = [:]; draftID = nil; projects = nil; selected = ""; detail = "" }
             }
             .onChange(of: link.state?.revision) { _, _ in
+                if let state = link.state {
+                    if draftID != state.threadID {
+                        if let draftID { drafts[draftID] = draft }
+                        draftID = state.threadID
+                        draft = draftID.flatMap { drafts.removeValue(forKey: $0) } ?? ""
+                        pendingDraft = nil
+                        selected = ""
+                        detail = ""
+                    }
+                    if let list = state.projects { projects = list }
+                    if picking && link.available { picking = false; browser = false }
+                } else { picking = false; browser = false }
                 if let pendingDraft, link.available, let state = link.state {
                     if !state.error && draft == pendingDraft { draft = "" }
                     self.pendingDraft = nil
@@ -120,6 +180,12 @@ struct Chat: View {
             .alert("相机不可用",isPresented:$alert) { Button("好") {} }
             .alert("请求未完成，请检查 Mac 上的 Rita",isPresented:Binding(get:{link.problem},set:{_ in link.problem = false})) { Button("好") {} }
         }
+    }
+
+    private func choose(_ project: String, _ thread: String?) {
+        guard !picking, link.available else { return }
+        picking = true
+        Task { await link.request(thread == nil ? "create" : "select", engine: project, text: thread ?? "") }
     }
 
     func openScanner() {

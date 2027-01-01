@@ -33,8 +33,6 @@ struct PhonePairingView: View {
                 }
             } else if !store.phone.pairing && code != nil {
                 Text(L10n.pick("二维码已过期，请重新打开", "Reopen to refresh the code"))
-            } else if store.selectedThread == nil {
-                Text(L10n.pick("请先打开会话", "Open a conversation first"))
             }
         }
         .padding(18).frame(width: 280)
