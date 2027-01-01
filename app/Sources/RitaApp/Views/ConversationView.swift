@@ -1731,6 +1731,11 @@ private struct MessageRowView: View, Equatable {
                         ProgressView().controlSize(.mini)
                     }
                     ReplyClock(phase: phase, started: message.timestamp)
+                } else if message.engineID == .workbuddy, let cost = message.workBuddyCredits, !copied {
+                    let amount = cost.formatted(.number.precision(.fractionLength(0...6)))
+                    Text(L10n.pick("消耗 \(amount) 积分", "Used \(amount) credits"))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 } else if copied || message.latencyText != nil || isLatest || isHovered {
                     Text(copied ? L10n.pick("已复制", "Copied") : message.latencyText.map {
                         L10n.pick("用时 \($0)", "Took \($0)")

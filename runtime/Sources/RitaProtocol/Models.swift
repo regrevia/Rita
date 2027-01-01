@@ -431,6 +431,7 @@ public struct MessageRecord: Codable, Sendable, Identifiable, Equatable {
     public let replyToID: String?
     public let authorKey: String?
     // Local diagnostics and file references stay out of the wire format.
+    public private(set) var workBuddyCredits: Double? = nil
     public private(set) var runError: String? = nil
     public private(set) var attachmentPaths: [String] = []
     public let runID: String?
@@ -446,6 +447,7 @@ public struct MessageRecord: Codable, Sendable, Identifiable, Equatable {
         authorKey: String? = nil,
         attachmentPaths: [String] = [],
         runError: String? = nil,
+        workBuddyCredits: Double? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -456,6 +458,7 @@ public struct MessageRecord: Codable, Sendable, Identifiable, Equatable {
         self.authorKey = authorKey
         self.attachmentPaths = attachmentPaths
         self.runError = runError
+        self.workBuddyCredits = workBuddyCredits
         self.runID = runID
         self.createdAt = createdAt
     }

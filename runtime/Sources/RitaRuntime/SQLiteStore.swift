@@ -296,6 +296,7 @@ public actor SQLiteStore {
         // Idempotent column migrations for existing databases
         for alterSQL in [
             "ALTER TABLE threads ADD COLUMN session_bindings_json TEXT NOT NULL DEFAULT '{}';",
+            "ALTER TABLE messages ADD COLUMN workbuddy_credits REAL;",
             "ALTER TABLE runs ADD COLUMN owner_pid INTEGER;",
             "ALTER TABLE threads ADD COLUMN bot_id TEXT;",
             "ALTER TABLE workspace_state ADD COLUMN lease_holder TEXT;",
@@ -1062,8 +1063,8 @@ public actor SQLiteStore {
             }
         }
         let sql = """
-        INSERT INTO messages (id, thread_id, role, content, reply_to_id, run_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?);
+        INSERT INTO messages (id, thread_id, role, content, reply_to_id, run_id, created_at, workbuddy_credits)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -1077,6 +1078,7 @@ public actor SQLiteStore {
         bindOptionalText(stmt, 5, message.replyToID)
         bindOptionalText(stmt, 6, message.runID)
         bindText(stmt, 7, formatDate(message.createdAt))
+        if let credits = message.workBuddyCredits { sqlite3_bind_double(stmt, 8, credits) }
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw SQLiteStoreError.stepFailed(lastError(db))
         }
@@ -1233,7 +1235,7 @@ public actor SQLiteStore {
            CASE r.target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || r.target_id,
            CASE WHEN m.role = 'user' THEN (SELECT json_group_array(file_path) FROM
                (SELECT file_path FROM attachments WHERE message_id = m.id ORDER BY rowid)) END,
-           CASE WHEN r.status = 'failed' THEN r.error_message END
+           CASE WHEN r.status = 'failed' THEN r.error_message END, m.workbuddy_credits
     FROM messages m LEFT JOIN runs r ON r.id = m.run_id AND r.thread_id = m.thread_id AND m.role = 'assistant'
     """
 
@@ -1295,6 +1297,7 @@ public actor SQLiteStore {
                 authorKey: columnText(stmt, 7),
                 attachmentPaths: columnText(stmt, 8).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                 runError: columnText(stmt, 9),
+                workBuddyCredits: sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 10),
                 createdAt: parseDate(createdAt)
             ))
         }
@@ -1341,6 +1344,7 @@ public actor SQLiteStore {
                 authorKey: columnText(stmt, 7),
                 attachmentPaths: columnText(stmt, 8).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                 runError: columnText(stmt, 9),
+                workBuddyCredits: sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 10),
                 createdAt: parseDate(createdAt)
             ))
         }

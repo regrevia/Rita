@@ -469,26 +469,17 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.inspectorTab, .files)
     }
 
-    func testWorkBuddyCreditsOpenOfficialUsage() async throws {
-        _ = NSApplication.shared
-        let store = AppStore()
-        store.engines = EngineID.allCases.map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 320),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { window.close() }
-        let opened = expectation(description: "Official WorkBuddy usage page")
-        window.contentView = NSHostingView(rootView: QuotaPopoverView(store: store)
-            .environment(\.accessibilityEnabled, true)
-            .environment(\.openURL, OpenURLAction { url in
-                XCTAssertEqual(url.absoluteString, "https://www.workbuddy.cn/profile/plans-usage")
-                opened.fulfill()
-                return .handled
-            }))
-        window.makeKeyAndOrderFront(nil)
-        try await press(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
-        try await press(L10n.pick("浏览器打开", "Open in browser"))
-        await fulfillment(of: [opened], timeout: 1)
+    func testWorkBuddyOnlyReportsKnownTurnCost() {
+        func events(_ engine: EngineID, _ scope: String, _ status: String, _ amount: String) -> [CLIStreamEvent] {
+            let line = #"{"type":"result","_meta":{"codebuddy.ai/turnUsage":{"scope":"\#(scope)","total":{"creditStatus":"\#(status)","credits":\#(amount)}}}}"#
+            return CLIRunner.extractStreamEvents(engine: engine, line: line, alreadyEmittedText: true)
+        }
+        XCTAssertEqual(events(.workbuddy, "turn", "known", "0"), [.workBuddyCredits(0)])
+        XCTAssertEqual(events(.workbuddy, "turn", "known", "1.5"), [.workBuddyCredits(1.5)])
+        XCTAssertTrue(events(.workbuddy, "turn", "unknown", "0").isEmpty)
+        XCTAssertTrue(events(.workbuddy, "session", "known", "3").isEmpty)
+        XCTAssertTrue(events(.claude, "turn", "known", "3").isEmpty)
+        XCTAssertTrue(events(.workbuddy, "turn", "known", "true").isEmpty)
     }
 
     func testReplyAndSingleFileInspector() async throws {
@@ -612,7 +603,7 @@ final class ConversationInteractionTests: XCTestCase {
             printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Codex build\n[DONE]"}}';;
           codebuddy)
             echo "$*" >> "$0.args"
-            printf '%s\n' '{"type":"result","result":"WorkBuddy build\n[DONE]"}';;
+            printf '%s\n' '{"type":"result","result":"WorkBuddy build\n[DONE]","_meta":{"codebuddy.ai/turnUsage":{"scope":"turn","total":{"creditStatus":"known","credits":1.25}}}}';;
         esac
         """#
         for (engine, name) in tools {
@@ -656,6 +647,10 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.currentThreadRelay?.status, .done)
         let runs = try await core.store.listRuns(threadID: thread.id)
         XCTAssertEqual(runs.count, 10)
+        let saved = try await core.store.listMessages(threadID: thread.id)
+        XCTAssertEqual(saved.compactMap(\.workBuddyCredits), [1.25, 1.25])
+        XCTAssertEqual(store.currentMessages.compactMap(\.workBuddyCredits), [1.25, 1.25])
+        XCTAssertTrue(saved.allSatisfy { $0.workBuddyCredits == nil || $0.authorKey == "engine:workbuddy" })
         for step in stride(from: 0, to: 6, by: 2) where runs.count == 10 {
             let left = runs[step], right = runs[step + 1]
             XCTAssertLessThan(max(left.startedAt, right.startedAt), min(try XCTUnwrap(left.finishedAt), try XCTUnwrap(right.finishedAt)))

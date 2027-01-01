@@ -260,7 +260,7 @@ struct RitaCLIMain {
                         fflush(stdout)
                     case .error(let msg):
                         throw CLIError(msg)
-                    case .phase, .plan, .activity: break
+                    case .phase, .plan, .activity, .workBuddyCredits: break
                     case .sessionID(let sid):
                         capturedSessionID = sid
                     }

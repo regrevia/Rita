@@ -8,6 +8,7 @@ public enum AgentPhase: Sendable, Equatable {
 }
 
 public enum CLIStreamEvent: Sendable, Equatable {
+    case workBuddyCredits(Double)
     case phase(AgentPhase)
     case plan([AgentStep])
     case activity(ToolActivity)
@@ -313,6 +314,7 @@ public struct CLIRunner: Sendable {
                 var emittedText = false
                 var pendingParagraph = false
                 var trailingBreaks = 0
+                var workBuddyCredits: Double?
                 var observedActivity = false
                 var capturedSessionID: String?
                 var finished = false
@@ -335,6 +337,8 @@ public struct CLIRunner: Sendable {
                 )
                 for ev in events {
                     switch ev {
+                    case .workBuddyCredits(let amount):
+                        state.workBuddyCredits = amount
                     case .plan, .activity:
                         state.lastProgress = .now
                         output.yield(ev)
@@ -472,6 +476,7 @@ public struct CLIRunner: Sendable {
                     state.structuredErrors.append("Antigravity 后台调用未获工具授权，请检查 agy 的工具权限。")
                 }
                 let structuredErrs = state.structuredErrors
+                let credits = state.workBuddyCredits
                 let pendingSession = state.emittedText ? nil : state.capturedSessionID
                 let beforeWork = !state.emittedText && !state.bufferedText && !state.observedActivity
                 let alreadyFinished = state.finished
@@ -486,6 +491,7 @@ public struct CLIRunner: Sendable {
                 )
 
                 if proc.terminationStatus == 0 && structuredErrs.isEmpty {
+                    if let credits { output.yield(.workBuddyCredits(credits)) }
                     if let pendingSession { output.yield(.sessionID(pendingSession)) }
                     continuation.finish()
                 } else {
@@ -861,6 +867,16 @@ public struct CLIRunner: Sendable {
                     events.append(.text(text))
                 } else if type == "result" {
                     let isError = (obj["is_error"] as? Bool) ?? false
+                    if engine == .workbuddy, !isError,
+                       let meta = obj["_meta"] as? [String: Any],
+                       let usage = meta["codebuddy.ai/turnUsage"] as? [String: Any],
+                       usage["scope"] as? String == "turn",
+                       let total = usage["total"] as? [String: Any],
+                       total["creditStatus"] as? String == "known",
+                       let value = total["credits"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                       value.doubleValue.isFinite, value.doubleValue >= 0 {
+                        events.append(.workBuddyCredits(value.doubleValue))
+                    }
                     if isError, let result = obj["result"] as? String, !result.isEmpty {
                         events.append(.error(result))
                     } else if !alreadyEmittedText, let result = obj["result"] as? String {

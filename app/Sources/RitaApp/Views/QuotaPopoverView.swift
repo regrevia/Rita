@@ -6,16 +6,10 @@ struct QuotaPopoverView: View {
     @Bindable var store: AppStore
     @State private var locked = false
     @State private var showSources = false
-    @Environment(\.openURL) private var openURL
-    private let plansURL = URL(string: "https://www.workbuddy.cn/profile/plans-usage")!
-    @State private var syncBalance = false
-    @State private var refreshWorkBuddy = false
-    @State private var showCredits = false
-    @State private var credits = ""
     @State private var hoveredEngineID: EngineID?
 
     private var onlineEngines: [EngineRecord] {
-        store.engines.filter { $0.status == .ready }
+        store.engines.filter { $0.status == .ready && $0.id != .workbuddy }
     }
 
     private var activeDetailQuota: EngineQuotaInfo? {
@@ -45,9 +39,6 @@ struct QuotaPopoverView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(L10n.pick("额度来源", "Usage sources")).font(.headline)
                             Text(L10n.pick("在 sources.json 中为每个 Agent 指定插件或本地快照，保存后刷新用量。", "Map each agent to a plugin or local snapshot in sources.json, then refresh usage."))
-                            Text(L10n.pick("WorkBuddy 示例", "WorkBuddy example")).font(.subheadline.weight(.medium))
-                            Text("engine-workbuddy.json").font(.caption.monospaced())
-                            Text(#"{ "credits": 120 }"#).font(.caption.monospacedDigit()).textSelection(.enabled)
                             Button(L10n.pick("打开配置文件夹", "Open Configuration Folder")) {
                                 showSources = false
                                 Task { await store.openUsageFolder() }
@@ -60,8 +51,6 @@ struct QuotaPopoverView: View {
                     .accessibilityLabel(L10n.pick("额度来源", "Usage sources"))
                     Button {
                         Task {
-                            let source = store.providerBalances["engine:workbuddy"]?.source
-                            refreshWorkBuddy = source == nil || source == "WorkBuddy"
                             await store.loadPlugins()
                             locked = false
                             await store.refreshBalances(force: true)
@@ -140,27 +129,7 @@ struct QuotaPopoverView: View {
             }
         }
         .fixedSize()
-        .task {
-            await store.refreshBalances()
-            if onlineEngines.contains(where: { $0.id == .workbuddy }) {
-                let usage = store.providerBalances["engine:workbuddy"]
-                refreshWorkBuddy = usage.map { $0.source == "WorkBuddy" && Date().timeIntervalSince($0.date) >= 300 } ?? true
-            }
-        }
-        .background {
-            if refreshWorkBuddy && !syncBalance {
-                WorkBuddyBalanceView(url: plansURL, silent: true) { amount in
-                    refreshWorkBuddy = false
-                    Task { await store.recordCredits(amount, synced: true) }
-                }
-                .frame(width: 700, height: 530)
-                .hidden()
-                .task {
-                    do { try await Task.sleep(for: .seconds(16)) } catch { return }
-                    refreshWorkBuddy = false
-                }
-            }
-        }
+        .task { await store.refreshBalances() }
         .transaction(value: hoveredEngineID) { transaction in
             transaction.animation = nil
             transaction.disablesAnimations = true
@@ -171,10 +140,7 @@ struct QuotaPopoverView: View {
         let supported = engine?.id == .antigravity ||
             (engine?.id == .codex && engine?.codexChannelMode != .customRelay)
         let hint: String
-        if engine?.id == .workbuddy {
-            hint = L10n.pick("在 WorkBuddy 设置的「套餐与积分」中查看余额",
-                             "Check Plan and Credits in WorkBuddy settings. This CLI does not report the balance.")
-        } else if engine?.id == .claude {
+        if engine?.id == .claude {
             hint = L10n.pick("等待 Claude 返回订阅额度", "Waiting for Claude to report subscription usage")
         } else if supported {
             hint = store.isProbingEngines
@@ -195,7 +161,7 @@ struct QuotaPopoverView: View {
     @ViewBuilder
     private func engineRow(_ engine: EngineRecord) -> some View {
         let usage = store.providerBalances["engine:\(engine.id.rawValue)"]
-        let quota = usage == nil && engine.id != .workbuddy ? store.liveQuotas.first(where: { $0.engineID == engine.id }) : nil
+        let quota = usage == nil ? store.liveQuotas.first(where: { $0.engineID == engine.id }) : nil
         let hasDetails = !(quota?.groups.isEmpty ?? true)
         let isSelected = hoveredEngineID == engine.id && hasDetails
 
@@ -239,47 +205,6 @@ struct QuotaPopoverView: View {
                             .foregroundStyle(.secondary.opacity(isSelected ? 0.9 : 0.45))
                     }
                 }
-            } else if engine.id == .workbuddy {
-                let creditsLabel = usage.map { $0.remaining.formatted(.number.precision(.fractionLength(0...6))) + " " + $0.unit }
-                    ?? (refreshWorkBuddy ? L10n.pick("同步中…", "Syncing…") : L10n.pick("同步积分", "Sync credits"))
-                Button { refreshWorkBuddy = false; syncBalance = true } label: {
-                    Text(creditsLabel).foregroundStyle(usage == nil ? Color.secondary : Color.primary)
-                }
-                .accessibilityLabel(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
-                .accessibilityValue(creditsLabel)
-                .font(.subheadline.monospacedDigit())
-                .buttonStyle(.plain)
-                .help(usage.map { $0.source + "  " + $0.date.formatted() } ?? L10n.pick("同步 WorkBuddy 剩余积分", "Sync WorkBuddy credits"))
-                .contextMenu {
-                    Button(L10n.pick("清除网页登录状态", "Clear website session")) {
-                        refreshWorkBuddy = false
-                        Task {
-                            await WorkBuddyBalanceView.clearSession()
-                            if usage?.source == "WorkBuddy" { await store.recordCredits(nil) }
-                        }
-                    }
-                    if usage == nil || usage?.source == "manual" || usage?.source == "WorkBuddy" {
-                        Button(L10n.pick("手动记录剩余积分", "Record remaining credits")) {
-                            credits = usage?.remaining.formatted(.number.grouping(.never)) ?? ""
-                            showCredits = true
-                        }
-                    }
-                }
-                .popover(isPresented: $syncBalance) {
-                    VStack {
-                        HStack {
-                            Text(L10n.pick("登录后自动同步积分，登录状态由独立网页保留", "Sign in to sync credits. WebKit keeps this session separate."))
-                            Spacer()
-                            Button(L10n.pick("浏览器打开", "Open in browser")) { openURL(plansURL) }
-                            Button(L10n.pick("关闭", "Close")) { syncBalance = false }
-                        }.padding()
-                        WorkBuddyBalanceView(url: plansURL) { amount in
-                            syncBalance = false
-                            Task { await store.recordCredits(amount, synced: true) }
-                        }
-                    }.frame(width: 700, height: 530)
-                }
-                .popover(isPresented: $showCredits) { creditsEditor }
             } else if let usage {
                 balance(usage)
             }
@@ -333,25 +258,6 @@ struct QuotaPopoverView: View {
         .font(.subheadline.monospacedDigit())
         .foregroundStyle(usage.remaining == 0 ? RitaPalette.statusError : .primary)
         .help(source + "  " + usage.date.formatted())
-    }
-
-    private var creditsEditor: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(L10n.pick("手动记录剩余积分", "Record remaining credits")).font(.headline)
-            TextField(L10n.pick("留空清除", "Leave blank to clear"), text: $credits)
-            HStack {
-                Link(L10n.pick("查看积分", "Check balance"), destination: plansURL)
-                Spacer()
-                let value = try? Double(credits, format: .number, lenient: false)
-                Button(L10n.pick("保存", "Save")) {
-                    Task { await store.recordCredits(value) }
-                    showCredits = false
-                }
-                .disabled(!credits.isEmpty && value.map { $0 >= 0 && $0.isFinite } != true)
-            }
-        }
-        .padding(RitaMetrics.popoverPadding)
-        .frame(width: 240)
     }
 
     private func detailPanel(for quota: EngineQuotaInfo) -> some View {

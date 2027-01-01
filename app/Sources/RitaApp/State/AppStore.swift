@@ -87,6 +87,7 @@ struct PrototypeMessage: Identifiable, Equatable {
     let replyPreview: String?
     let attachments: [MessageAttachment]
     let timestamp: Date
+    var workBuddyCredits: Double?
     var latencyText: String?
     var errorText: String?
 
@@ -102,6 +103,7 @@ struct PrototypeMessage: Identifiable, Equatable {
         replyPreview: String? = nil,
         attachments: [MessageAttachment] = [],
         timestamp: Date = Date(),
+        workBuddyCredits: Double? = nil,
         latencyText: String? = nil,
         errorText: String? = nil
     ) {
@@ -116,6 +118,7 @@ struct PrototypeMessage: Identifiable, Equatable {
         self.replyPreview = replyPreview
         self.attachments = attachments
         self.timestamp = timestamp
+        self.workBuddyCredits = workBuddyCredits
         self.latencyText = latencyText
         self.errorText = errorText
     }
@@ -315,14 +318,6 @@ final class AppStore {
         do {
             let folder = try await core.usageDirectory()
             NSWorkspace.shared.open(folder)
-        } catch { usageError = error.localizedDescription }
-    }
-
-    func recordCredits(_ credits: Double?, synced: Bool = false) async {
-        guard let core = runtimeCore else { return }
-        do {
-            try await core.recordWorkBuddyCredits(credits, synced: synced)
-            await refreshBalances(force: true)
         } catch { usageError = error.localizedDescription }
     }
 
@@ -1510,6 +1505,7 @@ final class AppStore {
             content: engine == .workbuddy && record.role == .assistant ? RitaRuntimeCore.publicWorkBuddyReply(record.content) : record.content,
             attachments: record.attachmentPaths.map(MessageAttachment.from),
             timestamp: record.createdAt,
+            workBuddyCredits: record.workBuddyCredits,
             errorText: record.runError
         )
     }
@@ -2515,6 +2511,7 @@ final class AppStore {
         let memberPrompt = RitaRuntimeCore.groupPrompt(browserHint(threadID) + roomInstruction(workItem.engine, in: threadID) + rawPrompt, member: roomName(workItem.engine, in: threadID))
         let effectivePrompt = gitTruth.map { "\($0)\n\n\(memberPrompt)" } ?? memberPrompt
         var accumulated = ""
+        var credits: Double?
         var capturedSessionID: String?
         do {
             try Task.checkCancellation()
@@ -2532,6 +2529,7 @@ final class AppStore {
             for try await event in stream {
                 if Task.isCancelled { break }
                 switch event {
+                case .workBuddyCredits(let amount): credits = amount
                 case .activity(let signal): recordTool(signal, member: participantKey, thread: threadID)
                 case .plan(let steps): updatePlan(steps, member: participantKey, thread: threadID)
                 case .phase(let phase): replyPhases[workItem.messageID] = phase
@@ -2557,8 +2555,10 @@ final class AppStore {
                     threadID: threadID,
                     role: .assistant,
                     content: accumulated,
-                    runID: workItem.runID
+                    runID: workItem.runID,
+                    workBuddyCredits: credits
                 ))
+                updateAssistantMessage(threadID: threadID, messageID: workItem.messageID) { $0.workBuddyCredits = credits }
                 persistedID = workItem.messageID
             }
             let finalStatus: RunStatus = Task.isCancelled ? .cancelled : .completed
@@ -3010,6 +3010,7 @@ final class AppStore {
                 self.replyPhases[assistantMsgID] = nil
             }
             var accumulated = ""
+            var credits: Double?
             var capturedSessionID: String?
             do {
                 try Task.checkCancellation()
@@ -3082,6 +3083,7 @@ final class AppStore {
                     for try await event in stream {
                         if Task.isCancelled { break }
                         switch event {
+                        case .workBuddyCredits(let amount): credits = amount
                         case .activity(let signal): self.recordTool(signal, member: participantKey, thread: threadID)
                         case .plan(let steps): self.updatePlan(steps, member: participantKey, thread: threadID)
                         case .phase(let phase): self.replyPhases[assistantMsgID] = phase
@@ -3100,6 +3102,7 @@ final class AppStore {
                 if !Task.isCancelled { try RitaRuntimeCore.requireChatReply(accumulated) }
                 let finalStatus: RunStatus = Task.isCancelled ? .cancelled : .completed
                 self.updateAssistantMessage(threadID: threadID, messageID: assistantMsgID) { msg in
+                    msg.workBuddyCredits = credits
                     msg.latencyText = elapsed
                     if msg.content.isEmpty && finalStatus == .cancelled {
                         msg.content = L10n.pick("已停止", "Stopped")
@@ -3113,7 +3116,8 @@ final class AppStore {
                         threadID: threadID,
                         role: .assistant,
                         content: accumulated,
-                        runID: runID
+                        runID: runID,
+                        workBuddyCredits: credits
                     ))
                     persistedID = assistantMsgID
                 }
@@ -3699,6 +3703,11 @@ final class AppStore {
                                 throw CLIRunnerError.processFailed(exitCode: 1, stderr: message)
                             }
                             progress.record(event)
+                            if case .workBuddyCredits(let amount) = event {
+                                await MainActor.run {
+                                    self.updateAssistantMessage(threadID: threadID, messageID: placeholderID) { $0.workBuddyCredits = amount }
+                                }
+                            }
                             if case .activity(let signal) = event {
                                 await MainActor.run {
                                     if self.streams[threadID]?.id == streamID {
@@ -3761,7 +3770,8 @@ final class AppStore {
                             threadID: threadID,
                             role: .assistant,
                             content: output,
-                            runID: runRecordID
+                            runID: runRecordID,
+                            workBuddyCredits: self.messagesByThread[threadID]?.last(where: { $0.id == placeholderID })?.workBuddyCredits
                         ))
                     }
 
