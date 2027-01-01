@@ -9,6 +9,7 @@ struct QuotaPopoverView: View {
     @Environment(\.openURL) private var openURL
     private let plansURL = URL(string: "https://www.workbuddy.cn/profile/plans-usage")!
     @State private var syncBalance = false
+    @State private var refreshWorkBuddy = false
     @State private var showCredits = false
     @State private var credits = ""
     @State private var hoveredEngineID: EngineID?
@@ -59,6 +60,7 @@ struct QuotaPopoverView: View {
                     .accessibilityLabel(L10n.pick("额度来源", "Usage sources"))
                     Button {
                         Task {
+                            refreshWorkBuddy = store.providerBalances["engine:workbuddy"]?.source == "WorkBuddy"
                             await store.loadPlugins()
                             locked = false
                             await store.refreshBalances(force: true)
@@ -137,7 +139,27 @@ struct QuotaPopoverView: View {
             }
         }
         .fixedSize()
-        .task { await store.refreshBalances() }
+        .task {
+            await store.refreshBalances()
+            if let usage = store.providerBalances["engine:workbuddy"], usage.source == "WorkBuddy",
+               Date().timeIntervalSince(usage.date) >= 300 {
+                refreshWorkBuddy = true
+            }
+        }
+        .background {
+            if refreshWorkBuddy && !syncBalance {
+                WorkBuddyBalanceView(url: plansURL, silent: true) { amount in
+                    refreshWorkBuddy = false
+                    Task { await store.recordCredits(amount, synced: true) }
+                }
+                .frame(width: 700, height: 530)
+                .hidden()
+                .task {
+                    do { try await Task.sleep(for: .seconds(16)) } catch { return }
+                    refreshWorkBuddy = false
+                }
+            }
+        }
         .transaction(value: hoveredEngineID) { transaction in
             transaction.animation = nil
             transaction.disablesAnimations = true
@@ -218,7 +240,7 @@ struct QuotaPopoverView: View {
                 }
             } else if engine.id == .workbuddy {
                 if let usage { balance(usage) }
-                Button { syncBalance = true } label: {
+                Button { refreshWorkBuddy = false; syncBalance = true } label: {
                     if usage == nil, let cost = store.lastWorkBuddyCost {
                         let amount = cost.formatted(.number.precision(.fractionLength(0...6)))
                         Text(L10n.pick("上次用 \(amount) 积分", "Last used \(amount) credits"))
@@ -233,6 +255,13 @@ struct QuotaPopoverView: View {
                 .accessibilityLabel(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
                 .help(L10n.pick("WorkBuddy 套餐与用量", "WorkBuddy plans and usage"))
                 .contextMenu {
+                    Button(L10n.pick("清除网页登录状态", "Clear website session")) {
+                        refreshWorkBuddy = false
+                        Task {
+                            await WorkBuddyBalanceView.clearSession()
+                            if usage?.source == "WorkBuddy" { await store.recordCredits(nil) }
+                        }
+                    }
                     if usage == nil || usage?.source == "manual" || usage?.source == "WorkBuddy" {
                         Button(L10n.pick("手动记录剩余积分", "Record remaining credits")) {
                             credits = usage?.remaining.formatted(.number.grouping(.never)) ?? ""
@@ -243,7 +272,7 @@ struct QuotaPopoverView: View {
                 .popover(isPresented: $syncBalance) {
                     VStack {
                         HStack {
-                            Text(L10n.pick("登录官方页面后读取剩余积分，仅保存数值和时间", "Sign in to sync your balance. Only the amount and time are saved."))
+                            Text(L10n.pick("登录后自动同步积分，登录状态由独立网页保留", "Sign in to sync credits. WebKit keeps this session separate."))
                             Spacer()
                             Button(L10n.pick("浏览器打开", "Open in browser")) { openURL(plansURL) }
                             Button(L10n.pick("关闭", "Close")) { syncBalance = false }
