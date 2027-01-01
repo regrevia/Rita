@@ -540,6 +540,7 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertNotEqual(try read("claude-stub.cwd"), try read("dsh.cwd"))
         let closing = try read("closing")
         XCTAssertTrue(closing.contains("核验各工作树"))
+        XCTAssertTrue(closing.contains("“各限”也适用于汇总"))
         XCTAssertEqual(closing.components(separatedBy: "工作树 /").count, 3)
         let runs = try await f.core.listRuns(threadID: id)
         XCTAssertEqual(runs.count, 3)
