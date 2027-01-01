@@ -2,6 +2,15 @@ import XCTest
 @testable import RitaApp
 
 final class MarkdownParserTests: XCTestCase {
+    func testStreamingTableMatchesFullParseAtEveryCharacter() {
+        let parser = MarkdownParser()
+        var input = ""
+        for c in "标题\n\n名称 | 进度\n--- | ---\n甲 | 完成\n乙 | 等待\n\n下一段\n\n# 结束" {
+            input.append(c)
+            XCTAssertEqual(parser.blocks(for: input), MarkdownParser().blocks(for: input))
+        }
+    }
+
     func testMixedListsPreserveInlineFormatting() {
         let blocks = MarkdownParser().blocks(for: "**进度**\n\n+ 已完成\n2) [结果](https://example.com)\n\n后续")
         XCTAssertEqual(blocks, [.paragraph(id: 0, text: "**进度**"), .bullet(id: 1, text: "已完成"),
@@ -26,5 +35,32 @@ final class MarkdownParserTests: XCTestCase {
         XCTAssertGreaterThan(parser.stableBytes, 0)
         XCTAssertEqual(parser.blocks(for: "重写"), [.paragraph(id: 0, text: "重写")])
         XCTAssertTrue(parser.blocks(for: "").isEmpty)
+    }
+}
+
+extension MarkdownParserTests {
+    func testLocalAttachmentsRespectDocumentRootAndFences() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let docs = root.appendingPathComponent("docs")
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let source = docs.appendingPathComponent("intro.md")
+        for name in ["intro.md", "设计 方案.md", "main.swift", "cover.png", "skip.md"] {
+            try Data().write(to: docs.appendingPathComponent(name))
+        }
+        try FileManager.default.createSymbolicLink(at: docs.appendingPathComponent("outside.md"),
+                                                  withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
+        let input = """
+        [文档](设计%20方案.md#标题) `设计 方案.md` main.swift:23:4
+        ![图](./cover.png) [外链](https://example.org/skip.md)
+        [自己](intro.md) [越界](outside.md)
+        ~~~swift
+        skip.md
+        ~~~
+        """
+        let items = MarkdownFiles.resolve(input, root: root, source: source)
+        XCTAssertEqual(items.map(\.displayName), ["设计 方案.md", "main.swift", "cover.png"])
+        XCTAssertEqual(items.map(\.kind), [.markdown, .code, .image])
+        XCTAssertEqual(MarkdownFiles.resolve("`docs/设计 方案.md`，docs/main.swift:9", root: root).count, 2)
     }
 }

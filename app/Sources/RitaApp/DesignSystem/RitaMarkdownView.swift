@@ -174,82 +174,6 @@ private struct FileArtworkView: View {
     }
 }
 
-/// Compact links in Markdown. Attachments use the larger preview below.
-struct RitaFileLinkChip: View {
-    @Environment(AppStore.self) private var store
-    @Environment(\.ritaScale) private var scale
-    let displayName: String
-    let path: String
-    let onQuoteToComposer: (String) -> Void
-    @State private var isHovered = false
-
-    private var parentFolderHint: String? {
-        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent
-        return parent.isEmpty || parent == "/" ? nil : parent
-    }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            FileArtworkView(path: path, thumbnail: false)
-                .frame(width: 16 * scale, height: 16 * scale)
-
-            VStack(alignment: .leading, spacing: 0.5) {
-                Text(displayName)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                if let parent = parentFolderHint {
-                    Text(parent)
-                        .font(.system(size: 9.5 * scale))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-            }
-
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(
-            Color.primary.opacity(isHovered ? 0.08 : 0.04),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(isHovered ? 0.16 : 0.08), lineWidth: 0.75)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .onTapGesture {
-            store.previewFile(URL(fileURLWithPath: path))
-        }
-        .contextMenu {
-            Button(L10n.t("inspector.quote_to_chat")) { onQuoteToComposer(path) }
-            Button(L10n.t("sidebar.reveal_finder")) { RitaFileActionHelper.revealInFinder(path: path) }
-            Button(L10n.t("sidebar.copy_path")) { RitaFileActionHelper.copyPath(path) }
-            Button(L10n.t("inspector.send_to")) { RitaFileActionHelper.shareFile(path: path) }
-            Divider()
-            Button(L10n.t("inspector.open_default_app")) { RitaFileActionHelper.openWithDefaultApp(path: path) }
-            Menu(L10n.pick("用指定应用打开", "Open With")) {
-                ForEach(RitaFileActionHelper.availableOpeners()) { opener in
-                    Button(opener.name) {
-                        RitaFileActionHelper.open(path: path, withAppAt: opener.appPath)
-                    }
-                }
-                Divider()
-                Button(L10n.pick("添加自定义应用…", "Add Custom App…")) {
-                    if let added = RitaFileActionHelper.pickAndAddCustomOpener() {
-                        RitaFileActionHelper.open(path: path, withAppAt: added.appPath)
-                    }
-                }
-            }
-        }
-        .help(path)
-    }
-}
-
 private extension AttachmentKind {
     var symbol: (name: String, color: Color) {
         switch self {
@@ -382,28 +306,60 @@ struct RitaAttachmentThumbnail: View {
         }
         .onHover { isHovered = $0 }
         .contextMenu {
-            if let onRemove { Button(L10n.pick("移除附件", "Remove attachment"), action: onRemove) }
-            Button(L10n.t("inspector.quote_to_chat")) { onQuoteToComposer(attachment.path) }
-            Button(L10n.t("sidebar.reveal_finder")) { RitaFileActionHelper.revealInFinder(path: attachment.path) }
-            Button(L10n.t("sidebar.copy_path")) { RitaFileActionHelper.copyPath(attachment.path) }
-            Button(L10n.t("inspector.send_to")) { RitaFileActionHelper.shareFile(path: attachment.path) }
-            Divider()
-            Button(L10n.pick("打开", "Open")) { RitaFileActionHelper.openWithDefaultApp(path: attachment.path) }
-            Menu(L10n.pick("用指定应用打开", "Open With")) {
-                ForEach(RitaFileActionHelper.availableOpeners()) { opener in
-                    Button(opener.name) {
-                        RitaFileActionHelper.open(path: attachment.path, withAppAt: opener.appPath)
-                    }
+            FileActionsMenu(url: url, quote: onQuoteToComposer, remove: onRemove) {
+                store.previewFile(url)
+            }
+        }
+        .help(attachment.path)
+    }
+}
+
+struct FileActionsMenu: View {
+    let url: URL
+    let quote: (String) -> Void
+    var remove: (() -> Void)? = nil
+    var preview: (() -> Void)? = nil
+
+    var body: some View {
+        if let preview {
+            Button(L10n.pick("预览", "Preview"), systemImage: "eye", action: preview)
+        }
+        if remove == nil {
+            Button(L10n.t("inspector.quote_to_chat"), systemImage: "quote.bubble") { quote(url.path) }
+        }
+        Divider()
+        Button(L10n.pick("打开", "Open"), systemImage: "arrow.up.forward.app") {
+            RitaFileActionHelper.openWithDefaultApp(path: url.path)
+        }
+        Menu(L10n.pick("用指定应用打开", "Open With")) {
+            ForEach(RitaFileActionHelper.availableOpeners()) { opener in
+                Button(opener.name) {
+                    RitaFileActionHelper.open(path: url.path, withAppAt: opener.appPath)
                 }
-                Divider()
-                Button(L10n.pick("添加自定义应用…", "Add Custom App…")) {
-                    if let added = RitaFileActionHelper.pickAndAddCustomOpener() {
-                        RitaFileActionHelper.open(path: attachment.path, withAppAt: added.appPath)
-                    }
+            }
+            Divider()
+            Button(L10n.pick("添加自定义应用…", "Add Custom App…")) {
+                if let added = RitaFileActionHelper.pickAndAddCustomOpener() {
+                    RitaFileActionHelper.open(path: url.path, withAppAt: added.appPath)
                 }
             }
         }
-        .help(attachment.displayName)
+        Button(L10n.t("sidebar.reveal_finder"), systemImage: "folder") {
+            RitaFileActionHelper.revealInFinder(path: url.path)
+        }
+        Divider()
+        Button(L10n.pick("复制文件", "Copy File"), systemImage: "doc.on.doc") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([url as NSURL])
+        }
+        Button(L10n.pick("复制文件路径", "Copy File Path"), systemImage: "link") { RitaFileActionHelper.copyPath(url.path) }
+        Button(L10n.t("inspector.send_to"), systemImage: "square.and.arrow.up") {
+            RitaFileActionHelper.shareFile(path: url.path)
+        }
+        if let remove {
+            Divider()
+            Button(L10n.pick("移除附件", "Remove attachment"), systemImage: "xmark", action: remove)
+        }
     }
 }
 
@@ -441,24 +397,11 @@ enum MarkdownBlock: Identifiable, Equatable {
     }
 }
 
-private struct ExtractedFileLink: Identifiable, Hashable {
-    let id: String
-    let label: String
-    let path: String
-}
-
-/// Editorial Markdown renderer matching Antigravity's visual hierarchy:
-/// - Clean typographic spacing (`lineSpacing(5)`)
-/// - Headings, hanging-indent bullet & numbered lists, blockquotes
-/// - Fenced code blocks with language badge & one-click copy
-/// - Extracted `file://` links rendered as interactive `RitaFileLinkChip`s with `dsh-chat-link-actions`
 struct RitaMarkdownView: View {
     @Environment(\.ritaScale) private var scale
     let markdown: String
-    let onQuoteFile: (String) -> Void
 
     @State private var parser = MarkdownParser()
-    @State private var fileLinks: [ExtractedFileLink] = []
 
     var body: some View {
         let blocks = parser.blocks(for: markdown)
@@ -469,30 +412,8 @@ struct RitaMarkdownView: View {
                 renderBlock(block)
                     .padding(.top, block.id == 0 ? 0 : (grouped ? 4 : 13) * scale)
             }
-
-            if !fileLinks.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(fileLinks) { link in
-                            RitaFileLinkChip(
-                                displayName: link.label,
-                                path: link.path,
-                                onQuoteToComposer: onQuoteFile
-                            )
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
         }
-        .task(id: markdown) {
-            guard markdown.contains("/") else { fileLinks = []; return }
-            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-            let links = await Task.detached(priority: .utility) { [markdown] in
-                Self.extractFileLinks(from: markdown)
-            }.value
-            if !Task.isCancelled { fileLinks = links }
-        }
+        .lineLimit(nil)
     }
 
     @ViewBuilder
@@ -514,9 +435,14 @@ struct RitaMarkdownView: View {
             CodeBlockCard(language: lang, code: code)
 
         case .bullet(_, let text), .numbered(_, _, let text):
+            let marker = text.prefix(4).lowercased()
+            let task = marker == "[x] " || marker == "[ ] "
             HStack(alignment: .firstTextBaseline, spacing: 8 * scale) {
                 Group {
-                    if case .numbered(_, let number, _) = block {
+                    if task {
+                        Image(systemName: marker == "[x] " ? "checkmark.square" : "square")
+                            .accessibilityLabel(marker == "[x] " ? L10n.pick("已完成", "Done") : L10n.pick("待办", "To do"))
+                    } else if case .numbered(_, let number, _) = block {
                         Text("\(number).").monospacedDigit()
                     } else {
                         Text("•")
@@ -524,7 +450,7 @@ struct RitaMarkdownView: View {
                 }
                 .fixedSize()
                 .frame(minWidth: 20 * scale, alignment: .trailing)
-                InlineMarkdown(raw: text).equatable()
+                InlineMarkdown(raw: task ? String(text.dropFirst(4)) : text).equatable()
                     .lineSpacing(5 * scale)
                     .textSelection(.enabled)
             }
@@ -569,48 +495,6 @@ struct RitaMarkdownView: View {
         }
     }
 
-    nonisolated private static let regex = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(file://([^)#\s]+)(?:#[^)]+)?\)"#)
-    nonisolated private static let pathRegex = try! NSRegularExpression(pattern: #"(?:~|/[A-Za-z0-9._-]+)(?:/[A-Za-z0-9._-]+)+\.[A-Za-z0-9]{1,8}"#)
-
-    nonisolated private static func extractFileLinks(from text: String) -> [ExtractedFileLink] {
-        var results: [ExtractedFileLink] = []
-        var seen = Set<String>()
-
-        // 1. Markdown `[label](file:///path#L10-L20)` links
-        do {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            for match in regex.matches(in: text, range: range) {
-                if let r1 = Range(match.range(at: 1), in: text),
-                   let r2 = Range(match.range(at: 2), in: text) {
-                    let label = String(text[r1])
-                    let rawPath = String(text[r2]).removingPercentEncoding ?? String(text[r2])
-                    if !seen.contains(rawPath) {
-                        seen.insert(rawPath)
-                        results.append(ExtractedFileLink(id: rawPath, label: label, path: rawPath))
-                    }
-                }
-            }
-        }
-
-        // 2. Inline absolute paths with file extensions (e.g. `~/Applications/Rita.app` or `/Users/.../foo.swift`)
-        do {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            for match in pathRegex.matches(in: text, range: range) {
-                if let r = Range(match.range, in: text) {
-                    let raw = String(text[r])
-                    let expanded = (raw as NSString).expandingTildeInPath
-                    if !seen.contains(expanded), FileManager.default.fileExists(atPath: expanded) {
-                        seen.insert(expanded)
-                        let label = URL(fileURLWithPath: expanded).lastPathComponent
-                        results.append(ExtractedFileLink(id: expanded, label: label, path: expanded))
-                    }
-                }
-            }
-        }
-
-        return results
-    }
-
 }
 
 struct InlineMarkdown: View, Equatable {
@@ -620,9 +504,8 @@ struct InlineMarkdown: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.raw == rhs.raw }
 
     var body: some View {
-        let cleaned = stripFileSchemeLinks(raw)
         if var attr = try? AttributedString(
-            markdown: cleaned,
+            markdown: raw,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
             for run in attr.runs {
@@ -630,7 +513,7 @@ struct InlineMarkdown: View, Equatable {
                 if let intent = run.inlinePresentationIntent {
                     if intent.contains(.code) {
                         attr[range].font = .system(size: 12 * scale, design: .monospaced)
-                        attr[range].foregroundColor = Color(nsColor: .systemIndigo)
+                        attr[range].foregroundColor = Color.primary
                         attr[range].backgroundColor = Color.primary.opacity(0.065)
                     }
                     if intent.contains(.stronglyEmphasized) {
@@ -640,23 +523,19 @@ struct InlineMarkdown: View, Equatable {
                         attr[range].foregroundColor = .secondary
                     }
                 }
-                if run.link != nil {
-                    attr[range].foregroundColor = Color(nsColor: .linkColor)
+                if let link = run.link {
+                    if ["https", "http", "mailto"].contains(link.scheme?.lowercased() ?? "") {
+                        attr[range].foregroundColor = Color(nsColor: .linkColor)
+                    } else {
+                        // Local targets are handled by the attachment preview.
+                        attr[range].link = nil
+                    }
                 }
             }
-            return Text(attr)
+            return Text(attr).fixedSize(horizontal: false, vertical: true)
         }
-        return Text(cleaned)
+        return Text(raw).fixedSize(horizontal: false, vertical: true)
     }
-
-    private static let fileLink = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(file://[^)]+\)"#)
-
-    private func stripFileSchemeLinks(_ text: String) -> String {
-        guard text.contains("file://") else { return text }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return Self.fileLink.stringByReplacingMatches(in: text, range: range, withTemplate: "`$1`")
-    }
-
 }
 
 // Resume at the last complete block boundary. An unfinished fence or paragraph stays mutable.
@@ -694,21 +573,27 @@ final class MarkdownParser {
             let line = lines[idx]
             let lineStart = offset
             offset += line.utf8.count + 1
-            if paragraphBuffer.isEmpty {
+            // Until the line ends, it can still acquire a pipe and extend the table.
+            let mutableTable: Bool
+            if case .table? = blocks.last { mutableTable = idx == lines.count - 1 }
+            else { mutableTable = false }
+            if paragraphBuffer.isEmpty && !mutableTable {
                 stableBytes = lineStart
                 stableCount = blocks.count
             }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             // Fenced code block
-            if trimmed.hasPrefix("```") {
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                let fence = trimmed.prefix { $0 == trimmed.first }
                 flushParagraph()
-                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                let lang = String(trimmed.dropFirst(fence.count)).trimmingCharacters(in: .whitespaces)
                 var codeLines: [String] = []
                 idx += 1
                 while idx < lines.count {
                     offset += lines[idx].utf8.count + 1
-                    if lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                    let closing = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if closing.hasPrefix(fence), closing.allSatisfy({ $0 == fence.first }) {
                         idx += 1
                         break
                     }
@@ -744,11 +629,13 @@ final class MarkdownParser {
                    nextTrimmed.allSatisfy({ "|-: ".contains($0) }) {
                     flushParagraph()
                     let headers = Self.splitTableRow(trimmed)
+                    offset += lines[idx + 1].utf8.count + 1
                     idx += 2
                     var tableRows: [[String]] = []
                     while idx < lines.count {
                         let rowTrimmed = lines[idx].trimmingCharacters(in: .whitespaces)
                         guard rowTrimmed.contains("|"), !rowTrimmed.isEmpty else { break }
+                        offset += lines[idx].utf8.count + 1
                         tableRows.append(Self.splitTableRow(rowTrimmed))
                         idx += 1
                     }
@@ -758,28 +645,10 @@ final class MarkdownParser {
                 }
             }
 
-            // Headings
-            if trimmed.hasPrefix("#### ") {
+            let level = trimmed.prefix(while: { $0 == "#" }).count
+            if (1...6).contains(level), trimmed.dropFirst(level).first == " " {
                 flushParagraph()
-                blocks.append(.heading(id: blockID, level: 4, text: String(trimmed.dropFirst(5))))
-                blockID += 1
-                idx += 1
-                continue
-            } else if trimmed.hasPrefix("### ") {
-                flushParagraph()
-                blocks.append(.heading(id: blockID, level: 3, text: String(trimmed.dropFirst(4))))
-                blockID += 1
-                idx += 1
-                continue
-            } else if trimmed.hasPrefix("## ") {
-                flushParagraph()
-                blocks.append(.heading(id: blockID, level: 2, text: String(trimmed.dropFirst(3))))
-                blockID += 1
-                idx += 1
-                continue
-            } else if trimmed.hasPrefix("# ") {
-                flushParagraph()
-                blocks.append(.heading(id: blockID, level: 1, text: String(trimmed.dropFirst(2))))
+                blocks.append(.heading(id: blockID, level: level, text: String(trimmed.dropFirst(level + 1))))
                 blockID += 1
                 idx += 1
                 continue
@@ -980,7 +849,7 @@ private struct CodeBlockCard: View {
                     } else if line.hasPrefix("-") && !line.hasPrefix("---") {
                         result[attrRange].foregroundColor = Color(nsColor: .systemRed)
                     } else if line.hasPrefix("@@") {
-                        result[attrRange].foregroundColor = Color(nsColor: .systemIndigo)
+                        result[attrRange].foregroundColor = Color.primary
                     }
                 }
                 cursor = end < code.endIndex ? code.index(after: end) : code.endIndex

@@ -256,6 +256,7 @@ struct ConversationView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             }
         }
+        .environment(store)
         .overlay {
             if pendingQuestion == nil {
                 Color.clear.contentShape(Rectangle())
@@ -1340,7 +1341,7 @@ struct ReplyDocument: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if expanded {
-                RitaMarkdownView(markdown: text, onQuoteFile: quote)
+                RitaMarkdownView(markdown: text)
             } else {
                 InlineMarkdown(raw: excerpt)
                     .font(.system(size: 14 * scale))
@@ -1410,16 +1411,7 @@ private struct MessageRowView: View, Equatable {
             }
         }
         .contentShape(Rectangle())
-        .contextMenu {
-            messageActions
-            Divider()
-            Button(L10n.pick("在右侧查看 Diff", "Show Diff in Inspector")) {
-                onOpenInspector(.diff)
-            }
-            Button(L10n.pick("在右侧打开浏览器", "Open Browser in Inspector")) {
-                onOpenInspector(.browser)
-            }
-        }
+        .contextMenu { messageActions }
         .onHover { hovering in
             if reduceMotion {
                 isHovered = hovering
@@ -1433,7 +1425,7 @@ private struct MessageRowView: View, Equatable {
 
     @ViewBuilder
     private var messageActions: some View {
-        Button(L10n.t("composer.copy")) {
+        Button(L10n.t("composer.copy"), systemImage: "doc.on.doc") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(message.content, forType: .string)
             copied = true
@@ -1443,13 +1435,17 @@ private struct MessageRowView: View, Equatable {
             }
         }
         .disabled(message.content.isEmpty)
-        Button(L10n.t("composer.reply"), action: onQuote)
+        Button(L10n.t("composer.reply"), systemImage: "quote.bubble", action: onQuote)
         Menu(L10n.t("composer.handoff")) {
             ForEach(EngineID.allCases) { engine in
                 Button(engine.displayName) { onHandoff(engine) }
             }
         }
         if message.diffInfo != nil {
+            Divider()
+            Button(L10n.pick("在右侧查看 Diff", "Show Diff in Inspector"), systemImage: "sidebar.right") {
+                onOpenInspector(.diff)
+            }
             Menu(L10n.pick("审阅改动", "Review Changes")) {
                 ForEach(EngineID.allCases) { engine in
                     Button(engine.displayName) { onReviewDiff(engine) }
@@ -1532,8 +1528,12 @@ private struct MessageRowView: View, Equatable {
                 if !streaming && message.content.utf8.count > 3000 {
                     ReplyDocument(text: message.content, quote: onQuoteFile)
                 } else {
-                    RitaMarkdownView(markdown: message.content, onQuoteFile: onQuoteFile)
+                    RitaMarkdownView(markdown: message.content)
                 }
+            }
+
+            if !streaming {
+                MarkdownAttachments(text: message.content, quote: onQuoteFile, attached: message.attachments)
             }
 
             if let errorText = message.errorText, !errorText.isEmpty {
@@ -1545,8 +1545,7 @@ private struct MessageRowView: View, Equatable {
 
             if let code = message.codeSnippet, !code.isEmpty {
                 RitaMarkdownView(
-                    markdown: "```\(message.codeLanguage ?? "")\n\(code)\n```",
-                    onQuoteFile: onQuoteFile
+                    markdown: "```\(message.codeLanguage ?? "")\n\(code)\n```"
                 )
             }
 

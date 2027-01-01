@@ -52,6 +52,7 @@ struct InspectorView: View {
                 startLauncherView
             }
         }
+        .environment(store)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             if store.activeInspectorTabID == nil {
@@ -310,13 +311,7 @@ struct InspectorView: View {
                     .font(.callout.weight(.medium))
                     .help(url.path)
                     .contextMenu {
-                        Button(L10n.t("inspector.quote_to_chat")) { store.attachFile(path: url.path) }
-                        Button(L10n.pick("复制路径", "Copy Path")) { copyToPasteboard(url.path) }
-                        Divider()
-                        Button(L10n.pick("在 Finder 中显示", "Show in Finder")) {
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                        }
-                        Button(L10n.pick("用默认应用打开", "Open with Default App")) { NSWorkspace.shared.open(url) }
+                        FileActionsMenu(url: url, quote: { store.attachFile(path: $0) })
                     }
                     Spacer()
                     RitaIconButton("quote.bubble", help: L10n.t("inspector.quote_to_chat")) {
@@ -330,7 +325,10 @@ struct InspectorView: View {
                     FileQuickLook(url: url).id(url)
                 } else if AttachmentKind.detect(url) == .markdown {
                     ScrollView {
-                        RitaMarkdownView(markdown: filePreviewContent, onQuoteFile: { store.attachFile(path: $0) })
+                        VStack(alignment: .leading, spacing: 12) {
+                            RitaMarkdownView(markdown: filePreviewContent)
+                            MarkdownAttachments(text: filePreviewContent, quote: { store.attachFile(path: $0) }, source: url)
+                        }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(16)
                     }.id(url).background(Color(nsColor: .textBackgroundColor))
@@ -338,12 +336,8 @@ struct InspectorView: View {
                     NativeCodeTextView(text: filePreviewContent, isDiff: false)
                     .contextMenu {
                         Button(L10n.pick("复制预览", "Copy Preview")) { copyToPasteboard(filePreviewContent) }
-                        Button("引用到对话") {
-                            store.attachFile(path: url.path)
-                        }
-                        Button("在 Finder 中显示") {
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                        }
+                        Divider()
+                        FileActionsMenu(url: url, quote: { store.attachFile(path: $0) })
                     }
                 }
             } else {
