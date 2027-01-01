@@ -1121,19 +1121,21 @@ final class AppStore {
         return true
     }
 
-    private func handOver(_ key: String, in id: String) async {
+    private func handOver(_ key: String, in id: String, after replyID: String, remaining: [String]) async {
         guard let core = runtimeCore, let thread = threads.first(where: { $0.id == id }),
               let project = projects.first(where: { $0.id == thread.projectID }),
-              let bot = bots.first(where: { $0.id == key }),
-              let last = messagesByThread[id]?.last, last.role == .assistant, !last.content.isEmpty else { return }
+              let bot = bots.first(where: { $0.id == key && $0.isOnline }) else { return }
         let text = L10n.pick("@\(bot.name) 接着上一条继续", "@\(bot.name) Continue from the last reply")
         let message = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: text)
         let directory = RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)
-        preparingTurns.insert(id)
-        defer { preparingTurns.remove(id) }
-        _ = await sendSingle(message, threadID: id, replyToID: last.id, basePrompt: text, draft: nil,
-                             selectedBot: apiBots.first { $0.id == bot.apiBotID }, selectedEngine: bot.engineID ?? .codex,
-                             workingDir: directory, chosenModel: model(threadID: id, botID: key), needsGitContext: false, core: core)
+        let inserted = preparingTurns.insert(id).inserted
+        defer { if inserted { preparingTurns.remove(id) } }
+        let started = await sendSingle(message, threadID: id, replyToID: replyID, basePrompt: text, draft: nil,
+                                       selectedBot: apiBots.first { $0.id == bot.apiBotID }, selectedEngine: bot.engineID ?? .codex,
+                                       workingDir: directory, chosenModel: model(threadID: id, botID: key), needsGitContext: false, core: core)
+        if started, let next = streams[id], !remaining.isEmpty {
+            speakerChoices[id] = (next.id, remaining)
+        }
     }
 
     private func selectMentionedSpeaker(_ bot: RitaBotProfile, in id: String) {
@@ -2052,9 +2054,8 @@ final class AppStore {
             if let speaker, !Task.isCancelled, nextTurns[threadID] == nil,
                activeRelayByThread[threadID]?.status != .waitingUser,
                messagesByThread[threadID]?.last?.errorText == nil {
-                await handOver(speaker, in: threadID)
-                if let next = streams[threadID], !tail.isEmpty {
-                    speakerChoices[threadID] = (next.id, tail)
+                if let last = messagesByThread[threadID]?.last, last.role == .assistant, !last.content.isEmpty {
+                    await handOver(speaker, in: threadID, after: last.id, remaining: tail)
                 }
             } else if singleMember != nil, !Task.isCancelled, nextTurns[threadID] != nil, messagesByThread[threadID]?.last?.errorText == nil {
                 await sendNextTurn(in: threadID)
@@ -2414,15 +2415,34 @@ final class AppStore {
         guard preparingTurns.insert(threadID).inserted else { return }
         defer { preparingTurns.remove(threadID) }
 
-        if isStreaming, let thread = selectedThread, !isDirectBotThread(thread),
-           pendingAttachments.isEmpty, quotedMessage == nil, rawTrimmed.hasPrefix("@") {
+        if let thread = selectedThread, !isDirectBotThread(thread),
+           pendingAttachments.isEmpty, quotedMessage == nil, rawTrimmed.hasPrefix("@"),
+           currentThreadRelay?.status != .waitingUser {
             let (members, body) = leadingMentions(rawTrimmed)
             if !members.isEmpty, body.isEmpty {
                 guard members.allSatisfy({ canChooseSpeaker($0, in: threadID) }) else {
                     lastErrorMessage = L10n.pick("请选择可接手的在线群成员", "Choose an available group member")
                     return
                 }
-                for bot in members { selectMentionedSpeaker(bot, in: threadID) }
+                if isStreaming {
+                    for bot in members { selectMentionedSpeaker(bot, in: threadID) }
+                    return
+                }
+                guard streams[threadID] == nil, currentThreadRelay?.status != .running else { return }
+                // Cancelled attempts can leave several bare mentions after the last real reply.
+                let history: [ChatHistoryItem]
+                do { history = try await core.store.chatHistory(threadID: threadID) }
+                catch { lastErrorMessage = error.localizedDescription; return }
+                guard selectedThreadID == threadID, streams[threadID] == nil,
+                      composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawTrimmed,
+                      pendingAttachments.isEmpty, quotedMessage == nil,
+                      members.allSatisfy({ canChooseSpeaker($0, in: threadID) }) else { return }
+                guard let reply = history.last(where: { $0.role == .assistant && !$0.content.isEmpty }) else {
+                    lastErrorMessage = L10n.pick("请在点名后输入任务", "Add a task after the mention")
+                    return
+                }
+                composerText = ""
+                await handOver(members[0].id, in: threadID, after: reply.id, remaining: members.dropFirst().map(\.id))
                 return
             }
         }

@@ -74,7 +74,7 @@ enum CLIRetry {
 /// Real streaming subprocess executor for all 5 local Agent Harnesses with native session
 /// capture and resumption (`codex exec resume`, `claude --resume`, `agy --resume`).
 public struct CLIRunner: Sendable {
-    var workBuddyIdleTimeout: Duration = .seconds(120)
+    var idleTimeout: Duration = .seconds(120)
     let claudeUsage = ClaudeUsage()
     private let capacity = DiscussionCapacity()
     private let prober: EngineProber
@@ -299,6 +299,7 @@ public struct CLIRunner: Sendable {
                         }
                     }
                     if end > state.pending.startIndex {
+                        state.lastProgress = .now
                         state.emittedText = true
                         output.yield(.text(String(decoding: state.pending[..<end], as: UTF8.self)))
                         state.pending.removeSubrange(..<end)
@@ -378,18 +379,17 @@ public struct CLIRunner: Sendable {
 
             do {
                 try process.run()
-                guard engine == .workbuddy else { return }
                 state.lock.withLock {
                     guard !state.finished else { return }
                     state.watchdog = Task {
-                        var deadline = ContinuousClock.now + workBuddyIdleTimeout
+                        var deadline = ContinuousClock.now + idleTimeout
                         while !Task.isCancelled {
                             do { try await Task.sleep(until: deadline, clock: .continuous) }
                             catch { return }
                             let expired = state.lock.withLock {
-                                let limit = state.phase == .tool ? max(workBuddyIdleTimeout, .seconds(300)) : workBuddyIdleTimeout
+                                let limit = state.phase == .tool ? max(idleTimeout, .seconds(300)) : idleTimeout
                                 let expiry = state.lastProgress + limit
-                                deadline = min(expiry, .now + workBuddyIdleTimeout)
+                                deadline = min(expiry, .now + idleTimeout)
                                 guard !state.finished, expiry <= .now else { return false }
                                 state.finished = true
                                 return true
@@ -397,7 +397,7 @@ public struct CLIRunner: Sendable {
                             if expired {
                                 // A silent CLI may already have changed files. Never replay it.
                                 continuation.finish(throwing: CLIRunnerError.processFailed(
-                                    exitCode: 124, stderr: "WorkBuddy 长时间无响应，已停止。"))
+                                    exitCode: 124, stderr: "\(engine.displayName) 长时间无响应，已停止。"))
                                 return
                             }
                         }
@@ -692,7 +692,7 @@ public struct CLIRunner: Sendable {
         if engine == .dsh, rawStderr.localizedCaseInsensitiveContains("token"),
            rawStderr.localizedCaseInsensitiveContains("not set"),
            rawStderr.localizedCaseInsensitiveContains("provider") {
-            return "DSH headless 未配置供应商凭据，请在 DSH 中配置后重试。"
+            return "DSH headless 未配置供应商凭据，请检查 DSH 的 headless 配置后重试。"
         }
         let cleanedStderrLines = rawStderr
             .components(separatedBy: .newlines)

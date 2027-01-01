@@ -325,6 +325,17 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(final.active.isEmpty)
         XCTAssertEqual(reordered.count, 20)
         XCTAssertEqual(reordered.suffix(4).map(\.targetID), ["workbuddy","codex","workbuddy","codex"])
+
+        store.composerText = "@WorkBuddy @Codex"
+        try await press(L10n.pick("发送", "Send"))
+        for _ in 0..<100 where store.isStreaming || store.isSending || !store.composerText.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let continued = try await core.store.listRuns(threadID: thread.id)
+        XCTAssertEqual(continued.count, 22)
+        XCTAssertEqual(continued.suffix(2).map(\.targetID), ["workbuddy", "codex"])
+        XCTAssertTrue(store.composerText.isEmpty)
+        XCTAssertTrue(store.nextSpeakers.isEmpty)
     }
 
     func testSidebarStaysInsideWindowWithPendingDecision() async throws {

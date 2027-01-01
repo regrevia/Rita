@@ -2343,6 +2343,41 @@ final class RitaRuntimeTests: XCTestCase {
         }
     }
 
+    func testSilentDSHAndOtherCLIsTimeOutWithoutRetry() async throws {
+        for engine in EngineID.allCases where engine != .workbuddy {
+            let dir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let file = dir.appendingPathComponent(engine.defaultExecutableName)
+            try "#!/bin/sh\necho start >> calls\nexec sleep 10\n".write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+            var runner = CLIRunner(prober: EngineProber(environment: [engine.envOverrideKey: file.path]))
+            runner.idleTimeout = .milliseconds(300)
+            do {
+                for try await _ in runner.streamEvents(engine: engine, prompt: "test", workingDirectory: dir.path) {}
+                XCTFail("Expected timeout")
+            } catch CLIRunnerError.processFailed(let code, let message) {
+                XCTAssertEqual(code, 124)
+                XCTAssertTrue(message.contains(engine.displayName))
+            }
+            XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8), "start\n")
+        }
+    }
+
+    func testDSHOutputExtendsIdleDeadline() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("dsh")
+        try "#!/bin/sh\nfor i in 1 2 3 4; do sleep 0.2; printf x; done\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        var runner = CLIRunner(prober: EngineProber(environment: [EngineID.dsh.envOverrideKey: file.path]))
+        runner.idleTimeout = .milliseconds(550)
+        var reply = ""
+        for try await event in runner.streamEvents(engine: .dsh, prompt: "test", workingDirectory: dir.path) {
+            if case .text(let text) = event { reply += text }
+        }
+        XCTAssertEqual(reply, "xxxx")
+    }
+
     func testSilentWorkBuddyStopsWithoutReplayEvenWhenIgnoringTermination() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2357,7 +2392,7 @@ final class RitaRuntimeTests: XCTestCase {
         try script.write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         var runner = CLIRunner(prober: EngineProber(environment: ["RITA_CLI_WORKBUDDY_PATH": file.path]))
-        runner.workBuddyIdleTimeout = .milliseconds(400)
+        runner.idleTimeout = .milliseconds(400)
         let start = ContinuousClock.now
         do {
             for try await _ in runner.streamEvents(engine: .workbuddy, prompt: "test", workingDirectory: dir.path) {}

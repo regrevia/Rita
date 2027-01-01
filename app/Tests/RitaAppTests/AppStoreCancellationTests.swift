@@ -6,6 +6,35 @@ import XCTest
 
 @MainActor
 final class AppStoreCancellationTests: XCTestCase {
+    func testIdleMentionsContinuePreviousReplyOrKeepDraftWithoutContext() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let id = fixture.thread.id
+        store.threadParticipants[id] = ["dsh", "claude"]
+        store.engines = [EngineID.dsh, .claude].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        store.composerText = "@DeepSeek Harness @Claude Code"
+        await store.sendMessage()
+        XCTAssertFalse(store.isStreaming)
+        XCTAssertEqual(store.composerText, "@DeepSeek Harness @Claude Code")
+        XCTAssertTrue(store.currentMessages.isEmpty)
+        _ = try await fixture.core.insertMessage(MessageRecord(threadID: id, role: .assistant, content: "original reply"))
+        _ = try await fixture.core.insertMessage(MessageRecord(threadID: id, role: .user, content: "@WorkBuddy"))
+        try "#!/bin/sh\nprintf '%s' \"$3\" > input\necho continued\n".write(to: fixture.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        try #"""
+        #!/bin/sh
+        echo '{"type":"result","result":"reviewed"}'
+        """#.write(to: fixture.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
+        await store.sendMessage()
+        let finished = await waitUntil { !store.isStreaming && !store.isSending }
+        XCTAssertTrue(finished)
+        let prompt = try String(contentsOf: fixture.root.appendingPathComponent("input"), encoding: .utf8)
+        XCTAssertTrue(prompt.contains("original reply"))
+        XCTAssertTrue(prompt.hasSuffix(L10n.pick("接着上一条继续", "Continue from the last reply")))
+        XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.compactMap(\.engineID), [.dsh, .claude])
+    }
+
     func testHandoffWaitsForOrdinaryReplyAndPreservesDraft() async throws {
         let fixture = try await makeStore()
         let store = fixture.store
