@@ -314,8 +314,7 @@ public actor PluginHost {
         return results
     }
 
-    /// Preview only the approved copy and a declared native panel. Never rediscover or enable on save.
-    public func previewPanel(_ plugin: DiscoveredPlugin, panelID: String?, projectRoot: String?) async throws -> UIElementDescriptor {
+    public func validatePanelSource(_ plugin: DiscoveredPlugin) async throws {
         let saved = try await store.getPluginState(pluginID: plugin.id)
         guard plugin.enabled, saved?.enabled != false, pluginsByID[plugin.id] == plugin else {
             throw PluginHostError.pluginDisabled(plugin.id)
@@ -324,6 +323,12 @@ public actor PluginHost {
            source != .string(Self.canonicalPath(plugin.directoryPath)) {
             throw PluginHostError.pluginDisabled(plugin.id)
         }
+        _ = try Self.resolveSafeEntrypoint(pluginDir: plugin.directoryPath, entrypoint: plugin.manifest.entrypoint)
+    }
+
+    /// Preview only the approved copy and a declared native panel. Never rediscover or enable on save.
+    public func previewPanel(_ plugin: DiscoveredPlugin, panelID: String?, projectRoot: String?) async throws -> UIElementDescriptor {
+        try await validatePanelSource(plugin)
         let panels = plugin.manifest.inspectorPanels.filter { $0.renderMode == .declarative }
         let candidates = panels.filter { panelID == nil || $0.id == panelID }
         guard candidates.count == 1, let panel = candidates.first else { throw PluginHostError.panelUnavailable }

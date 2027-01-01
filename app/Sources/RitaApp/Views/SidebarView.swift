@@ -20,7 +20,6 @@ struct SidebarView: View {
     @State private var isAgentsCollapsed: Bool = true
     @State private var isPinnedCollapsed: Bool = false
     @State private var showAllPluginTopItems: Bool = false
-    @AppStorage("rita.builtin.office") private var officeEnabled = true
     @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
 
     @Environment(\.ritaScale) private var scale
@@ -268,7 +267,7 @@ struct SidebarView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                if officeEnabled { AgentOffice(store: store) }
+                SidebarActivity(store: store)
                 sidebarFooter
             }
         }
@@ -696,6 +695,75 @@ struct SidebarView: View {
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
             .padding(.top, 6)
+        }
+    }
+}
+
+struct SidebarPanel: Codable, Hashable {
+    let pluginID: String
+    let directory: String
+    let panelID: String
+
+    init(_ plugin: DiscoveredPlugin, panelID: String) {
+        self.pluginID = plugin.id
+        self.directory = plugin.directoryPath
+        self.panelID = panelID
+    }
+
+    func plugin(in plugins: [DiscoveredPlugin]) -> DiscoveredPlugin? {
+        plugins.first { plugin in
+            plugin.enabled && plugin.id == pluginID && plugin.directoryPath == directory &&
+            plugin.manifest.inspectorPanels.contains { $0.id == panelID && $0.renderMode == .declarative }
+        }
+    }
+
+    static func accepts(_ descriptor: UIElementDescriptor) -> Bool {
+        switch descriptor {
+        case .label(let text, _): !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .monospacedMetric(let label, let value, _): !label.isEmpty && !value.isEmpty
+        case .ringGauge(let label, let ratio, _, _, _): !label.isEmpty && (0...1).contains(ratio)
+        case .actionButton, .stack: false
+        }
+    }
+}
+
+struct SidebarActivity: View {
+    let store: AppStore
+    @AppStorage("rita.builtin.office") private var officeEnabled = true
+    @Environment(\.ritaScale) private var scale
+    @State private var result: (SidebarPanel, UIElementDescriptor)?
+
+    var body: some View {
+        if let panel = store.sidebarPanel, store.pluginRoot == store.selectedProject?.rootPath,
+           let plugin = panel.plugin(in: store.discoveredPlugins) {
+            ZStack {
+                if let (source, rendered) = result, source == panel {
+                    PluginDescriptorView(descriptor: rendered)
+                        .lineLimit(1).monospacedDigit()
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: 44 * scale).clipped()
+                        .contentShape(Rectangle())
+                        .help(plugin.manifest.name)
+                        .contextMenu {
+                            Button(L10n.pick("从侧栏移除", "Remove from Sidebar")) { store.pinPanel(nil) }
+                        }
+                } else if officeEnabled {
+                    AgentOffice(store: store)
+                }
+            }
+            .id(panel)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                Task { await store.checkSidebarSource() }
+            }
+            .task(id: store.pluginRevision) {
+                let revision = store.pluginRevision
+                let value = try? await store.previewPluginPanel(plugin, panelID: panel.panelID)
+                guard !Task.isCancelled, revision == store.pluginRevision, store.sidebarPanel == panel else { return }
+                result = value.flatMap { SidebarPanel.accepts($0) ? (panel, $0) : nil }
+            }
+        } else if officeEnabled {
+            AgentOffice(store: store)
         }
     }
 }

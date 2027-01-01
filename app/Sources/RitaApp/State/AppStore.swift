@@ -249,7 +249,8 @@ private struct ParallelMentionWorkItem: Sendable {
 @Observable
 @MainActor
 final class AppStore {
-    init(runtimeCore: RitaRuntimeCore? = nil) {
+    init(runtimeCore: RitaRuntimeCore? = nil, panelDefaults: UserDefaults = .standard) {
+        self.panelDefaults = panelDefaults
         self.runtimeCore = runtimeCore
     }
 
@@ -317,6 +318,18 @@ final class AppStore {
 
     var liveQuotas: [EngineQuotaInfo] = []
     var discoveredPlugins: [DiscoveredPlugin] = []
+    private let panelDefaults: UserDefaults
+    private(set) var sidebarPanel: SidebarPanel?
+    private(set) var pluginRoot: String?
+    private(set) var pluginRevision = 0
+    @ObservationIgnored private var discoveryRequest = 0
+
+    func pinPanel(_ panel: SidebarPanel?) {
+        guard let project = selectedProject, pluginRoot == project.rootPath else { return }
+        if let panel, panel.plugin(in: discoveredPlugins) == nil { return }
+        sidebarPanel = panel
+        panelDefaults.set(panel.flatMap { try? JSONEncoder().encode($0) }, forKey: "rita.sidebar.footer." + project.id)
+    }
     var pluginConflicts: [PluginConflict] = []
     var marketplaceEntries: [PluginRegistryEntry] = PluginInstaller.defaultRegistryEntries
     var botAliases: [String: String] = [:]
@@ -1803,10 +1816,20 @@ final class AppStore {
     func loadPlugins() async {
         guard let core = runtimeCore else { return }
         let root = selectedProject?.rootPath
+        discoveryRequest &+= 1
+        let request = discoveryRequest
         let discovered = await core.discoverPlugins(projectRoot: root)
         let conflicts = await core.pluginHost.activeConflicts()
-        guard root == selectedProject?.rootPath else { return }
+        guard request == discoveryRequest, root == selectedProject?.rootPath else { return }
         self.discoveredPlugins = discovered
+        pluginRoot = root
+        pluginRevision &+= 1
+        sidebarPanel = selectedProject.flatMap { project in
+            guard let data = panelDefaults.data(forKey: "rita.sidebar.footer." + project.id),
+                  let panel = try? JSONDecoder().decode(SidebarPanel.self, from: data),
+                  panel.plugin(in: discovered) != nil else { return nil }
+            return panel
+        }
         self.pluginConflicts = conflicts
 
         // Rebuild plugin-registered inspector panels deterministically (auto-namespaced on conflict)
@@ -1878,6 +1901,17 @@ final class AppStore {
         } catch {
             lastErrorMessage = error.localizedDescription
             return false
+        }
+    }
+
+    func checkSidebarSource() async {
+        guard let core = runtimeCore, let panel = sidebarPanel, let plugin = panel.plugin(in: discoveredPlugins) else { return }
+        do {
+            try await core.pluginHost.validatePanelSource(plugin)
+        } catch {
+            guard sidebarPanel == panel, pluginRoot == selectedProject?.rootPath else { return }
+            sidebarPanel = nil
+            await loadPlugins()
         }
     }
 

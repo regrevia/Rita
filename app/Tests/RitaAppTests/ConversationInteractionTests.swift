@@ -749,12 +749,12 @@ final class ConversationInteractionTests: XCTestCase {
                                    socketPath: nil, tcpAddress: nil, authToken: "offline")
         let core = try RitaRuntimeCore(config: config)
         let project = try await core.createProject(CreateProjectRequest(name: "Workspace", rootPath: root.path))
-        let store = AppStore(runtimeCore: core)
-        store.projects = [project]
-        store.selectedProjectID = project.id
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(runtimeCore: core, panelDefaults: defaults)
+        store.projects = [project]
+        store.selectedProjectID = project.id
         defaults.set(true, forKey: "rita.plugins.developer")
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 490),
@@ -781,6 +781,12 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(store.discoveredPlugins.contains { $0.id == plugin.id && $0.enabled })
         try await press(preview)
         _ = try await control(.staticText, label: "Hello from fixture-panel")
+        let pin = L10n.pick("固定到项目侧栏", "Pin to Project Sidebar")
+        try await press(pin)
+        XCTAssertEqual(store.sidebarPanel?.pluginID, plugin.id)
+        try await press(L10n.pick("从侧栏移除", "Remove from Sidebar"))
+        XCTAssertNil(store.sidebarPanel)
+        try await press(pin)
         let live = try await control(.checkBox, label: L10n.pick("实时预览", "Live Preview"))
         XCTAssertTrue(live.accessibilityPerformPress?() == true)
         try await Task.sleep(for: .milliseconds(150))
@@ -800,6 +806,63 @@ final class ConversationInteractionTests: XCTestCase {
         _ = try await control(.staticText, label: L10n.pick("插件已停用或来源已更改", "Plugin disabled or source changed"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.deletingLastPathComponent().appendingPathComponent("unexpected").path))
         try await press(L10n.pick("完成", "Done"))
+    }
+
+    func testProjectSidebarPanelRestoresOffice() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try RitaRuntimeCore(config: RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+            socketPath: nil, tcpAddress: nil, authToken: "offline"))
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(runtimeCore: core, panelDefaults: defaults)
+        let first = ProjectRecord(name: "First", rootPath: root.path)
+        let second = ProjectRecord(name: "Second", rootPath: root.appendingPathComponent("other").path)
+        store.projects = [first, second]
+        store.selectedProjectID = first.id
+        let folder = try await store.createPlugin(id: "sidebar-test")
+        let enabled = await store.togglePlugin(id: "sidebar-test", enabled: true)
+        XCTAssertTrue(enabled)
+        let plugin = try XCTUnwrap(store.discoveredPlugins.first { $0.id == "sidebar-test" })
+        let pin = SidebarPanel(plugin, panelID: try XCTUnwrap(plugin.manifest.inspectorPanels.first?.id))
+        store.pinPanel(pin)
+        XCTAssertFalse(SidebarPanel.accepts(.stack(axis: "vertical", items: [])))
+        XCTAssertFalse(SidebarPanel.accepts(.actionButton(actionID: "unused", title: "Test")))
+        XCTAssertTrue(SidebarPanel.accepts(.monospacedMetric(label: "Runs", value: "2")))
+        XCTAssertNil(pin.plugin(in: [DiscoveredPlugin(manifest: plugin.manifest, directoryPath: second.rootPath)]))
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 210, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: SidebarActivity(store: store)
+            .defaultAppStorage(defaults).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        _ = try await control(.staticText, label: "Hello from sidebar-test")
+        store.selectedProjectID = second.id
+        _ = try await control(.button, label: AgentOffice.name)
+        await store.loadPlugins()
+        XCTAssertNil(store.sidebarPanel)
+        store.selectedProjectID = first.id
+        await store.loadPlugins()
+        XCTAssertEqual(store.sidebarPanel, pin)
+        _ = try await control(.staticText, label: "Hello from sidebar-test")
+        let file = folder.appendingPathComponent("run.py")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        try source.replacingOccurrences(of: "label", with: "unknown").write(to: file, atomically: false, encoding: .utf8)
+        await store.loadPlugins()
+        _ = try await control(.button, label: AgentOffice.name)
+        try source.write(to: file, atomically: false, encoding: .utf8)
+        await store.loadPlugins()
+        _ = try await control(.staticText, label: "Hello from sidebar-test")
+        let cli = try RitaRuntimeCore(config: await core.config)
+        _ = await cli.discoverPlugins(projectRoot: root.path)
+        _ = try await cli.setPluginEnabled(id: plugin.id, enabled: false)
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        _ = try await control(.button, label: AgentOffice.name)
+        XCTAssertNil(store.sidebarPanel)
     }
 
     private func waitForDismissal() async throws {

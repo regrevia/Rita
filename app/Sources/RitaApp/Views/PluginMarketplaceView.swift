@@ -372,11 +372,11 @@ struct PluginMarketplaceView: View {
                     }
                     .foregroundStyle(.secondary).help(folder.path)
                     Spacer(minLength: 0)
+                    if plugin.manifest.inspectorPanels.contains(where: { $0.renderMode == .declarative }) {
+                        RitaIconButton("play", help: L10n.pick("预览面板", "Preview panel")) { preview = plugin }
+                            .disabled(!plugin.enabled)
+                    }
                     if developer {
-                        if plugin.manifest.inspectorPanels.contains(where: { $0.renderMode == .declarative }) {
-                            RitaIconButton("play", help: L10n.pick("预览面板", "Preview panel")) { preview = plugin }
-                                .disabled(!plugin.enabled)
-                        }
                         RitaIconButton("arrow.clockwise", help: L10n.pick("重新检查并加载", "Check and reload")) { check(folder) }
                     }
                     pluginSwitch(plugin)
@@ -465,6 +465,16 @@ private struct PluginPreview: View {
                 Toggle(L10n.pick("实时预览", "Live Preview"), isOn: $live)
                     .toggleStyle(.switch).labelsHidden().controlSize(.small)
                     .help(L10n.pick("保存入口文件时运行插件", "Run plugin when the entry file changes"))
+                let panel = SidebarPanel(plugin, panelID: panelID)
+                let pinned = store.sidebarPanel == panel
+                if pinned || (store.selectedProject != nil && descriptor.map(SidebarPanel.accepts) == true) {
+                    RitaIconButton(pinned ? "pin.fill" : "pin", help: pinned
+                        ? L10n.pick("从侧栏移除", "Remove from Sidebar")
+                        : L10n.pick("固定到项目侧栏", "Pin to Project Sidebar")) {
+                        store.pinPanel(pinned ? nil : panel)
+                    }
+                    .disabled(rendering)
+                }
                 RitaIconButton("arrow.clockwise", help: L10n.pick("刷新预览", "Refresh preview")) { revision += 1 }
                     .disabled(rendering)
                 Button(L10n.pick("完成", "Done")) { dismiss() }
