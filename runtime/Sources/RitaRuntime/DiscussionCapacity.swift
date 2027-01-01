@@ -1,5 +1,41 @@
+import Darwin
 import Foundation
 import RitaProtocol
+
+/// Hardware inputs that bound how many agent processes can safely share the CPU.
+/// Logical cores count SMT threads, so they cannot be used as a proxy for physical work capacity.
+struct DiscussionHardwareProfile: Sendable, Equatable {
+    let physicalCores: Int
+    let logicalCores: Int
+    let isLowPowerMode: Bool
+
+    static func current() -> Self {
+        let logical = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        return Self(
+            physicalCores: physicalCoreCount(fallback: logical),
+            logicalCores: logical,
+            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+    }
+
+    /// Leaves at least one physical core for the UI and CLI child processes, and never exceeds
+    /// half the logical threads. Low Power Mode keeps at most two discussions in flight.
+    var initialCeiling: Int {
+        let physical = max(1, physicalCores)
+        let logical = max(physical, logicalCores)
+        let base = min(4, max(1, min(physical - 1, logical / 2)))
+        return isLowPowerMode ? min(base, 2) : base
+    }
+
+    private static func physicalCoreCount(fallback logical: Int) -> Int {
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("hw.physicalcpu", &count, &size, nil, 0) == 0, count > 0 else {
+            return max(1, logical / 2)
+        }
+        return Int(count)
+    }
+}
 
 /// One global ceiling per runner. Admit the oldest eligible request across engines.
 /// Backoff sleeps outside the queue, so an unavailable provider cannot hold a slot.
@@ -20,8 +56,14 @@ actor DiscussionCapacity {
     private var active = 0
     private var queue: [Waiter] = []
 
-    init(processors: Int = ProcessInfo.processInfo.activeProcessorCount) {
-        ceiling = min(4, max(2, processors / 2))
+    init(profile: DiscussionHardwareProfile = .current()) {
+        ceiling = profile.initialCeiling
+    }
+
+    /// Explicit core count for callers that do not inspect the host hardware (treated as physical cores).
+    init(processors: Int) {
+        let cores = max(1, processors)
+        ceiling = DiscussionHardwareProfile(physicalCores: cores, logicalCores: cores, isLowPowerMode: false).initialCeiling
     }
 
     func limit(for engine: EngineID) -> Int { windows[engine]?.limit ?? ceiling }
