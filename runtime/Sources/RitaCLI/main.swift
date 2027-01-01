@@ -92,7 +92,15 @@ struct RitaCLIMain {
             throw RelayClientError.usage
         }
         let client = RitaRelayClient()
-        let snapshot = try await client.status(threadID: args[1])
+        let snapshot: RelaySelection
+        do {
+            snapshot = try await client.status(threadID: args[1])
+        } catch RelayClientError.conflict where args[0] == "status" {
+            guard try await client.threads().contains(where: {
+                $0.id == args[1] && ($0.botID ?? "").isEmpty && $0.worktreePath != "__direct_bot__"
+            }) else { throw RelayClientError.conflict }
+            return try output(["threadID": args[1], "status": "idle"])
+        }
         if args[0] == "status" { return try output(snapshot) }
         let target = args[2].lowercased()
         let engine = EngineID(rawValue: target)
@@ -129,6 +137,7 @@ struct RitaCLIMain {
     private static func cmdChat(core: RitaRuntimeCore, args: [String]) async throws {
         var engine: EngineID = .claude
         var explicitEngine = false
+        var readOnly = false
         var model: String? = nil
         var threadIDArg: String? = nil
         var workdir: String = FileManager.default.currentDirectoryPath
@@ -151,7 +160,10 @@ struct RitaCLIMain {
                     throw PipelineError.validation("\(arg) 缺少有效参数")
                 }
             }
-            if (arg == "-e" || arg == "--engine") && i + 1 < args.count {
+            if promptParts.isEmpty && arg == "--read-only" {
+                readOnly = true
+                i += 1
+            } else if (arg == "-e" || arg == "--engine") && i + 1 < args.count {
                 guard let parsed = EngineID(rawValue: args[i + 1].lowercased()) else {
                     throw PipelineError.validation("未知 Agent")
                 }
@@ -176,11 +188,12 @@ struct RitaCLIMain {
 
         let prompt = promptParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
-            fputs("用法: rita chat [-e codex|claude|antigravity|dsh|workbuddy] [-m model] [-t thread_id] \"<prompt>\"\n", stderr)
+            fputs("用法: rita chat [--read-only] [-e codex|claude|antigravity|dsh|workbuddy] [-m model] [-t thread_id] \"<prompt>\"\n", stderr)
             Darwin.exit(1)
         }
 
         let draft = try ChatPlugin(prompt)
+        if readOnly && draft != nil { throw PipelineError.validation("只读讨论不能创建插件") }
         workdir = URL(fileURLWithPath: (workdir as NSString).expandingTildeInPath).standardizedFileURL.path
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: workdir, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -222,7 +235,7 @@ struct RitaCLIMain {
         let participantKey = "engine:\(engine.rawValue)"
         if model == nil { model = try await core.store.preferredModel(thread: thread, participant: participantKey) }
         if draft != nil { _ = await core.discoverPlugins(projectRoot: workdir) }
-        let existingBinding = draft == nil ? try await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)?
+        let existingBinding = draft == nil && !readOnly ? try await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)?
             .matching(model: model, directory: workdir) : nil
         let history = draft == nil ? try await core.store.chatHistory(threadID: thread.id, participant: participantKey) : []
         let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
@@ -247,7 +260,7 @@ struct RitaCLIMain {
                 print(String(decoding: try RitaJSON.makeEncoder().encode(panel), as: UTF8.self))
             } else {
                 let stream = await core.chatEvents(threadID: thread.id, engine: engine, prompt: prompt,
-                    history: history, binding: existingBinding, directory: workdir, model: model,
+                    history: history, binding: existingBinding, directory: workdir, model: model, readOnly: readOnly,
                     waiting: { waiting in
                         if waiting { FileHandle.standardError.write(Data("等待工作区空闲…\n".utf8)) }
                     }
@@ -876,7 +889,7 @@ struct RitaCLIMain {
         用法:
           rita agents                              探测并查看 5 大本地 Agent 状态
           rita quota                               查看实时额度与重置倒计时
-          rita chat [-e <agent>] [-m <model>] [-t <thread>] [-C <dir>] [--] "…"  流式对话（共享 SQLite WAL）
+          rita chat [--read-only] [-e <agent>] [-m <model>] [-t <thread>] [-C <dir>] [--] "…"  流式对话（共享 SQLite WAL）
           rita browser <room> view|open|click|fill|scroll  操作已授权的群浏览器
           rita relay threads                       列出项目会话
           rita relay plan "…"                      预览自然语言分工，不执行

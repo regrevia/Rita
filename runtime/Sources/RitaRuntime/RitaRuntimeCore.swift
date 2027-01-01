@@ -603,8 +603,12 @@ public actor RitaRuntimeCore {
     /// One native chat path for the CLI, direct chats and parallel mentions.
     public func chatEvents(threadID: String, engine: EngineID, prompt: String, history: [ChatHistoryItem],
                            binding: ThreadSessionBinding?, directory: String?, model: String?,
-                           workspaceLease: WorkspaceLease? = nil,
+                           readOnly: Bool = false, workspaceLease: WorkspaceLease? = nil,
                            waiting: @Sendable (Bool) async -> Void = { _ in }) async -> AsyncThrowingStream<CLIStreamEvent, Error> {
+        if readOnly {
+            return freeSpeechEvents(engine, model: model, prompt: Self.chatPrompt(prompt, history: history, binding: nil),
+                                    required: true, directory: directory)
+        }
         let key = "engine:\(engine.rawValue)"
         let resume = binding?.participantKey == key ? binding?.matching(model: model, directory: directory) : nil
         return await streamEngineEvents(engine: engine, prompt: Self.chatPrompt(prompt, history: history, binding: resume),

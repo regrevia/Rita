@@ -547,6 +547,30 @@ final class PipelineCLITests: XCTestCase {
         await slots.release(.codex, .other)
     }
 
+    func testReadOnlyChatUsesProjectToolsWithoutResumingWriter() async throws {
+        let dir = try makeTempDir()
+        let cli = dir.appendingPathComponent("claude")
+        try writeExecutable(at: cli, script: #"""
+        #!/bin/sh
+        echo "$@" > args
+        echo '{"type":"result","result":"ok","session_id":"temporary"}'
+        """#)
+        let core = try makeCore(dir: dir, environment: ["RITA_CLI_CLAUDE_PATH": cli.path])
+        let binding = ThreadSessionBinding(participantKey: "engine:claude", externalSessionID: "writer",
+                                           model: nil, lastSyncedMessageID: "last", worktreePath: dir.path)
+        let events = await core.chatEvents(threadID: "test", engine: .claude, prompt: "review", history: [],
+                                           binding: binding, directory: dir.path, model: nil, readOnly: true)
+        var reply = ""
+        for try await event in events {
+            if case .sessionID = event { XCTFail("Discussion must not replace the writer session") }
+            if case .text(let text) = event { reply += text }
+        }
+        XCTAssertEqual(reply, "ok")
+        let args = try String(contentsOf: dir.appendingPathComponent("args"), encoding: .utf8)
+        XCTAssertTrue(args.contains("--tools Read,Glob,Grep"))
+        XCTAssertFalse(args.contains("--resume"))
+    }
+
     func testDiscussionBoundsRealProcessesWithoutDroppingReplies() async throws {
         let dir = try makeTempDir()
         let cli = dir.appendingPathComponent("claude")
