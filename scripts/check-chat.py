@@ -48,6 +48,9 @@ print(json.dumps(result))
     def calls():
         return [json.loads(line) for line in (root / "calls").read_text().splitlines()]
 
+    for args in [("chat", "--help"), ("chat", "-h"), ("chat", "-e", "claude", "--help")]:
+        assert "rita chat" in run(*args)
+    assert not (root / "calls").exists()
     chat = ("chat", "-t", "test")
     assert run(*chat, "-e", "claude", "-m", "fixture", "first").strip() == "OK"
     state = json.loads(run("state", "dump", "--fields", "project_models"))

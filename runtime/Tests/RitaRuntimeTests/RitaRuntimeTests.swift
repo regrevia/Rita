@@ -941,6 +941,14 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(ready, false)
     }
 
+    func testDSHConnectionErrorsStayActionableWithoutExposingEndpoints() {
+        for (message, reason) in [("proxy returned 502", "代理"), ("TIMEOUT: request timed out", "请求超时")] {
+            let result = CLIRunner.formatCLIError(structuredErrors: [], rawStderr: message + " private.example", engine: .dsh)
+            XCTAssertTrue(result.contains(reason))
+            XCTAssertFalse(result.contains("private.example"))
+        }
+    }
+
     func testTurnGitBoundsStalledMetadataAndLargeOutput() throws {
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2470,7 +2478,9 @@ final class RitaRuntimeTests: XCTestCase {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("dsh")
-        try "#!/bin/sh\nfor i in 1 2 3 4; do sleep 0.2; printf x; done\n".write(to: file, atomically: true, encoding: .utf8)
+        // Emit immediately so cold shell startup doesn't consume the first heartbeat.
+        // The stream still outlives the idle deadline and must renew it repeatedly.
+        try "#!/bin/sh\nprintf x; for i in 1 2 3 4; do sleep 0.2; printf x; done\n".write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         var runner = CLIRunner(prober: EngineProber(environment: [EngineID.dsh.envOverrideKey: file.path]))
         runner.idleTimeout = .milliseconds(550)
@@ -2478,7 +2488,7 @@ final class RitaRuntimeTests: XCTestCase {
         for try await event in runner.streamEvents(engine: .dsh, prompt: "test", workingDirectory: dir.path) {
             if case .text(let text) = event { reply += text }
         }
-        XCTAssertEqual(reply, "xxxx")
+        XCTAssertEqual(reply, "xxxxx")
     }
 
     func testSilentWorkBuddyStopsWithoutReplayEvenWhenIgnoringTermination() async throws {

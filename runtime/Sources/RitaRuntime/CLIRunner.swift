@@ -753,6 +753,15 @@ public struct CLIRunner: Sendable {
            rawStderr.localizedCaseInsensitiveContains("provider") {
             return "DSH headless 未配置供应商凭据，请检查 DSH 的 headless 配置后重试。"
         }
+        if engine == .dsh, structuredErrors.isEmpty {
+            let detail = rawStderr.lowercased()
+            if detail.contains("proxy"), detail.contains("502") {
+                return "DSH 代理返回 502，请检查供应商地址和代理设置。"
+            }
+            if detail.contains("timed out") || detail.contains("etimedout") {
+                return "DSH 请求超时，请检查供应商连接。使用内网服务时请确认公司网络已连接。"
+            }
+        }
         let cleanedStderrLines = rawStderr
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

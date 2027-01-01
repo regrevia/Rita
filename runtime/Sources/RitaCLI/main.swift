@@ -12,6 +12,12 @@ struct RitaCLIMain {
             return
         }
 
+        if ["-h", "--help", "help"].contains(command) ||
+            (args.count == 2 && ["-h", "--help"].contains(args[1])) {
+            printUsage()
+            return
+        }
+
         do {
             if command == "relay" {
                 try await cmdRelay(Array(args.dropFirst()))
@@ -39,8 +45,6 @@ struct RitaCLIMain {
                 try await cmdServe(core: core)
             case "web":
                 try await cmdWeb(core: core, args: Array(args.dropFirst()))
-            case "-h", "--help", "help":
-                printUsage()
             default:
                 fputs("未知命令: \(command)\n\n", stderr)
                 printUsage()
@@ -124,6 +128,10 @@ struct RitaCLIMain {
             if arg == "--" {
                 promptParts += args.dropFirst(i + 1)
                 break
+            }
+            if promptParts.isEmpty && (arg == "--help" || arg == "-h") {
+                printUsage()
+                return
             }
             if ["-e", "--engine", "-m", "--model", "-t", "--thread", "-C", "--dir"].contains(arg) {
                 guard i + 1 < args.count, !args[i+1].hasPrefix("-"),
@@ -858,7 +866,7 @@ struct RitaCLIMain {
         用法:
           rita agents                              探测并查看 5 大本地 Agent 状态
           rita quota                               查看实时额度与重置倒计时
-          rita chat [-e <agent>] [-m <model>] "…"  流式对话（共享 SQLite WAL）
+          rita chat [-e <agent>] [-m <model>] [-t <thread>] [-C <dir>] [--] "…"  流式对话（共享 SQLite WAL）
           rita relay threads                       列出项目会话
           rita relay plan "…"                      预览自然语言分工，不执行
           rita relay start <thread> "…"            在已有群聊中启动明确分工
