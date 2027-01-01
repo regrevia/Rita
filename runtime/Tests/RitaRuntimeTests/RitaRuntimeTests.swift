@@ -2393,7 +2393,8 @@ final class RitaRuntimeTests: XCTestCase {
             try "#!/bin/sh\necho start >> calls\nexec sleep 10\n".write(to: file, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
             var runner = CLIRunner(prober: EngineProber(environment: [engine.envOverrideKey: file.path]))
-            runner.idleTimeout = .milliseconds(300)
+            // Allow cold script launch before checking that a silent process is never replayed.
+            runner.idleTimeout = .seconds(2)
             do {
                 for try await _ in runner.streamEvents(engine: engine, prompt: "test", workingDirectory: dir.path) {}
                 XCTFail("Expected timeout")
@@ -2434,7 +2435,7 @@ final class RitaRuntimeTests: XCTestCase {
         try script.write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         var runner = CLIRunner(prober: EngineProber(environment: ["RITA_CLI_WORKBUDDY_PATH": file.path]))
-        runner.idleTimeout = .milliseconds(400)
+        runner.idleTimeout = .seconds(2)
         let start = ContinuousClock.now
         do {
             for try await _ in runner.streamEvents(engine: .workbuddy, prompt: "test", workingDirectory: dir.path) {}
@@ -2442,7 +2443,7 @@ final class RitaRuntimeTests: XCTestCase {
         } catch CLIRunnerError.processFailed(let code, _) {
             XCTAssertEqual(code, 124)
         }
-        XCTAssertLessThan(start.duration(to: .now), .seconds(4))
+        XCTAssertLessThan(start.duration(to: .now), .seconds(6))
         let calls = try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8).split(separator: "\n")
         XCTAssertEqual(calls.count, 1)
         let pid = try XCTUnwrap(Int32(try XCTUnwrap(calls.first)))

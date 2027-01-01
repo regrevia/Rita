@@ -3139,6 +3139,16 @@ public actor SQLiteStore {
         }
     }
 
+    func completePipelineStep(_ run: PipelineRunRecord, stepRunID: String) throws {
+        try withDirectWriteTransaction { _, _ in
+            try updatePipelineRun(run, whileRunning: true)
+            let id = run.id + String(format: "-%03d-", run.currentStepIndex - 1) + stepRunID
+            _ = try insertMessage(MessageRecord(id: id, threadID: run.threadID, role: .assistant,
+                                                content: run.lastOutput, runID: stepRunID))
+            try finishRun(id: stepRunID, status: .completed, exitCode: 0, errorMessage: nil)
+        }
+    }
+
     func saveVerification(_ run: PipelineRunRecord, message: String) throws {
         try withDirectWriteTransaction { _, _ in
             try updatePipelineRun(run, whileRunning: true)
@@ -3247,6 +3257,24 @@ public actor SQLiteStore {
         return sqlite3_changes(db) == 1
     }
 
+    // The owner lease must be held. Never infer step ownership from a shared thread or engine.
+    func retirePipelineSteps(_ id: String) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        var stmt: OpaquePointer?
+        let sql = """
+        UPDATE runs SET status = 'cancelled', exit_code = 130, finished_at = ?
+        WHERE status = 'running' AND id GLOB ? AND thread_id = (SELECT thread_id FROM pipeline_runs WHERE id = ?)
+        """
+        guard UUID(uuidString: id) != nil, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, formatDate(Date()))
+        bindText(stmt, 2, id + ":*")
+        bindText(stmt, 3, id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw SQLiteStoreError.stepFailed(lastError(db)) }
+    }
+
     public func recoverStalePipelines() throws -> Int {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         var stmt: OpaquePointer?
@@ -3262,7 +3290,10 @@ public actor SQLiteStore {
         for id in ids {
             guard let owner = try WorkspaceLease.pipeline(database: path, id: id) else { continue }
             defer { withExtendedLifetime(owner) {} }
-            if try cancelPipeline(id, reason: "进程异常退出后已自动回收") { count += 1 }
+            try withDirectWriteTransaction { _, _ in
+                try retirePipelineSteps(id)
+                if try cancelPipeline(id, reason: "进程异常退出后已自动回收") { count += 1 }
+            }
         }
         return count
     }

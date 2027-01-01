@@ -122,3 +122,20 @@ echo '{"type":"result","result":"reviewed"}'
     run(*preview, reject=True)
     print("PASS panel preview, approval, edited source, response validation and limits")
     print("PASS plugin approval, handoff, pause, resume without replay, history and guarded merge")
+
+    # An interrupted reply write must not advance the resume cursor.
+    git("rm", "-q", "result.json")
+    git("commit", "-qm", "reset fixture")
+    with sqlite3.connect(root / "data/rita.db") as db:
+        db.execute("""CREATE TRIGGER interrupt_reply BEFORE INSERT ON messages
+                      WHEN NEW.content='reviewed' BEGIN SELECT RAISE(ABORT, 'offline fault'); END""")
+    events = [json.loads(line) for line in run("run", *config, reject=True).splitlines()]
+    rid = events[-1]["run_id"]
+    record, = json.loads(run("run", "status", rid, "--json"))
+    assert record["status"] == "failed" and record["current_step_index"] == 1, record
+    assert record["last_output"].strip() == "review-this"
+    with sqlite3.connect(root / "data/rita.db") as db:
+        db.execute("DROP TRIGGER interrupt_reply")
+    resumed = [json.loads(line) for line in run("run", "resume", rid, "--json", reject=True).splitlines()]
+    assert [e["engine"] for e in resumed if e["type"] == "start"] == ["claude"], resumed
+    print("PASS workflow checkpoints survive interrupted reply storage")

@@ -2187,7 +2187,7 @@ final class AppStore {
             let gitTruth = needsGitContext ? await Task.detached {
                 workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
             }.value : nil
-            await withTaskGroup(of: Void.self) { group in
+            await withTaskGroup(of: Bool.self) { group in
                 for item in placeholders {
                     group.addTask {
                         await self.runParallelMentionedResponse(
@@ -2201,6 +2201,10 @@ final class AppStore {
                         )
                     }
                 }
+                // The last bubble alone cannot tell us whether the entire batch succeeded.
+                var complete = true
+                for await succeeded in group where !succeeded { complete = false }
+                if !complete && !Task.isCancelled { self.speakerChoices[threadID] = nil }
             }
         }
     }
@@ -2214,7 +2218,7 @@ final class AppStore {
         workingDirectory: String?,
         threadID: String,
         core: RitaRuntimeCore
-    ) async {
+    ) async -> Bool {
         let streamKey = StreamingMessageBatcher.Key(threadID: threadID, messageID: workItem.messageID)
         defer {
             streamingBatcher.flush(streamKey)
@@ -2257,14 +2261,14 @@ final class AppStore {
             }
             if !Task.isCancelled { try RitaRuntimeCore.requireChatReply(accumulated) }
             var persistedID: String?
-            if !accumulated.isEmpty,
-               (try? await core.insertMessage(MessageRecord(
+            if !accumulated.isEmpty {
+                _ = try await core.insertMessage(MessageRecord(
                     id: workItem.messageID,
                     threadID: threadID,
                     role: .assistant,
                     content: accumulated,
                     runID: workItem.runID
-               ))) != nil {
+                ))
                 persistedID = workItem.messageID
             }
             let finalStatus: RunStatus = Task.isCancelled ? .cancelled : .completed
@@ -2286,12 +2290,13 @@ final class AppStore {
                     )
                 )
             }
-            try? await core.finishRun(
+            try await core.finishRun(
                 id: workItem.runID,
                 status: finalStatus,
                 exitCode: finalStatus == .cancelled ? 130 : 0,
                 errorMessage: nil
             )
+            return finalStatus == .completed
         } catch {
             if Task.isCancelled {
                 await preserveCancelledResponse(
@@ -2309,6 +2314,7 @@ final class AppStore {
                     message.errorText = error.localizedDescription
                 }
             }
+            return false
         }
     }
 
@@ -2792,14 +2798,14 @@ final class AppStore {
                 }
 
                 var persistedID: String?
-                if !accumulated.isEmpty,
-                   (try? await core.insertMessage(MessageRecord(
+                if !accumulated.isEmpty {
+                    _ = try await core.insertMessage(MessageRecord(
                         id: assistantMsgID,
                         threadID: threadID,
                         role: .assistant,
                         content: accumulated,
                         runID: runID
-                   ))) != nil {
+                    ))
                     persistedID = assistantMsgID
                 }
                 if let persistedID, let sid = capturedSessionID, !sid.isEmpty {

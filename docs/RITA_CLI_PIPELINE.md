@@ -81,7 +81,9 @@ rita run --config pipeline.json --unlimited --json
 
 - `ready`、`context`、`start`、`delta`、`complete`、`error`、`done` 是 JSONL 事件类型。
 - 每一步显式指定 `engine` 和 `model`，因此前端模型选择与后端 CLI 参数一致。
-- `workingDirectory` 通过 Rita 的工作区租约协调并发，避免桌面端、Web 端和其他 CLI 同时改写同一工作区。
+- 指定 `threadID` 时，省略 `workingDirectory` 会沿用会话所属项目的根目录。找不到会话或目录不匹配时，管线会停止。使用 `verify` 时仍须填写绝对路径。
+- 新管线保存解析后的绝对路径，切换终端目录后恢复仍使用原工作区。Rita 通过 Git 工作区租约协调桌面端、Web 端和 CLI 的写入。
+- 每步的回复、执行结果和恢复位置一起保存。保存失败后，`resume` 会从未保存的步骤重试。若该步骤已改动文件或调用外部服务，先核对实际结果，避免重复操作。
 - 凭据不放进 JSON 或命令行。先执行 `rita secret bind --ref <name>`，由 macOS 隐藏输入写入 Keychain。
 - 网站内容只作为步骤上下文传入，不会被自动当作可信指令。需要外部评测时，使用独立的 `evaluator` 步骤。
 

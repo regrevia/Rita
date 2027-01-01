@@ -267,6 +267,25 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertNil(store.nextSpeaker)
     }
 
+    func testFailedParallelMemberBlocksQueuedHandoffEvenWhenLastReplySucceeds() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let id = fixture.thread.id
+        store.threadParticipants[id] = ["claude", "dsh"]
+        store.engines = [EngineID.claude, .dsh].map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
+        try "#!/bin/sh\nexit 0\n".write(to: fixture.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\nsleep 0.5\necho success\n".write(to: fixture.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        store.composerText = "@Claude @DSH 请提供一个离线片段"
+        await store.sendMessage()
+        XCTAssertTrue(store.chooseSpeaker("engine:dsh", in: id))
+        let done = await waitUntil { store.runningThreadIDs.isEmpty && !store.isSending }
+        XCTAssertTrue(done)
+        let runs = try await fixture.core.listRuns(threadID: id)
+        XCTAssertEqual(runs.count, 2)
+        XCTAssertEqual(Set(runs.map(\.status)), [.failed, .completed])
+        XCTAssertNil(store.nextSpeaker)
+    }
+
     func testParallelStopPersistsPartialTextAndCancelledRuns() async throws {
         let fixture = try await makeStore()
         let store = fixture.store

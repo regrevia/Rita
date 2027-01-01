@@ -416,6 +416,10 @@ public actor RitaRuntimeCore {
 
     public func finishRun(id: String, status: RunStatus, exitCode: Int?, errorMessage: String?) async throws {
         try await store.finishRun(id: id, status: status, exitCode: exitCode, errorMessage: errorMessage)
+        await publishRunCompletion(id: id, status: status)
+    }
+
+    func publishRunCompletion(id: String, status: RunStatus) async {
         await eventBus.publish(
             topic: .runCompleted,
             payload: .object([

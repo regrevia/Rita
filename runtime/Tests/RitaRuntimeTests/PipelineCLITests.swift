@@ -222,8 +222,37 @@ final class PipelineCLITests: XCTestCase {
         var orphan = try XCTUnwrap(saved)
         orphan.status = .running
         try await other.store.updatePipelineRun(orphan)
+        let child = RunRecord(id: id + ":" + UUID().uuidString, threadID: orphan.threadID,
+                              targetKind: "engine", targetID: "dsh", status: .running)
+        let unrelated = RunRecord(threadID: orphan.threadID, targetKind: "engine", targetID: "dsh", status: .running)
+        _ = try await core.insertRun(child)
+        _ = try await core.insertRun(unrelated)
         let reclaimed = try await core.store.recoverStalePipelines()
         XCTAssertEqual(reclaimed, 1)
+        let runs = try await core.listRuns(threadID: orphan.threadID)
+        XCTAssertEqual(runs.first { $0.id == child.id }?.status, .cancelled)
+        XCTAssertEqual(runs.first { $0.id == unrelated.id }?.status, .running)
+    }
+
+    func testPipelineUsesRequestedThreadDirectoryAndRejectsMissingThread() async throws {
+        let dir = try makeTempDir()
+        let script = dir.appendingPathComponent("dsh")
+        try writeExecutable(at: script, script: "#!/bin/sh\npwd -P\n")
+        let core = try makeCore(dir: dir, environment: ["RITA_CLI_DSH_PATH": script.path, "PATH": "/bin"])
+        let project = try await core.createProject(CreateProjectRequest(name: "test", rootPath: dir.path))
+        let thread = try await core.createThread(CreateThreadRequest(projectID: project.id, title: "test", engineID: .dsh))
+        let step = PipelineStep(engine: .dsh, prompt: "directory")
+        let config = PipelineConfig(isolation: .inPlace, threadID: thread.id, steps: [step])
+        let output = try await PipelineRunner.execute(core: core, config: config) { _ in }
+        let cwd = URL(fileURLWithPath: output.trimmingCharacters(in: .whitespacesAndNewlines))
+        XCTAssertEqual(cwd.resolvingSymlinksInPath().path, dir.resolvingSymlinksInPath().path)
+        do {
+            let missing = PipelineConfig(workingDirectory: dir.path, threadID: "missing", steps: [step])
+            _ = try await PipelineRunner.execute(core: core, config: missing) { _ in }
+            XCTFail("Must not create a replacement conversation")
+        } catch PipelineError.validation { }
+        let threads = try await core.store.listThreads()
+        XCTAssertEqual(threads.map(\.id), [thread.id])
     }
 
     func testPipelineTimeoutErrorInterpolatesStepLabelAndSeconds() async throws {

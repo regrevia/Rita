@@ -192,7 +192,7 @@ public enum PipelineRunner {
         _ = try validate(config)
         try await validateVerifier(core: core, config: config)
 
-        let threadID = try await ensureThread(core: core, config: config)
+        let (threadID, config) = try await ensureThread(core: core, config: config)
         let runID = UUID().uuidString
         let allSteps = config.allSteps
         let specData = try RitaJSON.makeEncoder().encode(config)
@@ -266,9 +266,11 @@ public enum PipelineRunner {
         guard let specData = record.specJSON.data(using: .utf8) else {
             throw PipelineError.validation("无法解析保存的管线配置")
         }
-        let config = try RitaJSON.makeDecoder().decode(PipelineConfig.self, from: specData)
-        _ = try validate(config)
+        let saved = try RitaJSON.makeDecoder().decode(PipelineConfig.self, from: specData)
+        _ = try validate(saved)
+        let (_, config) = try await ensureThread(core: core, config: saved, existingID: record.threadID)
         try await validateVerifier(core: core, config: config)
+        try await core.store.retirePipelineSteps(runID)
         record.status = .running
         record.errorMessage = nil
         record.updatedAt = Date()
@@ -404,27 +406,26 @@ public enum PipelineRunner {
             try await core.store.updatePipelineRun(record, whileRunning: true)
             await publishEvent(core: core, record: record)
 
-            let stepRunID = UUID().uuidString
-            _ = try? await core.insertRun(RunRecord(
-                id: stepRunID,
-                threadID: record.threadID,
-                targetKind: "engine",
-                targetID: step.engine.rawValue,
-                status: .running
-            ))
-
+            let stepRunID = record.id + ":" + UUID().uuidString
             let prompt = renderPrompt(step.prompt, website: config.website, previous: previous)
-            onEvent(PipelineEvent(
-                type: "start",
-                runID: record.id,
-                step: label,
-                engine: step.engine.rawValue,
-                model: step.model,
-                text: step.role,
-                unlimited: unlimited
-            ))
             do {
                 try Task.checkCancellation()
+                _ = try await core.insertRun(RunRecord(
+                    id: stepRunID,
+                    threadID: record.threadID,
+                    targetKind: "engine",
+                    targetID: step.engine.rawValue,
+                    status: .running
+                ))
+                onEvent(PipelineEvent(
+                    type: "start",
+                    runID: record.id,
+                    step: label,
+                    engine: step.engine.rawValue,
+                    model: step.model,
+                    text: step.role,
+                    unlimited: unlimited
+                ))
                 let result = try await runStep(
                     core: core,
                     runID: record.id,
@@ -438,26 +439,15 @@ public enum PipelineRunner {
                     timeoutOverrideSeconds: timeoutOverrideSeconds,
                     onEvent: onEvent
                 )
+                try Task.checkCancellation()
+                var completed = record
+                completed.lastOutput = result.output
+                completed.currentStepIndex = index + 1
+                completed.updatedAt = Date()
+                try await core.store.completePipelineStep(completed, stepRunID: stepRunID)
+                record = completed
                 previous = result.output
-                record.lastOutput = previous
-                record.currentStepIndex = index + 1
-                record.updatedAt = Date()
-                try await core.store.updatePipelineRun(record, whileRunning: true)
-
-                try? await core.finishRun(id: stepRunID, status: .completed, exitCode: 0, errorMessage: nil)
-
-                // Persist step output linked to RunRecord so Desktop & Web restore true authorKey.
-                if !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let msg = MessageRecord(
-                        id: record.id + String(format: "-%03d-", index) + stepRunID,
-                        threadID: record.threadID,
-                        role: .assistant,
-                        content: previous,
-                        runID: stepRunID,
-                        authorKey: "engine:\(step.engine.rawValue)"
-                    )
-                    _ = try await core.insertMessage(msg)
-                }
+                await core.publishRunCompletion(id: stepRunID, status: .completed)
             } catch {
                 let isCancel = error is CancellationError || (error as? PipelineError) == .cancelled
                 try? await core.finishRun(
@@ -623,22 +613,40 @@ public enum PipelineRunner {
         }
     }
 
-    private static func ensureThread(core: RitaRuntimeCore, config: PipelineConfig) async throws -> String {
-        let dir = config.workingDirectory ?? FileManager.default.currentDirectoryPath
+    private static func ensureThread(core: RitaRuntimeCore, config: PipelineConfig,
+                                     existingID: String? = nil) async throws -> (String, PipelineConfig) {
         let projects = try await core.listProjects()
-        if let requested = config.threadID, let thread = try await core.store.listThreads(threadID: requested).first {
-            guard config.workingDirectory == nil || projects.contains(where: { $0.id == thread.projectID && $0.rootPath == dir }) else {
+        let requested = existingID ?? config.threadID
+        let dir: String
+        if let requested {
+            guard let thread = try await core.store.listThreads(threadID: requested).first,
+                  let project = projects.first(where: { $0.id == thread.projectID }) else {
+                throw PipelineError.validation("找不到指定的会话或项目")
+            }
+            dir = project.rootPath
+            if let path = config.workingDirectory,
+               URL(fileURLWithPath: path).standardizedFileURL.path != URL(fileURLWithPath: dir).standardizedFileURL.path {
                 throw PipelineError.validation("会话不属于当前工作区")
             }
-            return requested
+        } else {
+            dir = config.workingDirectory ?? FileManager.default.currentDirectoryPath
         }
+        let root = URL(fileURLWithPath: dir).standardizedFileURL.path
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw PipelineError.validation("工作目录不存在")
+        }
+        let resolved = PipelineConfig(name: config.name, workingDirectory: root, isolation: config.isolation,
+                                      website: config.website, threadID: requested, evaluator: config.evaluator,
+                                      verify: config.verify, steps: config.steps)
+        if let requested { return (requested, resolved) }
         let project: ProjectRecord
-        if let existing = projects.first(where: { $0.rootPath == dir }) {
+        if let existing = projects.first(where: { $0.rootPath == root }) {
             project = existing
         } else {
             let name = URL(fileURLWithPath: dir).lastPathComponent
             project = try await core.createProject(
-                CreateProjectRequest(name: name.isEmpty ? "Pipeline" : name, rootPath: dir)
+                CreateProjectRequest(name: name.isEmpty ? "Pipeline" : name, rootPath: root)
             )
         }
         let firstEngine = config.steps.first?.engine
@@ -651,7 +659,7 @@ public enum PipelineRunner {
             ),
             members: members
         )
-        return thread.id
+        return (thread.id, resolved)
     }
 
     private static func resolveGitRoot(_ path: String) -> String? {
