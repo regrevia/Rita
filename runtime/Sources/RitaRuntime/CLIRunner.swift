@@ -131,7 +131,7 @@ public struct CLIRunner: Sendable {
                 do {
                     while true {
                         try Task.checkCancellation()
-                        if discussion { try await capacity.acquire() }
+                        if discussion { try await capacity.acquire(engine) }
                         do {
                             try Task.checkCancellation()
                             // Deliver deltas directly. Only process completion crosses the retry loop.
@@ -140,12 +140,12 @@ public struct CLIRunner: Sendable {
                             let completion = attempt(engine, isolated ? "/usr/bin/sandbox-exec" : execPath, launchArgs, env, workingDirectory, resumed: resumed, workspaceLease: workspaceLease, output: continuation)
                             for try await _ in completion {}
                             try Task.checkCancellation()
-                            if discussion { await capacity.release(.success) }
+                            if discussion { await capacity.release(engine, .success) }
                             continuation.finish()
                             return
                         } catch let failure as BeforeWork {
                             if failure.error.isStaleSession {
-                                if discussion { await capacity.release(.other) }
+                                if discussion { await capacity.release(engine, .other) }
                                 guard resumed != nil, let freshPrompt else { throw failure.error }
                                 try Task.checkCancellation()
                                 try await onStale()
@@ -158,12 +158,12 @@ public struct CLIRunner: Sendable {
                             retry += 1
                             let delay = CLIRetry.delay(failure.error.localizedDescription, retry: retry,
                                                        waited: waited, jitter: .random(in: 0.85...1.15))
-                            if discussion { await capacity.release(delay == nil ? .other : .transientFailure) }
+                            if discussion { await capacity.release(engine, delay == nil ? .other : .transientFailure) }
                             guard let delay else { throw failure.error }
                             waited += delay
                             try await Task.sleep(for: .seconds(delay))
                         } catch {
-                            if discussion { await capacity.release(.other) }
+                            if discussion { await capacity.release(engine, .other) }
                             throw error
                         }
                     }
@@ -418,6 +418,10 @@ public struct CLIRunner: Sendable {
                 return args
             }
             var args = ["exec", "--skip-git-repo-check", "--color", "never", "--json"]
+            if discussion {
+                // One-shot turns never resume. Keep skill discovery without preloading descriptions.
+                args += ["--ephemeral", "-c", "features.omit_skill_descriptions=true"]
+            }
             switch permissionMode {
             case .ask:
                 args.append(contentsOf: ["--sandbox", "read-only"])

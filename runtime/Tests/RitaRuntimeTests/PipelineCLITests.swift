@@ -465,8 +465,8 @@ final class PipelineCLITests: XCTestCase {
 
     func testDiscussionCapacityBacksOffRecoversAndCancelsWaiters() async throws {
         let slots = DiscussionCapacity(processors: 12)
-        for _ in 0..<4 { try await slots.acquire() }
-        let cancelled = Task { try await slots.acquire() }
+        for _ in 0..<4 { try await slots.acquire(.codex) }
+        let cancelled = Task { try await slots.acquire(.codex) }
         await Task.yield()
         cancelled.cancel()
         do {
@@ -475,15 +475,39 @@ final class PipelineCLITests: XCTestCase {
         } catch is CancellationError {}
         var limits: [Int] = []
         for outcome in [DiscussionCapacity.Outcome.transientFailure, .transientFailure, .other, .other] {
-            await slots.release(outcome)
-            limits.append(await slots.limit)
+            await slots.release(.codex, outcome)
+            limits.append(await slots.limit(for: .codex))
         }
         for _ in 0..<6 {
-            try await slots.acquire()
-            await slots.release(.success)
-            limits.append(await slots.limit)
+            try await slots.acquire(.codex)
+            await slots.release(.codex, .success)
+            limits.append(await slots.limit(for: .codex))
         }
         XCTAssertEqual(limits, [2, 1, 1, 1, 2, 2, 3, 3, 3, 4])
+    }
+
+    func testThrottledEngineDoesNotBlockOtherDiscussionWaiters() async throws {
+        let slots = DiscussionCapacity(processors: 4)
+        try await slots.acquire(.codex)
+        try await slots.acquire(.codex)
+        let blocked = Task { try await slots.acquire(.codex) }
+        await Task.yield()
+        await slots.release(.codex, .transientFailure)
+        let healthy = try await withThrowingTaskGroup(of: Bool.self) { group in
+            group.addTask { try await slots.acquire(.claude); return true }
+            group.addTask { try await Task.sleep(for: .seconds(2)); return false }
+            defer { group.cancelAll() }
+            return try await group.next()
+        }
+        XCTAssertEqual(healthy, true)
+        if healthy == true { await slots.release(.claude, .success) }
+        let reduced = await slots.limit(for: .codex)
+        let unaffected = await slots.limit(for: .claude)
+        XCTAssertEqual(reduced, 1)
+        XCTAssertEqual(unaffected, 2)
+        await slots.release(.codex, .success)
+        try await blocked.value
+        await slots.release(.codex, .other)
     }
 
     func testDiscussionBoundsRealProcessesWithoutDroppingReplies() async throws {
@@ -683,8 +707,14 @@ final class PipelineCLITests: XCTestCase {
         for engine in [EngineID.claude, .workbuddy, .codex] {
             let args = CLIRunner.buildArguments(engine: engine, prompt: "hello", workingDirectory: nil, discussion: true)
             XCTAssertFalse(args.contains("acceptEdits"))
-            if engine == .codex { XCTAssertTrue(args.contains("read-only")) }
-            else {
+            if engine == .codex {
+                XCTAssertTrue(args.contains("read-only"))
+                XCTAssertTrue(args.contains("--ephemeral"))
+                XCTAssertEqual(args[try XCTUnwrap(args.firstIndex(of: "-c")) + 1], "features.omit_skill_descriptions=true")
+                let normal = CLIRunner.buildArguments(engine: engine, prompt: "hello", workingDirectory: nil)
+                XCTAssertFalse(normal.contains("--ephemeral"))
+                XCTAssertFalse(normal.contains("features.omit_skill_descriptions=true"))
+            } else {
                 XCTAssertEqual(args[try XCTUnwrap(args.firstIndex(of: "--tools")) + 1], "")
                 XCTAssertTrue(args.contains("--strict-mcp-config"))
             }
