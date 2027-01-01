@@ -49,6 +49,9 @@ final class ComposerToolsTests: XCTestCase {
         XCTAssertFalse(store.inspectorTabs.contains { $0.panelID == tool.id })
         store.openComposerTool(tool, revision: store.pluginRevision)
         XCTAssertEqual(store.activeInspectorTab?.panelID, tool.id)
+        store.openNewInspectorStartTab()
+        store.openComposerTool(tool, revision: store.pluginRevision)
+        XCTAssertEqual(store.inspectorTabs.filter { $0.panelID == tool.id }.count, 1)
         XCTAssertEqual(store.composerText, "PRIVATE_DRAFT")
     }
 

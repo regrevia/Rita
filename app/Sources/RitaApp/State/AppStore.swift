@@ -2762,6 +2762,7 @@ final class AppStore {
                 lastErrorMessage = L10n.pick("接力状态已更新，请刷新", "Refresh the relay status")
                 return false
             }
+            detachAbortedWorkspace(closed)
             activeRelayByThread[id] = closed
             return true
         } catch {
@@ -3391,6 +3392,13 @@ final class AppStore {
         await interruptAndResumeRelay(humanPrompt: nil, wasRunning: false, threadID: threadID, core: core)
     }
 
+    // Keep the abandoned branch and files available for recovery, not as the next task's cwd.
+    private func detachAbortedWorkspace(_ run: RelayRunRecord) {
+        guard let path = run.worktreePath,
+              let i = threads.firstIndex(where: { $0.id == run.threadID && $0.worktreePath == path }) else { return }
+        threads[i].worktreePath = nil
+    }
+
     func dismissCurrentRelay() async {
         guard let threadID = selectedThreadID, let core = runtimeCore else { return }
         streams[threadID]?.task.cancel()
@@ -3399,6 +3407,7 @@ final class AppStore {
             stopReason: .humanInterrupt,
             message: ""
         ) {
+            detachAbortedWorkspace(aborted)
             activeRelayByThread[threadID] = aborted
         }
     }

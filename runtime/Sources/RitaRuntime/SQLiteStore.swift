@@ -271,6 +271,8 @@ public actor SQLiteStore {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS ux_active_relay_per_thread
             ON relay_runs(thread_id) WHERE status = 'running';
+        CREATE INDEX IF NOT EXISTS ix_aborted_relay_workspace
+            ON relay_runs(thread_id, worktree_path) WHERE status = 'aborted' AND stop_reason = 'human_interrupt';
         CREATE TABLE IF NOT EXISTS pipeline_runs (
             id TEXT PRIMARY KEY,
             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -584,7 +586,13 @@ public actor SQLiteStore {
     public func listThreads(projectID: String? = nil, threadID: String? = nil) throws -> [ThreadRecord] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         var sql = """
-        SELECT id, project_id, title, engine_id, api_bot_id, bot_id, worktree_path, created_at, updated_at
+        SELECT id, project_id, title, engine_id, api_bot_id, bot_id,
+               CASE WHEN worktree_path IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM relay_runs r WHERE r.thread_id = threads.id
+                     AND r.worktree_path = threads.worktree_path AND r.status = 'aborted'
+                     AND r.stop_reason = 'human_interrupt'
+               ) THEN NULL ELSE worktree_path END,
+               created_at, updated_at
         FROM threads WHERE 1
         """
         if projectID != nil { sql += " AND project_id = ?1" }

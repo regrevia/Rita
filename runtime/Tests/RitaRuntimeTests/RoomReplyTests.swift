@@ -119,6 +119,29 @@ extension RoomReplyTests {
         }
     }
 
+    func testAbandonedRelayDoesNotPinNewRoomTasks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try RitaRuntimeCore(config: RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("db").path,
+                                                            socketPath: nil, tcpAddress: nil, authToken: "offline"))
+        let project = try await core.store.createProject(ProjectRecord(name: "Demo", rootPath: root.path))
+        let path = root.appendingPathComponent("old").path
+        let room = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Room", worktreePath: path))
+        let relay = try await core.store.createRelayRun(RelayRunRecord(threadID: room.id, projectID: project.id,
+            goal: "test", participants: [.init(engineID: .codex, role: "test")], worktreePath: path))
+        let before = try await core.store.listThreads()
+        XCTAssertEqual(before.first?.worktreePath, path)
+        let aborted = try await core.store.abortActiveRelay(threadID: room.id, stopReason: .humanInterrupt)
+        XCTAssertEqual(aborted?.worktreePath, relay.worktreePath)
+        let after = try await core.store.listThreads()
+        XCTAssertEqual(after.count, 1)
+        XCTAssertNil(after.first?.worktreePath)
+        try await core.store.setThreadWorktreePath(threadID: room.id, worktreePath: root.path)
+        let changed = try await core.store.listThreads()
+        XCTAssertEqual(changed.first?.worktreePath, root.path)
+    }
+
     func testSharedGoalLifecycle() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
