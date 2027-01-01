@@ -30,8 +30,14 @@ struct InspectorView: View {
     @State private var chromeStatusNote: String?
     @State private var urlDraft: String = ""
     private var browserController: RoomBrowser { store.browser }
-    @State private var pluginDescriptorByPanelID: [String: UIElementDescriptor] = [:]
-    @State private var pluginErrorByPanelID: [String: String] = [:]
+    @State private var panelRefresh = 0
+    @State private var pluginResult: (key: PanelRequest, descriptor: UIElementDescriptor?, error: String?)?
+    private struct PanelRequest: Equatable {
+        let id: String
+        let root: String?
+        let revision: Int
+        let refresh: Int
+    }
     @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
 
     var body: some View {
@@ -246,14 +252,16 @@ struct InspectorView: View {
     }
 
     private func pluginPanelView(for definition: InspectorPanelDefinition) -> some View {
-        ScrollView {
+        let key = PanelRequest(id: definition.id, root: store.selectedProject?.rootPath, revision: store.pluginRevision, refresh: panelRefresh)
+        let result = pluginResult?.key == key ? pluginResult : nil
+        return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let err = pluginErrorByPanelID[definition.id] {
+                if let err = result?.error {
                     Text(err)
                         .font(.callout)
                         .foregroundStyle(RitaPalette.statusError)
-                } else if let descriptor = pluginDescriptorByPanelID[definition.id] {
-                    if let sandboxURL = extractLoopbackSandboxURL(from: descriptor) {
+                } else if let descriptor = result?.descriptor {
+                    if definition.renderMode == .sandboxWeb, let sandboxURL = extractLoopbackSandboxURL(from: descriptor) {
                         PluginSandboxWebView(url: sandboxURL)
                             .frame(minHeight: 480)
                             .clipShape(RoundedRectangle(cornerRadius: RitaTokens.Radius.md, style: .continuous))
@@ -273,19 +281,16 @@ struct InspectorView: View {
             .padding(16)
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .task(id: "\(definition.id)-\(store.selectedProjectID ?? "")") {
-            await loadPluginPanel(definition)
-        }
-    }
-
-    private func loadPluginPanel(_ definition: InspectorPanelDefinition) async {
-        guard let pluginID = definition.pluginID else { return }
-        do {
-            let desc = try await store.renderPluginPanel(pluginID: pluginID, panelID: definition.id)
-            pluginDescriptorByPanelID[definition.id] = desc
-            pluginErrorByPanelID.removeValue(forKey: definition.id)
-        } catch {
-            pluginErrorByPanelID[definition.id] = error.localizedDescription
+        .task(id: key) {
+            guard let owner = definition.pluginID, store.pluginRoot == key.root else { return }
+            do {
+                let panel = try await store.renderPluginPanel(pluginID: owner, panelID: key.id)
+                guard !Task.isCancelled, key.revision == store.pluginRevision, key.root == store.selectedProject?.rootPath else { return }
+                pluginResult = (key, panel, nil)
+            } catch {
+                guard !Task.isCancelled, key.revision == store.pluginRevision, key.root == store.selectedProject?.rootPath else { return }
+                pluginResult = (key, nil, error.localizedDescription)
+            }
         }
     }
 
@@ -610,7 +615,7 @@ struct InspectorView: View {
                 Task { await fetchChromeTabs() }
             }
         case nil:
-            Task { await loadPluginPanel(def) }
+            if reload { panelRefresh &+= 1 }
         }
     }
 

@@ -194,8 +194,7 @@ public struct CLIRunner: Sendable {
             permissionMode: permissionMode, discussion: discussion, projectDiscussion: projectDiscussion
         )
         var environment = Self.sanitizedEnvironment(from: baseEnvironment)
-        if engine == .codex || engine == .antigravity,
-           let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
+        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
             Self.applyLocalProxy(settings, to: &environment)
         }
         let env = environment
@@ -319,7 +318,7 @@ public struct CLIRunner: Sendable {
                 var observedActivity = false
                 var capturedSessionID: String?
                 var finished = false
-                var lastProgress = ContinuousClock.now
+                var lastProgress = SuspendingClock.now
                 var watchdog: Task<Void, Never>?
             }
             let state = StreamState()
@@ -440,7 +439,10 @@ public struct CLIRunner: Sendable {
                     guard !state.drained else { return true }
                     let data = handle.availableData
                     guard !data.isEmpty else { return true }
-                    state.lock.withLock { state.stderrBuffer.append(data) }
+                    state.lock.withLock {
+                        state.stderrBuffer.append(data)
+                        if state.stderrBuffer.count > 65536 { state.stderrBuffer.removeFirst(state.stderrBuffer.count - 65536) }
+                    }
                     return false
                 }
                 if eof { handle.readabilityHandler = nil }
@@ -521,22 +523,26 @@ public struct CLIRunner: Sendable {
                 state.lock.withLock {
                     guard !state.finished else { return }
                     state.watchdog = Task {
-                        var deadline = ContinuousClock.now + idleTimeout
+                        var deadline = SuspendingClock.now + idleTimeout
                         while !Task.isCancelled {
-                            do { try await Task.sleep(until: deadline, clock: .continuous) }
+                            do { try await Task.sleep(until: deadline, clock: .suspending) }
                             catch { return }
-                            let expired = state.lock.withLock {
+                            let expired = state.lock.withLock { () -> String? in
                                 let limit = state.phase == .tool ? max(idleTimeout, .seconds(300)) : idleTimeout
                                 let expiry = state.lastProgress + limit
                                 deadline = min(expiry, .now + idleTimeout)
-                                guard !state.finished, expiry <= .now else { return false }
+                                guard !state.finished, expiry <= .now else { return nil }
                                 state.finished = true
-                                return true
+                                let diagnostic = String(decoding: state.stderrBuffer, as: UTF8.self) + state.structuredErrors.joined()
+                                if let hint = CLIRetry.connectionHint(diagnostic.lowercased()) { return hint }
+                                if state.phase == .tool { return "工具调用长时间无进展，已停止。请检查工具授权。" }
+                                if state.emittedText { return "回复中断，已保留收到的内容。请检查连接。" }
+                                return "等待回复超时，已停止。请检查 CLI 登录状态和网络连接。"
                             }
-                            if expired {
+                            if let expired {
                                 // A silent CLI may already have changed files. Never replay it.
                                 continuation.finish(throwing: CLIRunnerError.processFailed(
-                                    exitCode: 124, stderr: "\(engine.displayName) 长时间无响应，已停止。"))
+                                    exitCode: 124, stderr: "\(engine.displayName) \(expired)"))
                                 return
                             }
                         }

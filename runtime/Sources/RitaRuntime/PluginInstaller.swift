@@ -90,7 +90,8 @@ public actor PluginInstaller {
         let folder = parent.appendingPathComponent(id, isDirectory: true)
         guard !fm.fileExists(atPath: folder.path) else { throw PluginInstallerError.alreadyExists(folder.path) }
         let manifest = PluginManifest(id: id, name: id, version: "0.1.0", entrypoint: "run.py",
-                                      inspectorPanels: [PluginInspectorPanelManifest(id: "preview", title: id)])
+                                      inspectorPanels: [PluginInspectorPanelManifest(id: "preview", title: id)],
+                                      composerActions: [.init(id: "preview", title: id)])
         let result = panel == nil ? #"{"label": {"text": "Hello from \#(id)", "tone": "neutral"}}"# : #"json.load(open("panel.json", encoding="utf-8"))"#
         let script = """
         import json

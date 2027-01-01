@@ -833,20 +833,28 @@ struct ConversationView: View {
                             .keyboardShortcut("u", modifiers: .command).frame(width: 0, height: 0).opacity(0)
                     }
                     .popover(isPresented: $showAdd, arrowEdge: .bottom) {
-                        RitaMenuList(width: 266 * scale) {
-                            RitaMenuRow(title: "文件和文件夹") {
-                                showAdd = false
-                                DispatchQueue.main.async { pickAttachments() }
-                            } leading: { Image(systemName: "paperclip") }
-                              trailing: { Text("⌘U").font(.caption).foregroundStyle(.secondary) }
-                            if groupThreadID != nil {
-                                RitaMenuRow(title: "目标") {
+                        let revision = store.pluginRevision
+                        let tools = store.composerTools(group: groupThreadID != nil)
+                        let menu = RitaMenuList(width: 286 * scale) {
+                            ForEach(tools) { tool in
+                                RitaMenuRow(title: tool.action.title) {
                                     showAdd = false
-                                    DispatchQueue.main.async { showGoal = true }
-                                } leading: { Image(systemName: "target") }
-                                  trailing: { Text("设置要持续追求的目标").font(.caption).foregroundStyle(.secondary) }
+                                    DispatchQueue.main.async {
+                                        switch tool.id {
+                                        case "core.attachments": pickAttachments()
+                                        case "core.goal": showGoal = true
+                                        default: store.openComposerTool(tool, revision: revision)
+                                        }
+                                    }
+                                } leading: { Image(systemName: tool.action.systemImage) }
+                                trailing: {
+                                    Text(tool.owner ?? (tool.id == "core.attachments" ? "⌘U" : L10n.pick("设置要持续追求的目标", "Set a shared goal")))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
                             }
                         }
+                        if tools.count > 8 { ScrollView { menu }.frame(height: 320 * scale) }
+                        else { menu }
                     }
                     // Quick @Mention button (replaces legacy single-chat Agent dropdown)
                     Button {

@@ -16,13 +16,14 @@ enum MarketplacePanels {
                               _ symbol: String, _ permissions: [String] = ["fs.read"]) -> PluginRegistryEntry {
         PluginRegistryEntry(id: id, name: name, version: "0.1.0", summary: summary, category: category,
                             author: "regrevia", repoURL: "builtin://" + id, systemImage: symbol,
-                            permissions: permissions, slots: ["inspector.pane"])
+                            permissions: permissions, slots: ["inspector.pane", "composer.accessory"])
     }
 
     static func write(_ entry: PluginRegistryEntry, to directory: URL) throws {
         let manifest = PluginManifest(id: entry.id, name: entry.name, version: entry.version,
             description: entry.summary, category: entry.category, entrypoint: "run.py",
             inspectorPanels: [.init(id: entry.id + ".overview", title: entry.name, systemImage: entry.systemImage)],
+            composerActions: [.init(id: entry.id + ".overview", title: entry.name, systemImage: entry.systemImage)],
             permissions: entry.permissions)
         let reader: String
         switch entry.id {

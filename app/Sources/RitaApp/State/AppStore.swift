@@ -1579,8 +1579,6 @@ final class AppStore {
         defer { isUnlagging = false }
 
         if unlagReloadPlugins {
-            // Remove stale plugin-registered panels while keeping core panels intact
-            registeredInspectorPanels.removeAll { $0.pluginID != nil }
             await loadPlugins()
         }
 
@@ -1963,7 +1961,9 @@ final class AppStore {
     }
 
     func activatePanelInCurrentOrNewTab(_ definition: InspectorPanelDefinition) {
-        if let currentID = activeInspectorTab?.id,
+        if let existing = inspectorTabs.first(where: { $0.panelID == definition.id }) {
+            activeInspectorTabID = existing.id
+        } else if let currentID = activeInspectorTab?.id,
            let idx = inspectorTabs.firstIndex(where: { $0.id == currentID }),
            inspectorTabs[idx].panelID == nil {
             // Replace the Start launcher tab in place
@@ -1974,8 +1974,6 @@ final class AppStore {
                 systemImage: definition.systemImage
             )
             activeInspectorTabID = currentID
-        } else if let existing = inspectorTabs.first(where: { $0.panelID == definition.id }) {
-            activeInspectorTabID = existing.id
         } else {
             let newTab = InspectorTabInstance.from(definition: definition)
             inspectorTabs.append(newTab)
@@ -2049,6 +2047,11 @@ final class AppStore {
         let root = selectedProject?.rootPath
         discoveryRequest &+= 1
         let request = discoveryRequest
+        if root != pluginRoot {
+            discoveredPlugins = []
+            registeredInspectorPanels.removeAll { $0.pluginID != nil }
+            prunePluginTabs()
+        }
         if pluginRevision == 0, root != nil {
             let userPlugins = await core.discoverPlugins(projectRoot: nil)
             guard request == discoveryRequest, root == selectedProject?.rootPath else { return }
@@ -2093,6 +2096,14 @@ final class AppStore {
                     )
                 )
             }
+        }
+        prunePluginTabs()
+    }
+
+    private func prunePluginTabs() {
+        let available = Set(registeredInspectorPanels.map(\.id))
+        for tab in inspectorTabs where tab.panelID.map({ !available.contains($0) }) == true {
+            closeInspectorTab(id: tab.id)
         }
     }
 

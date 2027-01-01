@@ -13,5 +13,8 @@
       "tint": "indigo"
     }
   ],
+  "composer_actions": [
+    {"id": "workspace-metrics.overview", "title": "项目概览", "system_image": "chart.bar.xaxis"}
+  ],
   "tool_rules": []
 }
