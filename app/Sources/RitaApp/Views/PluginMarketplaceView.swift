@@ -644,22 +644,3 @@ struct PluginMainCanvasView: View {
         }
     }
 }
-
-/// Clean native Automation view (ready for scheduled prompts & plugin automation hooks).
-struct AutomationOverviewView: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(L10n.t("automation.title"))
-                .font(.title2.weight(.semibold))
-            Text(L10n.t("automation.empty"))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            Spacer()
-        }
-        .frame(maxWidth: RitaTokens.Layout.readingColumnMaxWidth, alignment: .leading)
-        .padding(.horizontal, 32)
-        .padding(.vertical, 24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(nsColor: .textBackgroundColor))
-    }
-}

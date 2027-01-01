@@ -276,6 +276,7 @@ final class AppStore {
         }
     }
 
+    let automations = RoomAutomations()
     var projects: [ProjectRecord] = []
     var threads: [ThreadRecord] = []
     var engines: [EngineRecord] = [] { didSet { if let mobileThread { schedulePhoneUpdate(mobileThread) } } }
@@ -1364,12 +1365,16 @@ final class AppStore {
                 await reloadThreadMessages(threadID: selectedThreadID)
             }
 
+            backgroundProbeTask = Task { [weak self] in await self?.probeEngines() }
+            automations.start(file: URL(fileURLWithPath: config.dbPath + ".automations.json")) { [weak self] job in
+                guard let self else { return .unavailable }
+                return await self.dispatchAutomation(job)
+            }
             configurePhone()
             async let pairing: Void = phone.restoreFromDisk()
             // All non-visual startup work happens after the recent conversation is usable.
             async let controlPlane: Void = startLocalControlPlane(core: core, config: config)
             async let plugins: Void = loadPlugins()
-            backgroundProbeTask = Task { [weak self] in await self?.probeEngines() }
             _ = await (controlPlane, plugins, pairing)
             self.health = try? await core.health()
         } catch {
@@ -2914,10 +2919,29 @@ final class AppStore {
         await submit(NextTurn(preview: preview, send: send), in: threadID)
     }
 
+    private func dispatchAutomation(_ job: RoomAutomation) async -> RoomAutomation.Result {
+        let id = job.thread
+        guard let core = runtimeCore, let thread = threads.first(where: { $0.id == id && $0.projectID == job.project }),
+              !isDirectBotThread(thread), let project = projects.first(where: { $0.id == job.project }) else { return .missing }
+        if engines.isEmpty { await backgroundProbeTask?.value }
+        if messagesByThread[id] == nil { await reloadThreadMessages(threadID: id) }
+        guard streams[id] == nil, nextTurns[id] == nil, activeRelayByThread[id]?.status != .running,
+              activeRelayByThread[id]?.status != .waitingUser, preparingTurns.insert(id).inserted else { return .busy }
+        defer { preparingTurns.remove(id) }
+        guard let engine = orderedOnlineEngines(in: id).first(where: { job.engine == nil || job.engine == $0 }) else { return .offline }
+        let directory = RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)
+        let message = PrototypeMessage(role: .user, authorName: job.name, content: job.prompt)
+        let sent = await sendSingle(message, threadID: id, replyToID: nil, basePrompt: job.prompt, draft: nil,
+                                    selectedBot: nil, selectedEngine: engine, workingDir: directory,
+                                    chosenModel: model(threadID: id, botID: "engine:" + engine.rawValue),
+                                    needsGitContext: false, core: core, automated: true)
+        return sent ? .sent : .unavailable
+    }
+
     private func sendSingle(
         _ userMsg: PrototypeMessage, threadID: String, replyToID: String?, basePrompt: String, draft: ChatPlugin?,
         selectedBot: APIBotRecord?, selectedEngine: EngineID, workingDir: String?,
-        chosenModel: String?, needsGitContext: Bool, core: RitaRuntimeCore, handoff: Bool = false
+        chosenModel: String?, needsGitContext: Bool, core: RitaRuntimeCore, handoff: Bool = false, automated: Bool = false
     ) async -> Bool {
         guard let thread = threads.first(where: { $0.id == threadID }),
               let project = projects.first(where: { $0.id == thread.projectID }),
@@ -3007,12 +3031,13 @@ final class AppStore {
                 let truth = needsGitContext ? await Task.detached {
                     workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
                 }.value : nil
-                let memory = await self.memoryContext(userMsg.content, thread: threadID)
+                let memory = automated && self.selectedProject?.id != project.id ? "" : await self.memoryContext(userMsg.content, thread: threadID)
                 let promptText = truth.map { $0 + "\n\n" + basePrompt } ?? basePrompt
                 try Task.checkCancellation()
                 // Runtime Hook: `before_run` (allows enabled plugins to inject context or inspect the run)
                 var hookedPrompt = promptText
-                let beforeResults = await core.pluginHost.dispatchHook(
+                // Foreground plugins and browser permissions belong to the visible workspace.
+                let beforeResults = automated ? [:] : await core.pluginHost.dispatchHook(
                     .beforeRun,
                     params: .object([
                         "thread_id": .string(threadID),
@@ -3044,7 +3069,7 @@ final class AppStore {
                     }
                 } else {
                     let stream = await core.chatEvents(threadID: threadID, engine: selectedEngine,
-                        prompt: self.browserHint(threadID) + hookedPrompt, history: history, binding: existingBinding, directory: workingDir,
+                        prompt: (automated ? "" : self.browserHint(threadID)) + hookedPrompt, history: history, binding: existingBinding, directory: workingDir,
                         model: chosenModel, workspaceLease: lease)
                     for try await event in stream {
                         if Task.isCancelled { break }
@@ -3112,6 +3137,7 @@ final class AppStore {
                 }
 
                 // Runtime Hook: `after_run` + `on_message` asynchronously after completion
+                guard !automated else { return }
                 let finalContent = accumulated
                 Task.detached(priority: .utility) {
                     _ = await core.pluginHost.dispatchHook(

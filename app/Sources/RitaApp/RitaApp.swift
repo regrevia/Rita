@@ -168,7 +168,7 @@ struct MainWorkspaceView: View {
                     case .marketplace:
                         PluginMarketplaceView(store: store)
                     case .automation:
-                        AutomationOverviewView()
+                        AutomationOverviewView(store: store)
                     case .pluginView(let pluginID, let itemID, let title):
                         PluginMainCanvasView(store: store, pluginID: pluginID, panelID: itemID, title: title)
                     default:
