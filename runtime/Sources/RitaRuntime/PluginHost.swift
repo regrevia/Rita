@@ -89,21 +89,13 @@ public actor PluginHost {
             searchSpecs.append((extra, false))
         }
 
-        let fm = FileManager.default
-        let decoder = RitaJSON.makeDecoder()
         var discovered: [String: DiscoveredPlugin] = [:]
-
         for spec in searchSpecs {
-            guard let entries = try? fm.contentsOfDirectory(atPath: spec.dir) else { continue }
-            for entry in entries.sorted() where !entry.hasPrefix(".") {
-                let pluginDir = (spec.dir as NSString).appendingPathComponent(entry)
-                let manifestPath = (pluginDir as NSString).appendingPathComponent("plugin.json")
-                guard fm.fileExists(atPath: manifestPath),
-                      let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
-                      let manifest = try? decoder.decode(PluginManifest.self, from: data) else {
-                    continue
-                }
-
+            // A project folder may wait on a macOS access prompt. Keep the host available
+            // for previously discovered user plugins while filesystem I/O is pending.
+            let entries = await Self.scanManifests(in: spec.dir)
+            guard generation == discoveryGeneration else { return listPlugins() }
+            for (pluginDir, manifest) in entries {
                 let saved = try? await store.getPluginState(pluginID: manifest.id)
                 let isEnabled: Bool
                 let state = saved.flatMap { try? JSONDecoder().decode([String: JSONValue].self, from: Data($0.stateJSON.utf8)) }
@@ -129,6 +121,24 @@ public actor PluginHost {
         }
         self.pluginsByID = discovered
         return listPlugins()
+    }
+
+    private static func scanManifests(in directory: String) async -> [(String, PluginManifest)] {
+        await withCheckedContinuation { result in
+            DispatchQueue.global(qos: .utility).async {
+                let decoder = RitaJSON.makeDecoder()
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+                let plugins: [(String, PluginManifest)] = names.sorted().compactMap { name in
+                    guard !name.hasPrefix(".") else { return nil }
+                    let dir = (directory as NSString).appendingPathComponent(name)
+                    let url = URL(fileURLWithPath: dir).appendingPathComponent("plugin.json")
+                    guard let data = try? Data(contentsOf: url),
+                          let manifest = try? decoder.decode(PluginManifest.self, from: data) else { return nil }
+                    return (dir, manifest)
+                }
+                result.resume(returning: plugins)
+            }
+        }
     }
 
     public func listPlugins() -> [DiscoveredPlugin] {

@@ -2044,6 +2044,11 @@ final class AppStore {
         let root = selectedProject?.rootPath
         discoveryRequest &+= 1
         let request = discoveryRequest
+        if pluginRevision == 0, root != nil {
+            let userPlugins = await core.discoverPlugins(projectRoot: nil)
+            guard request == discoveryRequest, root == selectedProject?.rootPath else { return }
+            discoveredPlugins = userPlugins
+        }
         let discovered = await core.discoverPlugins(projectRoot: root)
         let conflicts = await core.pluginHost.activeConflicts()
         guard request == discoveryRequest, root == selectedProject?.rootPath else { return }
