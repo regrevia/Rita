@@ -546,16 +546,30 @@ struct ConversationView: View {
         .help(label)
     }
 
+    static func droppedAgents(_ providers: [NSItemProvider]) async -> [String] {
+        var keys: [String] = []
+        for provider in providers {
+            let item: AgentDrag? = await withCheckedContinuation { continuation in
+                _ = provider.loadTransferable(type: AgentDrag.self) { result in
+                    continuation.resume(returning: try? result.get())
+                }
+            }
+            guard let item, item.source == AgentDrag.session else { return [] }
+            keys.append(item.botID)
+        }
+        return keys
+    }
+
     private func receiveDrop(_ providers: [NSItemProvider]) -> Bool {
         guard pendingQuestion == nil else { return false }
         if handleFileDrop(providers) { return true }
-        guard let id = groupThreadID, providers.count == 1, let provider = providers.first else { return false }
+        guard let id = groupThreadID, !providers.isEmpty else { return false }
         let stream = store.speakerStreamID
-        _ = provider.loadTransferable(type: AgentDrag.self) { result in
-            Task { @MainActor in
-                guard let item = try? result.get(), item.source == AgentDrag.session,
-                      groupThreadID == id, pendingQuestion == nil, store.speakerStreamID == stream else { return }
-                if store.chooseSpeaker(item.botID, in: id) {
+        Task { @MainActor in
+            let keys = await Self.droppedAgents(providers)
+            guard groupThreadID == id, pendingQuestion == nil, store.speakerStreamID == stream else { return }
+            for key in keys {
+                if store.chooseSpeaker(key, in: id) {
                     composerFocused = true
                 } else {
                     store.lastErrorMessage = L10n.pick("请选择可接手的在线群成员", "Choose an available group member")
@@ -584,12 +598,16 @@ struct ConversationView: View {
             decisionRow(pendingQuestion, relay: relay)
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                if let bot = store.nextSpeaker {
+                let speakers = store.nextSpeakers
+                if !speakers.isEmpty {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.turn.down.right").foregroundStyle(.secondary)
-                        EngineIconView(engine: bot.engineID, customAvatar: bot.avatar)
-                        Text(L10n.pick("下一棒 \(bot.name)", "Next up \(bot.name)")).lineLimit(1)
-                        RitaIconButton("xmark", help: L10n.pick("取消指定", "Cancel handoff")) { store.cancelSpeaker() }
+                        ForEach(speakers) { bot in
+                            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar)
+                                .accessibilityLabel(bot.name)
+                            if speakers.count <= 2 { Text(bot.name).lineLimit(1) }
+                            RitaIconButton("xmark", help: L10n.pick("取消指定", "Cancel handoff")) { store.cancelSpeaker(bot.id) }
+                        }
                     }.font(.callout)
                 }
                 if let preview = store.queuedPreview, let id = store.selectedThreadID {

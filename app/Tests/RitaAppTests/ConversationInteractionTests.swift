@@ -195,7 +195,14 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(store.chooseSpeaker("engine:claude", in: thread.id))
         XCTAssertEqual(store.composerText, "@Claude Code draft")
         XCTAssertTrue(store.chooseSpeaker("engine:codex", in: thread.id))
-        XCTAssertEqual(store.composerText, "@Codex draft")
+        XCTAssertTrue(store.chooseSpeaker("engine:claude", in: thread.id))
+        XCTAssertEqual(store.composerText, "@Claude Code @Codex draft")
+        let providers = try ["engine:claude", "engine:codex"].map { key in
+            NSItemProvider(item: try JSONEncoder().encode(AgentDrag(botID: key)) as NSData, typeIdentifier: "public.json")
+        }
+        let keys = await ConversationView.droppedAgents(providers)
+        XCTAssertEqual(keys, ["engine:claude", "engine:codex"])
+        XCTAssertEqual(RitaRuntimeCore.parseMentionedEngines(in: store.composerText), [.claude, .codex])
     }
 
     func testRoundWorkflow() async throws {
@@ -303,10 +310,10 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.nextSpeaker?.engineID, .workbuddy)
         try await press(L10n.pick("取消指定", "Cancel handoff"))
         XCTAssertNil(store.nextSpeaker)
-        store.composerText = "@WorkBuddy"
+        store.composerText = "@WorkBuddy @Codex"
         await store.sendMessage()
         XCTAssertEqual(store.composerText, "")
-        XCTAssertEqual(store.nextSpeaker?.engineID, .workbuddy)
+        XCTAssertEqual(store.nextSpeakers.compactMap(\.engineID), [.workbuddy, .codex])
         XCTAssertFalse(store.chooseSpeaker("engine:claude", in: thread.id))
         for _ in 0..<200 where store.isStreaming { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertEqual(store.currentThreadRelay?.id, runID)

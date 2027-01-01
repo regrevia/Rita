@@ -2343,6 +2343,36 @@ final class RitaRuntimeTests: XCTestCase {
         }
     }
 
+    func testSilentWorkBuddyStopsWithoutReplayEvenWhenIgnoringTermination() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("codebuddy")
+        let script = """
+        #!/bin/sh
+        trap '' TERM
+        echo $$ >> calls
+        echo '{"type":"system","subtype":"init","session_id":"test"}'
+        exec sleep 15
+        """
+        try script.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        var runner = CLIRunner(prober: EngineProber(environment: ["RITA_CLI_WORKBUDDY_PATH": file.path]))
+        runner.workBuddyIdleTimeout = .milliseconds(400)
+        let start = ContinuousClock.now
+        do {
+            for try await _ in runner.streamEvents(engine: .workbuddy, prompt: "test", workingDirectory: dir.path) {}
+            XCTFail("Expected idle timeout")
+        } catch CLIRunnerError.processFailed(let code, _) {
+            XCTAssertEqual(code, 124)
+        }
+        XCTAssertLessThan(start.duration(to: .now), .seconds(4))
+        let calls = try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(calls.count, 1)
+        let pid = try XCTUnwrap(Int32(try XCTUnwrap(calls.first)))
+        for _ in 0..<80 where kill(pid, 0) == 0 { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(kill(pid, 0), -1)
+    }
+
     func testCancelDuringBackoffDoesNotLaunchAnotherProcess() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

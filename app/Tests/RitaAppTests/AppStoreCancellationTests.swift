@@ -25,10 +25,13 @@ final class AppStoreCancellationTests: XCTestCase {
         await store.sendMessage()
         store.composerText = "draft"
         XCTAssertTrue(store.chooseSpeaker("engine:dsh", in: id))
+        XCTAssertTrue(store.chooseSpeaker("engine:claude", in: id))
+        XCTAssertTrue(store.chooseSpeaker("engine:dsh", in: id))
+        XCTAssertEqual(store.nextSpeakers.compactMap(\.engineID), [.dsh, .claude])
         let finished = await waitUntil { !store.isStreaming && !store.isSending }
         XCTAssertTrue(finished)
         let replies = store.currentMessages.filter { $0.role == .assistant }
-        XCTAssertEqual(replies.compactMap(\.engineID), [.claude, .dsh])
+        XCTAssertEqual(replies.compactMap(\.engineID), [.claude, .dsh, .claude])
         XCTAssertEqual(replies.first?.content, "first complete")
         XCTAssertEqual(store.composerText, "draft")
     }

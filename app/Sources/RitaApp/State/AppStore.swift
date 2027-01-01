@@ -1015,7 +1015,7 @@ final class AppStore {
         return String(token.dropFirst())
     }
 
-    private var speakerChoices: [String: (stream: UUID, botID: String)] = [:]
+    private var speakerChoices: [String: (stream: UUID, botIDs: [String])] = [:]
 
     var relayControl: LocalServer.RelayControl {
         { [weak self] id, command in
@@ -1033,14 +1033,14 @@ final class AppStore {
             }
             @MainActor func snapshot() -> RelaySelection {
                 let key = self.speakerChoices[id]
-                let next = key?.stream == stream.id ? eligible.first { $0.id == key?.botID }?.engineID : nil
+                let next = key?.stream == stream.id ? eligible.first { $0.id == key?.botIDs.first }?.engineID : nil
                 return RelaySelection(run: run, candidates: eligible.compactMap(\.engineID), next: next)
             }
             if case .next(let choice) = command {
                 guard choice.snapshot == snapshot() else { return nil }
                 if let engine = choice.engine {
                     guard let bot = eligible.first(where: { $0.engineID == engine }) else { return nil }
-                    self.speakerChoices[id] = (stream.id, bot.id)
+                    self.speakerChoices[id] = (stream.id, [bot.id])
                 } else {
                     self.speakerChoices[id] = nil
                 }
@@ -1051,21 +1051,47 @@ final class AppStore {
 
     var speakerStreamID: UUID? { selectedThreadID.flatMap { streams[$0]?.id } }
 
-    var nextSpeaker: RitaBotProfile? {
-        guard let id = selectedThreadID, let choice = speakerChoices[id], streams[id]?.id == choice.stream else { return nil }
-        return bots.first { $0.id == choice.botID }
+    var nextSpeakers: [RitaBotProfile] {
+        guard let id = selectedThreadID, let choice = speakerChoices[id], streams[id]?.id == choice.stream else { return [] }
+        return choice.botIDs.compactMap { key in bots.first { $0.id == key } }
     }
 
-    func cancelSpeaker() {
-        if let id = selectedThreadID { speakerChoices[id] = nil }
+    var nextSpeaker: RitaBotProfile? { nextSpeakers.first }
+
+    func cancelSpeaker(_ key: String) {
+        guard let id = selectedThreadID else { return }
+        speakerChoices[id]?.botIDs.removeAll { $0 == key }
     }
 
     private func takeSpeaker(in id: String, stream: UUID) -> String? {
-        guard speakerChoices[id]?.stream == stream else { return nil }
-        let choice = speakerChoices.removeValue(forKey: id)
-        guard let bot = bots.first(where: { $0.id == choice?.botID && $0.isOnline }),
-              bot.engineID.map(roomMembers(for: id).contains) ?? true else { return nil }
-        return bot.id
+        guard var choice = speakerChoices[id], choice.stream == stream else { return nil }
+        defer { speakerChoices[id] = choice.botIDs.isEmpty ? nil : choice }
+        while !choice.botIDs.isEmpty {
+            let key = choice.botIDs.removeFirst()
+            if let bot = bots.first(where: { $0.id == key && $0.isOnline }),
+               bot.engineID.map(roomMembers(for: id).contains) ?? true { return key }
+        }
+        return nil
+    }
+
+    private func leadingMentions(_ text: String) -> (members: [RitaBotProfile], body: Substring) {
+        var body = text[...]
+        var members: [RitaBotProfile] = []
+        let candidates = bots
+        while body.first == "@" {
+            let tail = body.dropFirst()
+            guard let bot = candidates.first(where: { bot in
+                [bot.name, bot.engineID?.rawValue].compactMap { $0 }.contains {
+                    tail.prefix($0.count).caseInsensitiveCompare($0) == .orderedSame &&
+                    (tail.dropFirst($0.count).first?.isWhitespace ?? true)
+                }
+            }) else { break }
+            let length = tail.prefix(bot.name.count).caseInsensitiveCompare(bot.name) == .orderedSame
+                ? bot.name.count : (bot.engineID?.rawValue.count ?? 0)
+            body = tail.dropFirst(length).drop(while: { $0.isWhitespace })
+            if !members.contains(where: { $0.id == bot.id }) { members.append(bot) }
+        }
+        return (members, body)
     }
 
     func canChooseSpeaker(_ bot: RitaBotProfile, in id: String) -> Bool {
@@ -1082,18 +1108,15 @@ final class AppStore {
         guard let thread = selectedThread, thread.id == id, !isDirectBotThread(thread),
               let bot = bots.first(where: { $0.id == botID }), canChooseSpeaker(bot, in: id) else { return false }
         if let stream = streams[id], !stream.task.isCancelled {
-            speakerChoices[id] = (stream.id, botID)
+            var queue = nextSpeakers.map(\.id)
+            if !queue.contains(botID) { queue.append(botID) }
+            speakerChoices[id] = (stream.id, queue)
         } else {
             guard !isSending, currentThreadRelay?.status != .running, currentThreadRelay?.status != .waitingUser else { return false }
-            let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let first = resolveMentionTarget(from: draft).bot
-            let name = first.flatMap { bot in
-                [bot.name, bot.engineID?.rawValue].compactMap { $0 }.first {
-                    draft.prefix($0.count + 1).caseInsensitiveCompare("@" + $0) == .orderedSame
-                }
+            let (members, body) = leadingMentions(composerText)
+            if !members.contains(where: { $0.id == botID }) {
+                composerText = (members + [bot]).map { "@" + $0.name + " " }.joined() + body
             }
-            let body = name.map { draft.dropFirst($0.count + 1).trimmingCharacters(in: .whitespaces) } ?? composerText
-            composerText = "@\(bot.name) " + body
         }
         return true
     }
@@ -2024,11 +2047,15 @@ final class AppStore {
             await operation()
             guard streams[threadID]?.id == id else { return }
             let speaker = takeSpeaker(in: threadID, stream: id)
+            let tail = speakerChoices.removeValue(forKey: threadID)?.botIDs ?? []
             streams[threadID] = nil
             if let speaker, !Task.isCancelled, nextTurns[threadID] == nil,
                activeRelayByThread[threadID]?.status != .waitingUser,
                messagesByThread[threadID]?.last?.errorText == nil {
                 await handOver(speaker, in: threadID)
+                if let next = streams[threadID], !tail.isEmpty {
+                    speakerChoices[threadID] = (next.id, tail)
+                }
             } else if singleMember != nil, !Task.isCancelled, nextTurns[threadID] != nil, messagesByThread[threadID]?.last?.errorText == nil {
                 await sendNextTurn(in: threadID)
             }
@@ -2388,11 +2415,16 @@ final class AppStore {
         defer { preparingTurns.remove(threadID) }
 
         if isStreaming, let thread = selectedThread, !isDirectBotThread(thread),
-           pendingAttachments.isEmpty, quotedMessage == nil, rawTrimmed.hasPrefix("@"),
-           let bot = resolveMentionTarget(from: rawTrimmed).bot,
-           [bot.name, bot.engineID?.rawValue].compactMap({ $0 }).contains(where: { rawTrimmed.caseInsensitiveCompare("@" + $0) == .orderedSame }) {
-            selectMentionedSpeaker(bot, in: threadID)
-            return
+           pendingAttachments.isEmpty, quotedMessage == nil, rawTrimmed.hasPrefix("@") {
+            let (members, body) = leadingMentions(rawTrimmed)
+            if !members.isEmpty, body.isEmpty {
+                guard members.allSatisfy({ canChooseSpeaker($0, in: threadID) }) else {
+                    lastErrorMessage = L10n.pick("请选择可接手的在线群成员", "Choose an available group member")
+                    return
+                }
+                for bot in members { selectMentionedSpeaker(bot, in: threadID) }
+                return
+            }
         }
 
         let pluginCommand: ChatPlugin?

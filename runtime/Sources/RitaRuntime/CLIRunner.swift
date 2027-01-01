@@ -74,6 +74,7 @@ enum CLIRetry {
 /// Real streaming subprocess executor for all 5 local Agent Harnesses with native session
 /// capture and resumption (`codex exec resume`, `claude --resume`, `agy --resume`).
 public struct CLIRunner: Sendable {
+    var workBuddyIdleTimeout: Duration = .seconds(120)
     let claudeUsage = ClaudeUsage()
     private let capacity = DiscussionCapacity()
     private let prober: EngineProber
@@ -211,6 +212,8 @@ public struct CLIRunner: Sendable {
                 var observedActivity = false
                 var capturedSessionID: String?
                 var finished = false
+                var lastProgress = ContinuousClock.now
+                var watchdog: Task<Void, Never>?
             }
             let state = StreamState()
             state.capturedSessionID = resumed
@@ -229,6 +232,7 @@ public struct CLIRunner: Sendable {
                 for ev in events {
                     switch ev {
                     case .phase(let phase):
+                        if phase != .waiting { state.lastProgress = .now }
                         if state.phase != phase {
                             state.phase = phase
                             output.yield(ev)
@@ -241,6 +245,7 @@ public struct CLIRunner: Sendable {
                     case .text(let txt):
                         if !txt.isEmpty {
                             if !state.emittedText, let sid = state.capturedSessionID { output.yield(.sessionID(sid)) }
+                            state.lastProgress = .now
                             state.phase = .replying
                             state.emittedText = true
                             var chunk = txt
@@ -325,7 +330,7 @@ public struct CLIRunner: Sendable {
                 let remErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
 
                 state.lock.lock()
-                consume(remOut, true)
+                if !state.finished { consume(remOut, true) }
                 state.stderrBuffer.append(remErr)
                 let finalErr = String(decoding: state.stderrBuffer, as: UTF8.self)
                 let structuredErrs = state.structuredErrors
@@ -358,16 +363,46 @@ public struct CLIRunner: Sendable {
             continuation.onTermination = { _ in
                 state.lock.lock()
                 state.finished = true
+                state.watchdog?.cancel()
+                state.watchdog = nil
                 state.lock.unlock()
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
                 if process.isRunning {
                     process.terminate()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                        if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+                    }
                 }
             }
 
             do {
                 try process.run()
+                guard engine == .workbuddy else { return }
+                state.lock.withLock {
+                    guard !state.finished else { return }
+                    state.watchdog = Task {
+                        var deadline = ContinuousClock.now + workBuddyIdleTimeout
+                        while !Task.isCancelled {
+                            do { try await Task.sleep(until: deadline, clock: .continuous) }
+                            catch { return }
+                            let expired = state.lock.withLock {
+                                let limit = state.phase == .tool ? max(workBuddyIdleTimeout, .seconds(300)) : workBuddyIdleTimeout
+                                let expiry = state.lastProgress + limit
+                                deadline = min(expiry, .now + workBuddyIdleTimeout)
+                                guard !state.finished, expiry <= .now else { return false }
+                                state.finished = true
+                                return true
+                            }
+                            if expired {
+                                // A silent CLI may already have changed files. Never replay it.
+                                continuation.finish(throwing: CLIRunnerError.processFailed(
+                                    exitCode: 124, stderr: "WorkBuddy 长时间无响应，已停止。"))
+                                return
+                            }
+                        }
+                    }
+                }
             } catch {
                 continuation.finish(throwing: error)
             }
