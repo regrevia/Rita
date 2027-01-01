@@ -28,6 +28,7 @@ const I18N = {
     takeoverToast: '已接管工作台',
     refreshedToast: '已原地无感刷新',
     copiedToast: '已复制',
+    incomplete: '回复未完成',
     copyAll: '复制全文',
     handoffTo: '交接给 ▾',
     switchLangLabel: '切换语言（简体中文 / English）',
@@ -66,6 +67,7 @@ const I18N = {
     takeoverToast: 'Workbench taken over',
     refreshedToast: 'Refreshed in place',
     copiedToast: 'Copied',
+    incomplete: 'Reply incomplete',
     copyAll: 'Copy',
     handoffTo: 'Handoff ▾',
     switchLangLabel: 'Switch Language (简体中文 / English)',
@@ -149,13 +151,24 @@ const state = {
   activeProjectId: null,
   activeEngineId: null,
   activeApiBotId: null,
-  selectedModel: null,
+  modelChoices: new Map(),
+  get selectedModel() {
+    return this.modelChoices.get(this.modelKey) || null;
+  },
+  set selectedModel(model) {
+    if (model) this.modelChoices.set(this.modelKey, model);
+    else this.modelChoices.delete(this.modelKey);
+  },
+  get modelKey() {
+    return JSON.stringify([this.activeThreadId, this.activeApiBotId, this.activeApiBotId ? null : this.activeEngineId]);
+  },
   includeGitContext: false,
   contextPolicy: 'on_demand', // 'on_demand' | 'off'
   activeSessionInfo: null,
   roomMembersByThread: {}, // threadId -> Set<engineId>
   messages: [],
   isStreaming: false,
+  preparingChat: false,
   pinnedExpanded: true,
   expandedWorkspaces: new Set(),
   inspectorOpen: false,
@@ -227,7 +240,12 @@ function getActiveEngineModelInfo() {
     return { defaultModel: def, models: def ? [{ id: def }] : [] };
   }
   const eng = state.engines.find((e) => e.id === state.activeEngineId);
-  return parseEngineModels(eng);
+  if (eng?.id === 'dsh') return { defaultModel: null, models: [] };
+  const info = parseEngineModels(eng);
+  const participant = `engine:${state.activeEngineId}`;
+  info.defaultModel = state.workspace?.project_models?.[`thread:${state.activeThreadId}::${participant}`] ||
+    state.workspace?.project_models?.[`${state.activeProjectId}::${participant}`] || info.defaultModel;
+  return info;
 }
 
 // ================= Bootstrap & Live SSE =================
@@ -248,9 +266,7 @@ async function loadAllData() {
     if (!state.activeThreadId && ws.threads?.length) {
       const pinned = ws.threads.find((t) => t.pinned);
       const first = pinned || ws.threads[0];
-      state.activeThreadId = first.id;
-      state.activeProjectId = first.project_id;
-      if (first.engine_id) state.activeEngineId = first.engine_id;
+      selectThread(first);
     }
 
     if (!state.activeEngineId && state.engines.length) {
@@ -307,17 +323,38 @@ async function loadAudit() {
   }
 }
 
+let messageRequest = 0;
+let liveChat = null;
+
+function selectThread(thread) {
+  state.activeThreadId = thread.id;
+  state.activeProjectId = thread.project_id;
+  state.activeApiBotId = thread.api_bot_id || null;
+  if (thread.engine_id) state.activeEngineId = thread.engine_id;
+  state.messages = liveChat?.threadId === thread.id ? liveChat.messages : [];
+  $('composer-status').textContent = liveChat?.threadId === thread.id ? liveChat.status : '';
+  $('btn-session-reset')?.classList.add('hidden');
+  $('model-picker-popover')?.classList.add('hidden');
+}
+
 async function loadMessages(threadId) {
+  if (threadId !== state.activeThreadId || liveChat?.threadId === threadId) return;
+  const request = ++messageRequest;
   try {
-    state.messages = (await apiFetch(`/v1/messages?thread_id=${encodeURIComponent(threadId)}`)) || [];
+    const messages = await apiFetch(`/v1/messages?thread_id=${encodeURIComponent(threadId)}`);
+    if (request !== messageRequest || threadId !== state.activeThreadId) return;
+    state.messages = messages || [];
     renderMessages();
+    renderRoomParticipants();
     refreshSessionInfo();
   } catch (err) {
+    if (request !== messageRequest || threadId !== state.activeThreadId) return;
     showToast(`读取消息失败：${err.message}`, true);
   }
 }
 
 async function refreshSessionInfo() {
+  const selection = state.modelKey;
   const pill = $('btn-session-reset');
   const label = $('session-pill-label');
   if (!pill || !label) return;
@@ -328,6 +365,7 @@ async function refreshSessionInfo() {
   try {
     const key = `engine:${state.activeEngineId}`;
     const info = await apiFetch(`/v1/session-info?thread_id=${encodeURIComponent(state.activeThreadId)}&participant_key=${encodeURIComponent(key)}`);
+    if (selection !== state.modelKey) return;
     if (info && info.epoch) {
       state.activeSessionInfo = info;
       label.textContent = `第 ${info.epoch} 段  ${info.turn_count || 0} 轮`;
@@ -337,7 +375,7 @@ async function refreshSessionInfo() {
       pill.classList.add('hidden');
     }
   } catch {
-    pill.classList.add('hidden');
+    if (selection === state.modelKey) pill.classList.add('hidden');
   }
 }
 
@@ -504,7 +542,7 @@ async function persistRoomMembers(threadId, membersArray) {
 }
 
 function parseMentionedTargets(prompt) {
-  const regex = /@([A-Za-z0-9_-]+)/g;
+  const regex = /(?<![\w.+-])@([A-Za-z0-9_-]+)(?![\w.-])/g;
   const found = [];
   const seen = new Set();
   let match;
@@ -513,12 +551,14 @@ function parseMentionedTargets(prompt) {
     const eng = state.engines.find((e) => {
       const handle = (ENGINE_HANDLE[e.id] || '').toLowerCase();
       return e.id.toLowerCase() === token
+        || (eng.id === 'dsh' && token === 'deepseek')
         || handle === token
         || e.display_name.toLowerCase().replace(/\s+/g, '') === token;
     });
     if (eng && !seen.has(eng.id)) {
       seen.add(eng.id);
-      found.push({ engine_id: eng.id, api_bot_id: null, model: null });
+      const model = state.modelChoices.get(JSON.stringify([state.activeThreadId, null, eng.id]));
+      found.push({ engine_id: eng.id, api_bot_id: null, model: model || null });
     }
   }
   return found;
@@ -580,7 +620,6 @@ function renderAgents() {
     btn.onclick = () => {
       state.activeApiBotId = null;
       state.activeEngineId = eng.id;
-      state.selectedModel = null;
       switchView('chat');
       renderAll();
     };
@@ -596,7 +635,6 @@ function renderAgents() {
     `;
     btn.onclick = () => {
       state.activeApiBotId = bot.id;
-      state.selectedModel = null;
       switchView('chat');
       renderAll();
     };
@@ -714,12 +752,7 @@ function buildThreadRow(t) {
       requestConfirmedDelete('thread', t.id, t.title || '未命名对话');
       return;
     }
-    state.activeThreadId = t.id;
-    state.activeProjectId = t.project_id;
-    if (t.engine_id) {
-      state.activeEngineId = t.engine_id;
-      state.activeApiBotId = null;
-    }
+    selectThread(t);
     switchView('chat');
     renderAll();
     loadMessages(t.id);
@@ -751,6 +784,7 @@ function renderToolbar() {
 function renderActiveAgentPill() {
   // Update Liquid Glass Model Picker pill with real discovered default model
   const modelInfo = getActiveEngineModelInfo();
+  $('model-anchor').classList.toggle('hidden', Boolean(state.activeApiBotId) || !modelInfo.models.length);
   const modelLabel = $('active-model-name');
   if (modelLabel) {
     modelLabel.textContent = state.selectedModel || modelInfo.defaultModel || t('defaultModel');
@@ -788,8 +822,9 @@ function renderMessages() {
           <span>${escapeHtml(authorName)}</span>
         </div>
         <div class="msg-assistant-body">${m.waiting ? '等待工作区空闲' : renderMarkdown(m.content || '')}</div>
-        <div class="msg-meta-bar">
-          <div class="handoff-anchor">
+        ${m.failed ? `<div class="msg-error">${t('incomplete')}</div>` : ''}
+        <div class="msg-meta-bar${m.failed && !m.content ? ' hidden' : ''}">
+          <div class="handoff-anchor${m.failed ? ' hidden' : ''}">
             <button class="code-copy-btn" data-handoff-btn="1">交接给 ▾</button>
             <div class="handoff-menu glass-surface hidden"></div>
           </div>
@@ -1050,9 +1085,7 @@ async function createNewThread(projectId = state.activeProjectId) {
       api_bot_id: state.activeApiBotId,
     },
   });
-  state.activeThreadId = thread.id;
-  state.activeProjectId = thread.project_id;
-  state.messages = [];
+  selectThread(thread);
   state.workspace = await apiFetch('/v1/state');
   switchView('chat');
   renderAll();
@@ -1061,46 +1094,60 @@ async function createNewThread(projectId = state.activeProjectId) {
 }
 
 async function sendChatMessage(opts = {}) {
-  if (state.isStreaming) return;
+  if (state.isStreaming || state.preparingChat) return;
   const input = $('composer-input');
   const prompt = (opts.overridePrompt ?? input.value).trim();
   if (!prompt) return;
 
-  if (!state.activeThreadId) {
-    const created = await createNewThread();
-    if (!created) return;
+  let threadId, targets;
+  state.preparingChat = true;
+  try {
+    if (!state.activeThreadId) {
+      const created = await createNewThread();
+      if (!created) return;
+    }
+
+    threadId = state.activeThreadId;
+    $('mention-popover')?.classList.add('hidden');
+
+    const mentionedTargets = parseMentionedTargets(prompt);
+    targets = mentionedTargets.length > 0
+      ? mentionedTargets
+      : [{
+          engine_id: state.activeApiBotId ? null : state.activeEngineId,
+          api_bot_id: state.activeApiBotId,
+          model: state.selectedModel || null,
+        }];
+
+    // Register any newly mentioned agents into this room (persisted in SQLite WAL authoritative state)
+    if (state.activeThreadId) {
+      const currentMembers = getRoomMembers(state.activeThreadId);
+      const nextMembers = new Set(currentMembers);
+      for (const t of targets) {
+        if (t.engine_id) nextMembers.add(t.engine_id);
+      }
+      if (nextMembers.size !== currentMembers.length) {
+        await persistRoomMembers(state.activeThreadId, Array.from(nextMembers));
+      }
+    }
+  } catch (err) {
+    showToast(err.message, true);
+    return;
+  } finally {
+    state.preparingChat = false;
   }
 
-  if (!opts.overridePrompt) {
+  if (state.activeThreadId !== threadId || state.isStreaming) return;
+  if (!opts.overridePrompt && input.value.trim() === prompt) {
     input.value = '';
     input.style.height = 'auto';
   }
-  $('mention-popover')?.classList.add('hidden');
-
-  const mentionedTargets = parseMentionedTargets(prompt);
-  const targets = mentionedTargets.length > 0
-    ? mentionedTargets
-    : [{
-        engine_id: state.activeApiBotId ? null : state.activeEngineId,
-        api_bot_id: state.activeApiBotId,
-        model: state.selectedModel || null,
-      }];
-
-  // Register any newly mentioned agents into this room (persisted in SQLite WAL authoritative state)
-  if (state.activeThreadId) {
-    const currentMembers = getRoomMembers(state.activeThreadId);
-    const nextMembers = new Set(currentMembers);
-    for (const t of targets) {
-      if (t.engine_id) nextMembers.add(t.engine_id);
-    }
-    if (nextMembers.size !== currentMembers.length) {
-      await persistRoomMembers(state.activeThreadId, Array.from(nextMembers));
-    }
-  }
-
+  ++messageRequest;
+  liveChat = { threadId, messages: state.messages };
   state.isStreaming = true;
   $('btn-send').disabled = true;
-  $('composer-status').textContent = targets.length > 1 ? `${targets.length} 位 Agent 并行协作中…` : '生成中…';
+  liveChat.status = targets.length > 1 ? `${targets.length} 位 Agent 并行协作中…` : '生成中…';
+  $('composer-status').textContent = liveChat.status;
 
   state.messages.push({ id: `local-u-${Date.now()}`, role: 'user', content: prompt });
   const draftsByRunId = new Map();
@@ -1114,7 +1161,7 @@ async function sendChatMessage(opts = {}) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        thread_id: state.activeThreadId,
+        thread_id: threadId,
         prompt,
         targets,
         include_git_context: Boolean(opts.forceGitContext || state.includeGitContext || targets.length > 1),
@@ -1146,13 +1193,13 @@ async function sendChatMessage(opts = {}) {
             content: '',
           };
           draftsByRunId.set(key, draft);
-          state.messages.push(draft);
-          renderMessages();
+          liveChat.messages.push(draft);
+          if (threadId === state.activeThreadId) renderMessages();
         } else if (evt.type === 'workspace_wait') {
           const draft = draftsByRunId.get(key);
           if (draft) {
             draft.waiting = evt.waiting;
-            renderMessages();
+            if (threadId === state.activeThreadId) renderMessages();
           }
         } else if (evt.type === 'delta') {
           let draft = draftsByRunId.get(key);
@@ -1165,15 +1212,16 @@ async function sendChatMessage(opts = {}) {
               content: '',
             };
             draftsByRunId.set(key, draft);
-            state.messages.push(draft);
+            liveChat.messages.push(draft);
           }
           draft.content += evt.text;
-          renderMessages();
+          if (threadId === state.activeThreadId) renderMessages();
         } else if (evt.type === 'error') {
           let draft = draftsByRunId.get(key);
           if (draft) {
-            draft.content += `\n\n错误：${evt.message}`;
-            renderMessages();
+            draft.waiting = false;
+            draft.failed = true;
+            if (threadId === state.activeThreadId) renderMessages();
           }
           showToast(evt.message, true);
         }
@@ -1182,10 +1230,11 @@ async function sendChatMessage(opts = {}) {
   } catch (err) {
     showToast(`发送失败：${err.message}`, true);
   } finally {
+    liveChat = null;
     state.isStreaming = false;
     $('btn-send').disabled = false;
     $('composer-status').textContent = '';
-    if (state.activeThreadId) await loadMessages(state.activeThreadId);
+    if (threadId === state.activeThreadId) await loadMessages(threadId);
   }
 }
 
@@ -1304,8 +1353,7 @@ function renderCmdResults(query) {
       label: t.title || '未命名对话',
       meta: '会话',
       action: () => {
-        state.activeThreadId = t.id;
-        state.activeProjectId = t.project_id;
+        selectThread(t);
         switchView('chat');
         renderAll();
         loadMessages(t.id);

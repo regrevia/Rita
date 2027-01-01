@@ -18,6 +18,11 @@ from pathlib import Path
 args = sys.argv[1:]
 with Path(__file__).with_name("calls").open("a") as out:
     print(json.dumps(args), file=out)
+if args[1].endswith("simulate-empty"):
+    sys.exit(0)
+if args[1].endswith("simulate-partial"):
+    print(json.dumps({"type":"result","result":"unfinished-fragment"}))
+    sys.exit(7)
 if "--resume" in args and "stale" in args:
     sys.exit("session not found")
 result = {"type": "result", "result": "OK"}
@@ -83,3 +88,8 @@ print(json.dumps(result))
     assert json.loads(run("plugins", "preview", "release-list")) == panel
     print("PASS chat plugin creation, isolation, validation, approval and preview")
     print("PASS chat context, model selection, stale recovery and rejected inputs")
+    run(*chat, "simulate-empty", reject=True)
+    assert "unfinished-fragment" in run(*chat, "simulate-partial", reject=True)
+    run(*chat, "-m", "fresh", "after failure")
+    assert "unfinished-fragment" not in calls()[-1][1]
+    print("PASS empty and interrupted chat failures stay out of subsequent model context")

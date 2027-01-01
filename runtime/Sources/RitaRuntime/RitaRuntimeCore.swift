@@ -396,6 +396,24 @@ public actor RitaRuntimeCore {
         try await store.listRuns(threadID: threadID)
     }
 
+    public static func requireChatReply(_ text: String) throws {
+        guard text.contains(where: { !$0.isWhitespace }) else {
+            throw CLIRunnerError.processFailed(exitCode: 1, stderr: "未收到回复，请重试。")
+        }
+    }
+
+    /// Keep partial output visible in the transcript. chatHistory excludes failed runs.
+    public func failChat(threadID: String, runID: String, messageID: String, partial: String, error: Error) async {
+        let code: Int
+        if case CLIRunnerError.processFailed(let exit, _) = error { code = Int(exit) }
+        else { code = 1 }
+        _ = try? await store.insertMessage(MessageRecord(
+            id: messageID, threadID: threadID, role: .assistant, content: partial, runID: runID
+        ))
+        try? await finishRun(id: runID, status: .failed, exitCode: code == 0 ? 1 : code,
+                             errorMessage: error.localizedDescription)
+    }
+
     public func finishRun(id: String, status: RunStatus, exitCode: Int?, errorMessage: String?) async throws {
         try await store.finishRun(id: id, status: status, exitCode: exitCode, errorMessage: errorMessage)
         await eventBus.publish(

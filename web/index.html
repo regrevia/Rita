@@ -171,6 +171,13 @@
                   <button id="btn-insert-mention" class="composer-pill pill-subtle" type="button" title="点名 Agent 协作 (@)">
                     <span>@</span>
                   </button>
+                  <div class="picker-anchor" id="model-anchor">
+                    <button id="btn-pick-model" class="composer-pill" type="button">
+                      <span id="active-model-name"></span>
+                      <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+                    </button>
+                    <div id="model-picker-popover" class="glass-popover glass-surface hidden"></div>
+                  </div>
                   <!-- ContextPolicy Toggle (on_demand default / off) -->
                   <button id="btn-toggle-ctx-policy" class="composer-pill pill-subtle" type="button" title="记忆上下文策略（按需 / 关闭）">
                     <span id="ctx-policy-label">记忆 按需</span>

@@ -219,6 +219,7 @@ struct RitaCLIMain {
 
         let config = await core.config
         defer { notifyRunningRuntimeIfPresent(config: config, threadID: thread.id) }
+        let assistantMsgID = UUID().uuidString
         var accumulated = ""
         var capturedSessionID: String?
         do {
@@ -249,20 +250,10 @@ struct RitaCLIMain {
                 print("")
             }
 
-            let assistantMsgID = UUID().uuidString
-            var persistedAssistantID: String? = nil
-            if !accumulated.isEmpty {
-                _ = try await core.insertMessage(MessageRecord(
-                    id: assistantMsgID,
-                    threadID: thread.id,
-                    role: .assistant,
-                    content: accumulated,
-                    runID: runID
-                ))
-                persistedAssistantID = assistantMsgID
-            }
-            // Ghost Watermark Fix: only record an actually persisted message ID
-            let realSyncedID = persistedAssistantID ?? userMsg.id
+            try RitaRuntimeCore.requireChatReply(accumulated)
+            _ = try await core.insertMessage(MessageRecord(
+                id: assistantMsgID, threadID: thread.id, role: .assistant, content: accumulated, runID: runID
+            ))
             if let sid = capturedSessionID, !sid.isEmpty {
                 try? await core.saveSessionBinding(
                     threadID: thread.id,
@@ -270,7 +261,7 @@ struct RitaCLIMain {
                         participantKey: participantKey,
                         externalSessionID: sid,
                         model: model,
-                        lastSyncedMessageID: realSyncedID,
+                        lastSyncedMessageID: assistantMsgID,
                         worktreePath: workdir
                     )
                 )
@@ -278,7 +269,7 @@ struct RitaCLIMain {
             try? await core.finishRun(id: runID, status: .completed, exitCode: 0, errorMessage: nil)
 
         } catch {
-            try? await core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: error.localizedDescription)
+            await core.failChat(threadID: thread.id, runID: runID, messageID: assistantMsgID, partial: accumulated, error: error)
             throw error
         }
     }

@@ -241,6 +241,48 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(ToolGuardEvaluator.evaluate(toolName: "shell.exec", rules: rules), .ask)
     }
 
+    func testWebChatReturnsPartialFailureWithoutLeakingDiagnosticsOrAdvancingSession() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cli = dir.appendingPathComponent("claude")
+        try #"""
+        #!/bin/sh
+        echo '{"type":"result","result":"fragment","session_id":"invalid"}'
+        echo fixture-diagnostic >&2
+        exit 7
+        """#.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let config = RuntimeConfig(dataDir: dir, dbPath: dir.appendingPathComponent("chat.db").path,
+                                   socketPath: nil, tcpAddress: "127.0.0.1:0", authToken: RuntimeConfig.generateSecureToken())
+        let core = try RitaRuntimeCore(config: config, prober: EngineProber(environment: [EngineID.claude.envOverrideKey: cli.path]))
+        let project = try await core.createProject(CreateProjectRequest(name: "Fixture", rootPath: dir.path))
+        let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        let server = LocalServer(core: core, config: config)
+        let address = try XCTUnwrap(server.start().addr)
+        defer { server.stop() }
+        let base = "http://\(address)/v1/"
+        var req = URLRequest(url: try XCTUnwrap(URL(string: base + "chat")))
+        req.setValue("Bearer " + config.authToken, forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpMethod = "POST"
+        req.httpBody = try JSONEncoder().encode(["thread_id": thread.id, "engine_id": "claude", "prompt": "test"])
+        let (stream, _) = try await URLSession.shared.data(for: req)
+        let events = String(decoding: stream, as: UTF8.self)
+        XCTAssertTrue(events.contains(#""type":"error""#))
+        XCTAssertFalse(events.contains(#""type":"done""#))
+        req.httpMethod = "GET"
+        req.httpBody = nil
+        req.url = URL(string: base + "messages?thread_id=" + thread.id)
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.last?["failed"] as? Bool, true)
+        XCTAssertEqual(rows.last?["content"] as? String, "fragment")
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("fixture-diagnostic"))
+        let binding = try await core.getSessionBinding(threadID: thread.id, participantKey: "engine:claude")
+        XCTAssertNil(binding)
+    }
+
     func testLocalServerHealthEnginesAndAuth() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

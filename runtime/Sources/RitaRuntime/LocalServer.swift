@@ -80,6 +80,9 @@ public final class LocalServer: @unchecked Sendable {
         if let envDir = ProcessInfo.processInfo.environment["RITA_WEB_DIR"], !envDir.isEmpty {
             candidates.append(URL(fileURLWithPath: envDir, isDirectory: true))
         }
+        if Bundle.main.bundleIdentifier == "app.rita.desktop", let resources = Bundle.main.resourceURL {
+            candidates.append(resources.appendingPathComponent("web", isDirectory: true))
+        }
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
         candidates.append(cwd.appendingPathComponent("web", isDirectory: true))
         if let execPath = CommandLine.arguments.first {
@@ -756,6 +759,7 @@ public final class LocalServer: @unchecked Sendable {
                         runID: msg.runID,
                         authorID: authorID,
                         authorName: authorName,
+                        failed: msg.runError != nil,
                         createdAt: msg.createdAt
                     )
                 }
@@ -998,6 +1002,7 @@ public final class LocalServer: @unchecked Sendable {
         let runID: String?
         let authorID: String?
         let authorName: String?
+        let failed: Bool
         let createdAt: Date
 
         enum CodingKeys: String, CodingKey {
@@ -1006,6 +1011,7 @@ public final class LocalServer: @unchecked Sendable {
             case runID = "run_id"
             case authorID = "author_id"
             case authorName = "author_name"
+            case failed
             case createdAt = "created_at"
         }
     }
@@ -1197,6 +1203,7 @@ public final class LocalServer: @unchecked Sendable {
                             status: .running
                         ))
 
+                        let assistantID = UUID().uuidString
                         var accumulated = ""
                         do {
                             let key = (isAPIBot ? "api:" : "engine:") + targetID
@@ -1290,33 +1297,31 @@ public final class LocalServer: @unchecked Sendable {
                                             emitSSE(["type": "workspace_wait", "run_id": runID, "waiting": waiting])
                                         }
                                     )
-                                    for try await event in stream {
-                                        switch event {
-                                        case .text(let chunk):
-                                            turnAccumulated.append(chunk)
-                                            emitSSE(["type": "delta", "run_id": runID, "target_id": targetID, "author_name": authorName, "text": chunk])
-                                        case .error(let msg):
-                                            throw CLIRunnerError.processFailed(exitCode: 1, stderr: msg)
-                                        case .phase: break
-                                        case .sessionID(let sid):
-                                            capturedSessionID = sid
+                                    do {
+                                        for try await event in stream {
+                                            switch event {
+                                            case .text(let chunk):
+                                                turnAccumulated.append(chunk)
+                                                emitSSE(["type": "delta", "run_id": runID, "target_id": targetID, "author_name": authorName, "text": chunk])
+                                            case .error(let msg):
+                                                throw CLIRunnerError.processFailed(exitCode: 1, stderr: msg)
+                                            case .phase: break
+                                            case .sessionID(let sid):
+                                                capturedSessionID = sid
+                                            }
                                         }
-                                    }
-                                    try Task.checkCancellation()
-                                    let assistantID = UUID().uuidString
-                                    var persistedAssistantID: String? = nil
-                                    if !turnAccumulated.isEmpty {
+                                        try Task.checkCancellation()
+                                        try RitaRuntimeCore.requireChatReply(turnAccumulated)
                                         _ = try await self.core.insertMessage(MessageRecord(
-                                            id: assistantID,
-                                            threadID: thread.id,
-                                            role: .assistant,
-                                            content: turnAccumulated,
-                                            runID: runID
+                                            id: assistantID, threadID: thread.id, role: .assistant,
+                                            content: turnAccumulated, runID: runID
                                         ))
-                                        persistedAssistantID = assistantID
+                                    } catch {
+                                        await self.core.failChat(threadID: thread.id, runID: runID, messageID: assistantID,
+                                                                 partial: turnAccumulated, error: error)
+                                        emitSSE(["type": "error", "run_id": runID, "target_id": targetID, "author_name": authorName, "message": error.localizedDescription])
+                                        return
                                     }
-                                    // Ghost Watermark Fix: NEVER record an uninserted assistantID as watermark!
-                                    let realSyncedID = persistedAssistantID ?? userMsg.id
                                     if contextPolicy != .off, let sid = capturedSessionID, !sid.isEmpty {
                                         let replaced = decision.resumeSessionID != nil && (resume == nil || sid != resume)
                                         let effectiveEpoch = replaced ? decision.nextEpoch + 1 : decision.nextEpoch
@@ -1326,7 +1331,7 @@ public final class LocalServer: @unchecked Sendable {
                                             epoch: effectiveEpoch,
                                             sessionID: sid,
                                             workspaceFingerprint: workspaceFP.rawValue,
-                                            lastSyncedMessageID: realSyncedID,
+                                            lastSyncedMessageID: assistantID,
                                             retirePreviousReason: replaced ? .resumeFailed : decision.retireReason
                                         )
                                         try? await self.core.saveSessionBinding(
@@ -1335,31 +1340,25 @@ public final class LocalServer: @unchecked Sendable {
                                                 participantKey: participantKey,
                                                 externalSessionID: sid,
                                                 model: model,
-                                                lastSyncedMessageID: realSyncedID,
+                                                lastSyncedMessageID: assistantID,
                                                 worktreePath: workdir
                                             )
                                         )
                                     }
                                     try? await self.core.finishRun(id: runID, status: .completed, exitCode: 0, errorMessage: nil)
-                                    emitSSE(["type": "done", "run_id": runID, "target_id": targetID, "author_name": authorName, "message_id": persistedAssistantID ?? ""])
+                                    emitSSE(["type": "done", "run_id": runID, "target_id": targetID, "author_name": authorName, "message_id": assistantID])
                                 }
                                 return
                             }
 
-                            let assistantID = UUID().uuidString
-                            if !accumulated.isEmpty {
-                                _ = try? await self.core.insertMessage(MessageRecord(
-                                    id: assistantID,
-                                    threadID: thread.id,
-                                    role: .assistant,
-                                    content: accumulated,
-                                    runID: runID
-                                ))
-                            }
+                            try RitaRuntimeCore.requireChatReply(accumulated)
+                            _ = try await self.core.insertMessage(MessageRecord(
+                                id: assistantID, threadID: thread.id, role: .assistant, content: accumulated, runID: runID
+                            ))
                             try? await self.core.finishRun(id: runID, status: .completed, exitCode: 0, errorMessage: nil)
                             emitSSE(["type": "done", "run_id": runID, "target_id": targetID, "author_name": authorName, "message_id": assistantID])
                         } catch {
-                            try? await self.core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: error.localizedDescription)
+                            await self.core.failChat(threadID: thread.id, runID: runID, messageID: assistantID, partial: accumulated, error: error)
                             emitSSE(["type": "error", "run_id": runID, "target_id": targetID, "author_name": authorName, "message": error.localizedDescription])
                         }
                     }

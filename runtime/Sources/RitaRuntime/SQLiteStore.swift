@@ -1196,7 +1196,8 @@ public actor SQLiteStore {
     SELECT m.id, m.thread_id, m.role, m.content, m.reply_to_id, m.run_id, m.created_at,
            CASE r.target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || r.target_id,
            CASE WHEN m.role = 'user' THEN (SELECT json_group_array(file_path) FROM
-               (SELECT file_path FROM attachments WHERE message_id = m.id ORDER BY rowid)) END
+               (SELECT file_path FROM attachments WHERE message_id = m.id ORDER BY rowid)) END,
+           CASE WHEN r.status = 'failed' THEN r.error_message END
     FROM messages m LEFT JOIN runs r ON r.id = m.run_id AND r.thread_id = m.thread_id AND m.role = 'assistant'
     """
 
@@ -1257,6 +1258,7 @@ public actor SQLiteStore {
                 runID: columnText(stmt, 5),
                 authorKey: columnText(stmt, 7),
                 attachmentPaths: columnText(stmt, 8).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
+                runError: columnText(stmt, 9),
                 createdAt: parseDate(createdAt)
             ))
         }
@@ -1302,6 +1304,7 @@ public actor SQLiteStore {
                 runID: columnText(stmt, 5),
                 authorKey: columnText(stmt, 7),
                 attachmentPaths: columnText(stmt, 8).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
+                runError: columnText(stmt, 9),
                 createdAt: parseDate(createdAt)
             ))
         }

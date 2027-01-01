@@ -941,8 +941,23 @@ html, body {
   gap: 10px;
 }
 
+#active-model-name {
+  max-width: 15ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#model-picker-popover {
+  max-height: min(45vh, 320px);
+  max-width: 300px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .composer-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }

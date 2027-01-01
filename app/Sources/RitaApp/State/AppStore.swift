@@ -1320,6 +1320,7 @@ final class AppStore {
                     errorText: err
                 ))
             }
+            guard streams[threadID] == nil, !preparingTurns.contains(threadID) else { return }
             messagesByThread[threadID] = combined
         }
     }
@@ -1343,7 +1344,8 @@ final class AppStore {
             engineID: engine,
             content: record.content,
             attachments: record.attachmentPaths.map(MessageAttachment.from),
-            timestamp: record.createdAt
+            timestamp: record.createdAt,
+            errorText: record.runError
         )
     }
 
@@ -2248,21 +2250,12 @@ final class AppStore {
                     accumulated.append(chunk)
                     streamingBatcher.submit(accumulated, for: streamKey)
                 case .error(let errorMessage):
-                    try? await core.finishRun(
-                        id: workItem.runID,
-                        status: .failed,
-                        exitCode: 1,
-                        errorMessage: errorMessage
-                    )
-                    ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, engine: workItem.engine)
-                    updateAssistantMessage(threadID: threadID, messageID: workItem.messageID) { message in
-                        message.errorText = errorMessage
-                    }
-                    return
+                    throw CLIRunnerError.processFailed(exitCode: 1, stderr: errorMessage)
                 case .sessionID(let sessionID):
                     capturedSessionID = sessionID
                 }
             }
+            if !Task.isCancelled { try RitaRuntimeCore.requireChatReply(accumulated) }
             var persistedID: String?
             if !accumulated.isEmpty,
                (try? await core.insertMessage(MessageRecord(
@@ -2309,12 +2302,8 @@ final class AppStore {
                     accumulated: accumulated
                 )
             } else {
-                try? await core.finishRun(
-                    id: workItem.runID,
-                    status: .failed,
-                    exitCode: 1,
-                    errorMessage: error.localizedDescription
-                )
+                await core.failChat(threadID: threadID, runID: workItem.runID, messageID: workItem.messageID,
+                                    partial: accumulated, error: error)
                 ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, engine: workItem.engine)
                 updateAssistantMessage(threadID: threadID, messageID: workItem.messageID) { message in
                     message.errorText = error.localizedDescription
@@ -2664,6 +2653,7 @@ final class AppStore {
             }
         }
 
+        errorByThread.removeValue(forKey: threadID)
         messagesByThread[threadID, default: []].append(userMsg)
         // Persist user message
         _ = try? await core.insertMessage(MessageRecord(
@@ -2792,6 +2782,7 @@ final class AppStore {
                 }
 
                 let elapsed = String(format: "%.2fs", Date().timeIntervalSince(startedAt))
+                if !Task.isCancelled { try RitaRuntimeCore.requireChatReply(accumulated) }
                 let finalStatus: RunStatus = Task.isCancelled ? .cancelled : .completed
                 self.updateAssistantMessage(threadID: threadID, messageID: assistantMsgID) { msg in
                     msg.latencyText = elapsed
@@ -2893,9 +2884,8 @@ final class AppStore {
                         msg.latencyText = elapsed
                         msg.errorText = errDesc
                     }
-                    self.errorByThread[threadID] = errDesc
-                    if self.selectedThreadID == threadID { self.lastErrorMessage = errDesc }
-                    try? await core.finishRun(id: runID, status: .failed, exitCode: 1, errorMessage: errDesc)
+                    await core.failChat(threadID: threadID, runID: runID, messageID: assistantMsgID,
+                                        partial: accumulated, error: error)
                     if NSApp?.isActive == false {
                         self.postBackgroundNotification(title: "\(targetName) 需要处理", body: errDesc)
                     }

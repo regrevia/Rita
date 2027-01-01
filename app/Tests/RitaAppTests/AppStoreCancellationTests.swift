@@ -219,6 +219,54 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertTrue(store.runningMemberIDs.isEmpty)
     }
 
+    func testFailedParallelRepliesSurviveReloadButStayOutOfContext() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let id = fixture.thread.id
+        try "#!/bin/sh\nprintf '   '\n".write(to: fixture.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        try #"""
+        #!/bin/sh
+        echo '{"type":"result","result":"unfinished-fragment","session_id":"bad"}'
+        echo interrupted >&2
+        exit 7
+        """#.write(to: fixture.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
+        store.composerText = "@Claude @DSH review"
+        await store.sendMessage()
+        let done = await waitUntil { store.runningThreadIDs.isEmpty }
+        XCTAssertTrue(done)
+        let runs = try await fixture.core.listRuns(threadID: id)
+        XCTAssertEqual(runs.map(\.status), [.failed, .failed])
+        XCTAssertEqual(runs.first { $0.targetID == "claude" }?.exitCode, 7)
+        await store.reloadThreadMessages(threadID: id)
+        let replies = store.currentMessages.filter { $0.role == .assistant }
+        XCTAssertEqual(replies.compactMap(\.errorText).count, 2)
+        XCTAssertEqual(replies.first { $0.engineID == .claude }?.content, "unfinished-fragment")
+        let history = try await fixture.core.store.chatHistory(threadID: id)
+        XCTAssertEqual(history.map(\.role), [.user])
+        let binding = try await fixture.core.getSessionBinding(threadID: id, participantKey: "engine:claude")
+        XCTAssertNil(binding)
+    }
+
+    func testEmptyReplyNeverHandsOffOrDuplicatesError() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let id = fixture.thread.id
+        store.threadParticipants[id] = ["claude", "dsh"]
+        store.engines = [EngineID.claude, .dsh].map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
+        try "#!/bin/sh\nsleep 0.2\nexit 0\n".write(to: fixture.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
+        store.composerText = "@Claude check"
+        await store.sendMessage()
+        XCTAssertTrue(store.chooseSpeaker("engine:dsh", in: id))
+        let done = await waitUntil { store.runningThreadIDs.isEmpty }
+        XCTAssertTrue(done)
+        let runs = try await fixture.core.listRuns(threadID: id)
+        XCTAssertEqual(runs.map(\.status), [.failed])
+        XCTAssertNil(store.currentThreadError)
+        await store.reloadThreadMessages(threadID: id)
+        XCTAssertEqual(store.currentMessages.compactMap(\.errorText).count, 1)
+        XCTAssertNil(store.nextSpeaker)
+    }
+
     func testParallelStopPersistsPartialTextAndCancelledRuns() async throws {
         let fixture = try await makeStore()
         let store = fixture.store
