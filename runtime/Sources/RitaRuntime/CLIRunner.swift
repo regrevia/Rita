@@ -520,7 +520,7 @@ public struct CLIRunner: Sendable {
         case .codex, .claude: return true
         case .workbuddy: return URL(fileURLWithPath: path).lastPathComponent == "codebuddy"
         case .antigravity: return URL(fileURLWithPath: path).lastPathComponent == "agy" && FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec")
-        case .dsh: return false
+        case .dsh: return URL(fileURLWithPath: path).lastPathComponent == "dsh"
         }
     }
 
@@ -602,6 +602,7 @@ public struct CLIRunner: Sendable {
             return args
 
         case .dsh:
+            if discussion { return ["headless", "--permission-mode", "read-only", "--approval-policy", "ask", "--", prompt] }
             return ["headless", "--", prompt]
 
         case .workbuddy:

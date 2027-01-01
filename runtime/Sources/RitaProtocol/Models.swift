@@ -377,8 +377,10 @@ public struct ThreadRecord: Codable, Sendable, Identifiable, Equatable {
 public struct ThreadSessionBinding: Codable, Sendable, Equatable {
     public let participantKey: String
     public let model: String?
+    // Bindings created before recipient-scoped history may already contain other agents' turns.
+    private let scopedHistory: Bool?
     public func matching(model: String?, directory: String?) -> Self? {
-        guard self.model == model, !externalSessionID.isEmpty, worktreePath == directory else { return nil }
+        guard scopedHistory == true, self.model == model, !externalSessionID.isEmpty, worktreePath == directory else { return nil }
         return self
     }
     public let externalSessionID: String
@@ -396,6 +398,7 @@ public struct ThreadSessionBinding: Codable, Sendable, Equatable {
     ) {
         self.participantKey = participantKey
         self.model = model
+        self.scopedHistory = true
         self.externalSessionID = externalSessionID
         self.lastSyncedMessageID = lastSyncedMessageID
         self.worktreePath = worktreePath
@@ -405,6 +408,7 @@ public struct ThreadSessionBinding: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case participantKey = "participant_key"
         case model
+        case scopedHistory = "scoped_history"
         case externalSessionID = "external_session_id"
         case lastSyncedMessageID = "last_synced_message_id"
         case worktreePath = "worktree_path"

@@ -22,7 +22,7 @@ struct DiscussionHardwareProfile: Sendable, Equatable {
     /// half the logical threads. Low Power Mode keeps at most two discussions in flight.
     var initialCeiling: Int {
         let physical = max(1, physicalCores)
-        let logical = max(physical, logicalCores)
+        let logical = logicalCores > 0 ? logicalCores : physical
         let base = min(4, max(1, min(physical - 1, logical / 2)))
         return isLowPowerMode ? min(base, 2) : base
     }

@@ -9,11 +9,18 @@ TARGET_APP="${INSTALL_DIR}/${APP_NAME}.app"
 SIGN_IDENTITY="${RITA_CODESIGN_IDENTITY:--}"
 LAUNCH_AFTER_INSTALL=false
 
+PACKAGE_DIR=""
+BUILD_NUMBER="${RITA_BUILD_NUMBER:-0}"
+[[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || exit 2
+VERSION="0.3.$BUILD_NUMBER"
 for arg in "$@"; do
   case "$arg" in
     --launch) LAUNCH_AFTER_INSTALL=true ;;
+    --package=*) PACKAGE_DIR="${arg#*=}"; [[ -n "$PACKAGE_DIR" ]] || exit 2 ;;
+    *) exit 2 ;;
   esac
 done
+[[ -z "$PACKAGE_DIR" || "$LAUNCH_AFTER_INSTALL" == false ]] || exit 2
 
 echo "==> [0/5] Running UI-Guard & RitaTokens lint..."
 "${REPO_ROOT}/scripts/ui-guard-lint.sh"
@@ -90,9 +97,9 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.1</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>$((BUILD_NUMBER + 4))</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
@@ -106,6 +113,27 @@ EOF
 echo "==> [4/5] Signing ${APP_NAME}.app (identity: ${SIGN_IDENTITY})..."
 codesign --force --deep --sign "${SIGN_IDENTITY}" "${STAGE_APP}" >/dev/null 2>&1
 codesign --verify --deep --strict "${STAGE_APP}"
+
+if [[ -n "$PACKAGE_DIR" ]]; then
+  mkdir -p "$PACKAGE_DIR"
+  cd "$PACKAGE_DIR"
+  zip="Rita-$VERSION-macos-arm64.zip"
+  cli="rita-cli-$VERSION-macos-arm64.tar.gz"
+  ditto -c -k --norsrc --keepParent "$STAGE_APP" "$zip"
+  COPYFILE_DISABLE=1 tar -czf "$cli" -C "$BIN_DIR" rita
+  shasum -a 256 "$zip" "$cli" > SHA256SUMS.txt
+  shasum -a 256 -c SHA256SUMS.txt
+  check="$STAGING_ROOT/check"
+  ditto -x -k "$zip" "$check"
+  tar -xzf "$cli" -C "$check"
+  codesign --verify --deep --strict "$check/Rita.app"
+  test -s "$check/Rita.app/Contents/Resources/AppIcon.icns"
+  test -s "$check/Rita.app/Contents/Resources/web/app.js"
+  lipo "$check/Rita.app/Contents/MacOS/Rita" -verify_arch arm64
+  lipo "$check/rita" -verify_arch arm64
+  "$check/rita" chat --help >/dev/null
+  exit 0
+fi
 
 echo "==> [5/5] Atomically replacing ${TARGET_APP}..."
 mkdir -p "${INSTALL_DIR}"

@@ -15,3 +15,6 @@
 
 ## 凭据
 API Key、Token、Webhook URL 禁入聊天、CLI 参数、日志和报错。仅原生隐藏输入直写 Keychain（`app.rita.desktop`）。Agent 零接触，SQLite 与插件仅存引用和脱敏标识。仅 RitaRuntime 在出站最后一跳注入，禁止批量传入子进程环境。详见 [密钥安全](docs/SECRET_SECURITY.md)。
+
+## 云端发布
+每次推送 main 由 Rita CI 完成检查、测试、离线冒烟和 macOS arm64 打包，通过后发布 GitHub Release v0.3.<run_number>。PR 只读验证。失败先查日志定位根因，修复后核对 tag 对应提交、下载包和 SHA256SUMS.txt，不能把排队或本地通过当成云端发布成功。重跑保留已发布包。

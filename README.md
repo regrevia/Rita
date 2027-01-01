@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-black.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/regrevia/Rita/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/Release-v0.2.1-black.svg" alt="Release v0.2.1" /></a>
+  <a href="https://github.com/regrevia/Rita/releases/latest"><img src="https://img.shields.io/github/v/release/regrevia/Rita" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/macOS-15%2B-black.svg" alt="macOS 15+" />
   <img src="https://img.shields.io/badge/Swift-6-black.svg" alt="Swift 6" />
 </p>
@@ -28,11 +28,12 @@
 
 **在 Mac 上用群聊分工，用 CLI 复用流程，用插件检查交付文件。**
 
-基于单进程 **Swift 6 运行时 + SQLite WAL（16 张核心表）**，Rita 把 **Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness**、**WorkBuddy** 与自定义 API Agent 收拢进一个原生 **macOS 15+ SwiftUI 工作台**（macOS 26/27 自动启用 Liquid Glass），同时提供统一 CLI 管线（`rita run`）与零依赖本地 Web 端（`rita web`）。
+基于单进程 **Swift 6 运行时 + SQLite WAL**，Rita 把 **Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness**、**WorkBuddy** 与自定义 API Agent 收拢进一个原生 **macOS 15+ SwiftUI 工作台**（macOS 26/27 自动启用 Liquid Glass），同时提供统一 CLI 管线（`rita run`）与零依赖本地 Web 端（`rita web`）。
 
 ### 核心体验
 
 1. **一句话跨 Agent 协作与圆桌讨论（零流程图、零 YAML）**
+   - 多人群聊直接发送普通文字，支持只读讨论的在线成员可独立回应或保持沉默，每位收到消息的成员都可能消耗额度。用 `@Codex` 指定回答者，`@所有人` 邀请全部在线引擎。
    - 在空闲群聊输入 `Claude 先审阅，Codex 再修复`，发送前可看到分工和顺序。输入 `大家讨论一下架构` 可邀请全群，成员均支持只读时直接开始。输入 `@Claude @Codex 各自评价` 可并行回答。
    - 群聊里支持按项目会话勾选参与 Agent，并行 `@` 时谁先吐字谁先出现，底部实时显示正在输入的 Agent；随时可打字插嘴或暂停接管（立即终止真实 OS 子进程）。
    - 工具栏自带**会话 Token 统计饼图**，随时看清各成员消耗占比。
@@ -51,7 +52,7 @@
 
 ### 快速开始（macOS 15+，Apple Silicon）
 
-前往 **[GitHub Releases](https://github.com/regrevia/Rita/releases/tag/v0.2.1)** 下载安装包（首次打开请右键 `Rita.app` → 打开），或源码一键编译安装：
+前往 **[GitHub Releases](https://github.com/regrevia/Rita/releases/latest)** 下载 main 自动构建的 Apple Silicon 安装包，采用临时签名，未经 Apple 公证（首次打开请右键 `Rita.app` → 打开），或源码一键编译安装：
 
 ```bash
 git clone https://github.com/regrevia/Rita.git
@@ -87,7 +88,7 @@ rita web --port 4789                      # 启动零依赖本地 Web 端
 
 **Coordinate agents across providers and verify their work with plugins.**
 
-Built on a single-process **Swift 6 runtime + SQLite WAL (16 core tables)**, Rita brings **Claude Code**, **Codex**, **Antigravity**, **DeepSeek Harness**, **WorkBuddy**, and custom API agents into a calm **native macOS 15+ SwiftUI workbench** (with Liquid Glass on macOS 26/27), paired with a unified CLI pipeline (`rita run`) and a zero-dependency local Web UI (`rita web`).
+Built on a single-process **Swift 6 runtime + SQLite WAL**, Rita brings **Claude Code**, **Codex**, **Antigravity**, **DeepSeek Harness**, **WorkBuddy**, and custom API agents into a calm **native macOS 15+ SwiftUI workbench** (with Liquid Glass on macOS 26/27), paired with a unified CLI pipeline (`rita run`) and a zero-dependency local Web UI (`rita web`).
 
 ### Highlights
 
@@ -119,7 +120,7 @@ Built on a single-process **Swift 6 runtime + SQLite WAL (16 core tables)**, Rit
 
 ### Quick Start (macOS 15+, Apple Silicon)
 
-Download from **[Releases](https://github.com/regrevia/Rita/releases/tag/v0.2.1)** (first launch: Right-click `Rita.app` → Open), or build from source:
+Download from **[Releases](https://github.com/regrevia/Rita/releases/latest)** (Apple Silicon, ad hoc signed, not notarized. First launch: Right-click `Rita.app` → Open), or build from source:
 
 ```bash
 git clone https://github.com/regrevia/Rita.git

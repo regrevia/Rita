@@ -8,6 +8,17 @@ import RitaRuntime
 
 @MainActor
 final class ConversationInteractionTests: XCTestCase {
+    func testLiveReadOnlyHarness() async throws {
+        guard ProcessInfo.processInfo.environment["RITA_LIVE_SMOKE"] == "1" else { throw XCTSkip("Live CLI smoke is opt-in") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try RitaRuntimeCore(config: RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("test.db").path,
+                                                            socketPath: nil, tcpAddress: nil, authToken: "offline"))
+        let reply = try await core.readOnlyReply(.dsh, model: nil, prompt: "Reply exactly RITA_OK. No tools, no files.", timeout: 45)
+        XCTAssertTrue(reply.contains("RITA_OK"))
+    }
+
     func testLiveDesktopSend() async throws {
         guard ProcessInfo.processInfo.environment["RITA_LIVE_SMOKE"] == "1" else { throw XCTSkip("Live CLI smoke is opt-in") }
         _ = NSApplication.shared
@@ -26,7 +37,7 @@ final class ConversationInteractionTests: XCTestCase {
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(\.accessibilityEnabled, true))
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
         window.center()
         window.makeKeyAndOrderFront(nil)
         for engine in [EngineID.dsh, .antigravity, .codex, .workbuddy, .claude] {
@@ -52,31 +63,19 @@ final class ConversationInteractionTests: XCTestCase {
         }
     }
 
-    func testAutomaticRoutingAndDismissibleFallback() async throws {
+    func testFreeSpeechAndOffice() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("planner")
+        let url = root.appendingPathComponent("speaker")
         let script = #"""
         #!/bin/sh
         case "$*" in
-          *"只返回 ID 和分隔符"*"整理论点"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude>codex"}}';;
-          *"只返回 ID 和分隔符"*"两种观点"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude,codex"}}';;
-          *"只返回 ID 和分隔符"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"claude"}}';;
-          *"整理论点"*"STEP_ONE"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"STEP_TWO"}}';;
-          *"整理论点"*) echo '{"type":"result","result":"STEP_ONE"}';;
-          *"这份设计"*"两种观点"*)
-            case "$*" in
-              *"负责第1项"*) mine=first; peer=second;;
-              *"负责第2项"*) mine=second; peer=first;;
-              *) exit 1;;
-            esac
-            touch "$0.$mine"
-            i=0; while [ ! -f "$0.$peer" ] && [ "$i" -lt 60 ]; do sleep 0.02; i=$((i+1)); done
-            [ -f "$0.$peer" ] || exit 1
-            echo '{"type":"item.completed","item":{"type":"agent_message","text":"with history"}}'
-            echo '{"type":"result","result":"with history"}';;
-          *) echo '{"type":"result","result":"fixture"}';;
+          *"只返回 ID"* ) exit 1;;
+          *"两种观点"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'
+                         echo '{"type":"result","result":"second"}';;
+          *) echo '{"type":"item.completed","item":{"type":"agent_message","text":"[PASS]"}}'
+             echo '{"type":"result","result":"fixture"}';;
         esac
         """#
         try script.write(to: url, atomically: true, encoding: .utf8)
@@ -97,42 +96,24 @@ final class ConversationInteractionTests: XCTestCase {
         store.engines = [EngineID.codex, .claude].map {
             EngineRecord(id: $0, displayName: $0.displayName, status: .ready, executablePath: url.path)
         }
-        let key = "rita.planner"
-        let previous = UserDefaults.standard.object(forKey: key)
-        defer { UserDefaults.standard.set(previous, forKey: key) }
-        store.plannerRaw = "codex"
         store.composerText = "帮我看看这份设计有哪些不足"
         await store.sendMessage()
         for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
         XCTAssertEqual(store.currentMessages.last?.engineID, .claude)
-        XCTAssertTrue(store.plannerWarnings.isEmpty)
-        store.plannerRaw = "workbuddy"
-        store.plannerWarnings[thread.id] = "old"
-        store.composerText = "1"
+        XCTAssertEqual(store.currentMessages.count, 2)
+        let runs = try await core.listRuns(threadID: thread.id)
+        XCTAssertEqual(runs.count, 2)
+        XCTAssertTrue(runs.allSatisfy { $0.status == .completed })
+        store.composerText = "@Unknown hello"
         await store.sendMessage()
-        for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
-        XCTAssertEqual(store.currentMessages.last?.engineID, .claude)
-        XCTAssertTrue(store.plannerWarnings.isEmpty)
-        store.plannerRaw = "codex"
+        XCTAssertNotNil(store.currentThreadError)
+        XCTAssertEqual(store.currentMessages.count, 2)
         store.composerText = "两种观点"
         await store.sendMessage()
         for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
         let parallel = store.currentMessages.suffix(2)
         XCTAssertEqual(Set(parallel.compactMap(\.engineID)), [.claude, .codex])
-        XCTAssertTrue(parallel.allSatisfy { $0.content.contains("with history") })
-        store.composerText = "整理论点并据此写摘要"
-        await store.sendMessage()
-        for _ in 0..<150 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
-        XCTAssertEqual(store.currentMessages.suffix(2).map(\.content), ["STEP_ONE", "STEP_TWO"])
-        let completed = try await core.latestRelay(threadID: thread.id)
-        XCTAssertEqual(completed?.status, .done)
-        XCTAssertEqual(completed?.participants.map(\.isolatedReply), [true, true])
-        store.plannerRaw = "workbuddy"
-        store.composerText = "给我一些具体改进建议"
-        await store.sendMessage()
-        for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
-        XCTAssertEqual(store.plannerWarnings[thread.id], L10n.pick("WorkBuddy 未就绪", "WorkBuddy isn't ready"))
-        XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 7)
+        XCTAssertEqual(Set(parallel.map(\.content)), ["first", "second"])
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -140,8 +121,6 @@ final class ConversationInteractionTests: XCTestCase {
         defer { window.close() }
         window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)
-        try await press(L10n.pick("关闭提示", "Dismiss"))
-        XCTAssertTrue(store.plannerWarnings.isEmpty)
         let roster = try await control(.button, label: L10n.pick("群聊成员", "Group Members"))
         _ = roster.accessibilityPerformPress?()
         try await Task.sleep(for: .milliseconds(350))
@@ -150,6 +129,20 @@ final class ConversationInteractionTests: XCTestCase {
             return view.subviews.contains { containsOffice($0) }
         }
         XCTAssertTrue(NSApp.windows.filter(\.isVisible).compactMap(\.contentView).contains { containsOffice($0) })
+    }
+
+    func testCloseInspectorFromStart() async throws {
+        _ = NSApplication.shared
+        let store = AppStore()
+        store.showInspector = true
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 560),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: InspectorView(store: store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        try await press(L10n.pick("关闭右侧栏", "Close Inspector"))
+        XCTAssertFalse(store.showInspector)
     }
 
     func testAttachmentKindsAndPreview() async throws {
@@ -267,11 +260,38 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(store.chooseSpeaker("engine:codex", in: thread.id))
         XCTAssertTrue(store.chooseSpeaker("engine:claude", in: thread.id))
         XCTAssertEqual(store.composerText, "@Claude Code @Codex draft")
+        XCTAssertEqual(store.composerBody, "draft")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 680),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        try await press(L10n.pick("移除 Claude Code", "Remove Claude Code"))
+        XCTAssertEqual(store.composerText, "@Codex draft")
+        store.composerBody = "你是啥模型"
+        XCTAssertEqual(store.composerText, "@Codex 你是啥模型")
+        try await press(L10n.pick("移除 Codex", "Remove Codex"))
+        XCTAssertEqual(store.composerText, "你是啥模型")
+        let all = store.collaborationRoute("@所有人 你们各自是什么模型", in: thread.id)
+        XCTAssertEqual(Set(all.parallel), [.claude, .codex])
+        let floor = try XCTUnwrap(store.collaborationRoute("你们所有人轮流发个言", in: thread.id).plan)
+        XCTAssertEqual(floor.participants.first?.openFloor, true)
+        XCTAssertEqual(floor.maxRounds, 2)
+        XCTAssertEqual(Set(floor.participants.compactMap(\.engineID)), [.claude, .codex])
+        XCTAssertEqual(store.collaborationRoute("大家@所有人 先自我介绍", in: thread.id).parallel.count, 2)
+        XCTAssertEqual(store.collaborationRoute("@Codex 讨论一下这个 spec", in: thread.id).parallel, [.codex])
+        XCTAssertTrue(RelayLifecycle.explicitlyRequestsDiscussion("你们所有人轮流发个言"))
+        let steps = try XCTUnwrap(RelayLifecycle.parseIntent(from: "先由 Codex 实现登录模块，再交给 Claude Code 审阅"))
+        XCTAssertEqual(steps.participants.compactMap(\.engineID), [.codex, .claude])
         let providers = try ["engine:claude", "engine:codex"].map { key in
             NSItemProvider(item: try JSONEncoder().encode(AgentDrag(botID: key)) as NSData, typeIdentifier: "public.json")
         }
         let keys = await ConversationView.droppedAgents(providers)
         XCTAssertEqual(keys, ["engine:claude", "engine:codex"])
+        let dropped = await store.dropSpeakers(keys, in: thread.id)
+        XCTAssertTrue(dropped)
+        XCTAssertEqual(store.composerBody, "你是啥模型")
         XCTAssertEqual(RitaRuntimeCore.parseMentionedEngines(in: store.composerText), [.claude, .codex])
     }
 
@@ -326,10 +346,6 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(plan.maxRounds, 7)
         XCTAssertEqual(plan.participants.map(\.rounds), [3,3,2,2])
         XCTAssertNil(RoundWorkflow.parse("Claude 和 Antigravity 讨论文档三轮，GPT 和 WorkBuddy 不要开发两轮"))
-        XCTAssertEqual(AppStore.assignment("claude,codex", candidates: [.codex, .claude])?.members, [.claude, .codex])
-        XCTAssertNil(AppStore.assignment("codex>codex", candidates: [.codex]))
-        XCTAssertNil(AppStore.assignment("claude>codex,claude", candidates: [.claude, .codex]))
-        XCTAssertNil(AppStore.assignment("claude,other", candidates: [.claude]))
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -626,7 +642,7 @@ final class ConversationInteractionTests: XCTestCase {
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(\.accessibilityEnabled, true))
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
         window.center()
         window.makeKeyAndOrderFront(nil)
 
@@ -725,7 +741,7 @@ final class ConversationInteractionTests: XCTestCase {
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(\.accessibilityEnabled, true))
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)
         store.composerText = "大家讨论一下"
         _ = try await control(.staticText, label: L10n.pick("圆桌讨论", "Discussion"))

@@ -6,11 +6,24 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
-    runs-on: macos-15
+    runs-on: macos-26
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Show build environment
+        run: |
+          swift --version
+          xcodebuild -version
+          git config --global user.name "Rita CI"
+          git config --global user.email "ci@example.invalid"
 
       - name: UI-Guard & Design Token Lint
         run: ./scripts/ui-guard-lint.sh
@@ -28,6 +41,9 @@ jobs:
       - name: Check interleaved streaming output
         run: ./scripts/check-streaming.sh
 
+      - name: Check encrypted mobile streaming
+        run: ./scripts/check-mobile-streaming.sh
+
       - name: Swift Test
         run: swift test
 
@@ -39,3 +55,60 @@ jobs:
 
       - name: Offline multi-agent pipeline and verifier
         run: python3 scripts/check-pipeline.py "$(swift build --show-bin-path)/rita"
+
+      - name: Build and verify macOS archives
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          RITA_BUILD_NUMBER: ${{ github.run_number }}
+        run: ./scripts/deploy-local.sh --package=dist
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: macos-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist
+      - name: Publish and verify GitHub Release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="0.3.$GITHUB_RUN_NUMBER"
+          tag="v$version"
+          zip="Rita-$version-macos-arm64.zip"
+          cli="rita-cli-$version-macos-arm64.tar.gz"
+          shasum -a 256 -c SHA256SUMS.txt
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            latest=false
+            if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]; then
+              latest=true
+            fi
+            gh release create "$tag" "$zip" "$cli" SHA256SUMS.txt \
+              --target "$GITHUB_SHA" --title "Rita $tag" --latest="$latest" \
+              --notes "macOS 15+ (Apple Silicon). Ad hoc signed, not notarized. 构建提交 $GITHUB_SHA。含桌面应用、CLI 和 SHA-256 校验文件。"
+          fi
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          gh release download "$tag" --dir check
+          cd check
+          test -s "$zip" && test -s "$cli"
+          shasum -a 256 -c SHA256SUMS.txt
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            cmp SHA256SUMS.txt ../SHA256SUMS.txt
+          fi

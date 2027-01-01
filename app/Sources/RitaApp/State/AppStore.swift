@@ -6,15 +6,6 @@ import UserNotifications
 import RitaProtocol
 import RitaRuntime
 
-struct TurnDiffInfo: Equatable {
-    let filesChanged: Int
-    let insertions: Int
-    let deletions: Int
-    let checkpointRef: String?
-    let repoPath: String
-    var rolledBack: Bool = false
-}
-
 enum AttachmentKind {
     case markdown, code, text, image, pdf, document, sheet, slides, movie, audio, archive, folder, system, unknown
 
@@ -98,7 +89,6 @@ struct PrototypeMessage: Identifiable, Equatable {
     let timestamp: Date
     var latencyText: String?
     var errorText: String?
-    var diffInfo: TurnDiffInfo?
 
     init(
         id: String = UUID().uuidString,
@@ -113,8 +103,7 @@ struct PrototypeMessage: Identifiable, Equatable {
         attachments: [MessageAttachment] = [],
         timestamp: Date = Date(),
         latencyText: String? = nil,
-        errorText: String? = nil,
-        diffInfo: TurnDiffInfo? = nil
+        errorText: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -129,7 +118,6 @@ struct PrototypeMessage: Identifiable, Equatable {
         self.timestamp = timestamp
         self.latencyText = latencyText
         self.errorText = errorText
-        self.diffInfo = diffInfo
     }
 }
 
@@ -381,30 +369,10 @@ final class AppStore {
         }
     }
     var sidebarSelection: SidebarSelection?
-    var preferredCoordinatorRaw: String = UserDefaults.standard.string(forKey: "rita.coordinator.engine") ?? "" {
-        didSet { UserDefaults.standard.set(preferredCoordinatorRaw, forKey: "rita.coordinator.engine") }
-    }
-
-    /// Coordinator harness used for leading group discussions & default routing:
-    /// honors explicit user setting if ready, otherwise falls back to the first ready engine.
-    var effectiveCoordinatorEngine: EngineID {
-        if let explicit = EngineID(rawValue: preferredCoordinatorRaw),
-           engines.contains(where: { $0.id == explicit && $0.status == .ready }) {
-            return explicit
-        }
-        return engines.first(where: { $0.status == .ready })?.id ?? activeEngineID
-    }
 
     func orderedOnlineEngines(in threadID: String) -> [EngineID] {
         let readyIDs = Set(engines.filter { $0.status == .ready }.map(\.id))
-        let room = roomMembers(for: threadID).filter { readyIDs.contains($0) }
-        var base = room
-        let coord = effectiveCoordinatorEngine
-        if let idx = base.firstIndex(of: coord), idx != 0 {
-            base.remove(at: idx)
-            base.insert(coord, at: 0)
-        }
-        return base
+        return roomMembers(for: threadID).filter { readyIDs.contains($0) }
     }
 
     var activeEngineID: EngineID = .codex
@@ -413,6 +381,7 @@ final class AppStore {
     let phone = DeviceLink()
     private var phoneStreams: [String: UUID] = [:]
     private var phoneUpdate: Task<Void, Never>?
+    private var phoneDirty = false
     private(set) var mobileThread: String? {
         didSet { panelDefaults.set(mobileThread, forKey: "rita.mobile.thread") }
     }
@@ -1106,6 +1075,7 @@ final class AppStore {
     private func leadingMentions(_ text: String) -> (members: [RitaBotProfile], body: Substring) {
         var body = text[...]
         var members: [RitaBotProfile] = []
+        guard body.first == "@" else { return ([], body) }
         let candidates = bots
         while body.first == "@" {
             let tail = body.dropFirst()
@@ -1117,19 +1087,80 @@ final class AppStore {
             }) else { break }
             let length = tail.prefix(bot.name.count).caseInsensitiveCompare(bot.name) == .orderedSame
                 ? bot.name.count : (bot.engineID?.rawValue.count ?? 0)
-            body = tail.dropFirst(length).drop(while: { $0.isWhitespace })
+            body = tail.dropFirst(length)
+            if body.first?.isWhitespace == true { body = body.dropFirst() }
             if !members.contains(where: { $0.id == bot.id }) { members.append(bot) }
         }
         return (members, body)
     }
 
-    func canChooseSpeaker(_ bot: RitaBotProfile, in id: String) -> Bool {
-        guard bot.isOnline, bot.engineID.map(roomMembers(for: id).contains) ?? true,
-              nextTurns[id] == nil else { return false }
-        if let relay = activeRelayByThread[id], relay.status == .running {
-            return relay.nextCandidates.contains { $0.participantKey == bot.id }
+    // The editor owns only the body. Keep canonical mentions in the draft for routing and persistence.
+    var recipients: [RitaBotProfile] {
+        guard composerText.first == "@", composerText.contains(where: { $0.isWhitespace }) else { return [] }
+        let parsed = leadingMentions(composerText)
+        if parsed.body.isEmpty && composerText.last?.isWhitespace != true { return [] }
+        return parsed.members
+    }
+
+    var composerBody: String {
+        get {
+            guard !recipients.isEmpty else { return composerText }
+            return String(leadingMentions(composerText).body)
         }
-        return activeRelayByThread[id]?.status != .waitingUser
+        set {
+            let prefix = recipients.map { "@" + $0.name + " " }.joined()
+            composerText = prefix + newValue
+        }
+    }
+
+    func removeRecipient(_ key: String) {
+        composerText = recipients.filter { $0.id != key }.map { "@" + $0.name + " " }.joined() + composerBody
+    }
+
+    private func speakerIssue(_ bot: RitaBotProfile, in id: String) -> String? {
+        if !bot.isOnline {
+            return isProbingEngines ? L10n.pick("正在检查成员状态", "Checking agent availability")
+                : L10n.pick("\(bot.name) 尚未就绪，请刷新状态", "\(bot.name) isn't ready. Refresh its status.")
+        }
+        if nextTurns[id] != nil { return L10n.pick("已有消息排队", "A message is already queued") }
+        if let relay = activeRelayByThread[id] {
+            if relay.status == .waitingUser { return L10n.pick("请先回复当前提问", "Answer the pending question first") }
+            if relay.status == .running && !relay.nextCandidates.contains(where: { $0.participantKey == bot.id }) {
+                return L10n.pick("\(bot.name) 不在后续步骤中", "\(bot.name) has no pending step")
+            }
+        }
+        return nil
+    }
+
+    func canChooseSpeaker(_ bot: RitaBotProfile, in id: String) -> Bool {
+        speakerIssue(bot, in: id) == nil && (bot.engineID.map(roomMembers(for: id).contains) ?? true)
+    }
+
+    // Explicit user invitations may extend a group. Never change the roster from a stale drop.
+    private func inviteSpeakers(_ members: [RitaBotProfile], in id: String) async -> Bool {
+        guard !members.isEmpty, let thread = selectedThread, thread.id == id, !isDirectBotThread(thread) else { return false }
+        for member in members {
+            if let issue = speakerIssue(member, in: id) {
+                errorByThread[id] = issue
+                return false
+            }
+        }
+        let stream = speakerStreamID
+        await ensureRoomMembers(members.compactMap(\.engineID), in: id)
+        guard selectedThreadID == id, speakerStreamID == stream else { return false }
+        let current = bots
+        return members.allSatisfy { member in
+            current.contains { $0.id == member.id && canChooseSpeaker($0, in: id) }
+        }
+    }
+
+    func dropSpeakers(_ keys: [String], in id: String) async -> Bool {
+        let available = bots
+        let members = keys.compactMap { key in available.first { $0.id == key } }
+        guard keys.count == members.count, await inviteSpeakers(members, in: id) else { return false }
+        guard keys.allSatisfy({ chooseSpeaker($0, in: id) }) else { return false }
+        errorByThread[id] = nil
+        return true
     }
 
     @discardableResult
@@ -1161,7 +1192,7 @@ final class AppStore {
         defer { if inserted { preparingTurns.remove(id) } }
         let started = await sendSingle(message, threadID: id, replyToID: replyID, basePrompt: text, draft: nil,
                                        selectedBot: apiBots.first { $0.id == bot.apiBotID }, selectedEngine: bot.engineID ?? .codex,
-                                       workingDir: directory, chosenModel: model(threadID: id, botID: key), needsGitContext: false, core: core)
+                                       workingDir: directory, chosenModel: model(threadID: id, botID: key), needsGitContext: false, core: core, handoff: true)
         if started, let next = streams[id], !remaining.isEmpty {
             speakerChoices[id] = (next.id, remaining)
         }
@@ -1179,8 +1210,10 @@ final class AppStore {
             selectMentionedSpeaker(bot, in: thread.id)
             return
         }
-        composerText.removeLast(query.count)
-        composerText += bot.name + " "
+        composerText.removeLast(query.count + 1)
+        let (members, body) = leadingMentions(composerText)
+        let ordered = members.contains(where: { $0.id == bot.id }) ? members : members + [bot]
+        composerText = ordered.map { "@" + $0.name + " " }.joined() + body
     }
 
     func insertMentionAll() {
@@ -1195,7 +1228,10 @@ final class AppStore {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidates = bots
         for index in trimmed.indices where trimmed[index] == "@" {
-            guard index == trimmed.startIndex || trimmed[trimmed.index(before: index)].isWhitespace else { continue }
+            if index != trimmed.startIndex {
+                let previous = trimmed[trimmed.index(before: index)]
+                if previous.isASCII && (previous.isLetter || previous.isNumber || "._+-@".contains(previous)) { continue }
+            }
             let tail = trimmed[trimmed.index(after: index)...]
             for bot in candidates {
                 for name in [bot.name, bot.engineID?.rawValue].compactMap({ $0 }) where !name.isEmpty {
@@ -2193,9 +2229,14 @@ final class AppStore {
         threadID: String,
         core: RitaRuntimeCore
     ) async {
-        let history: [ChatHistoryItem]
-        do { history = try await core.store.chatHistory(threadID: threadID) }
+        var scoped: [EngineID: [ChatHistoryItem]] = [:]
+        do {
+            for engine in targetEngines {
+                scoped[engine] = try await core.store.chatHistory(threadID: threadID, participant: "engine:" + engine.rawValue)
+            }
+        }
         catch { lastErrorMessage = error.localizedDescription; return }
+        let histories = scoped
         let needsGitContext = !readOnly && includeGitContext
         let targets = targetEngines.map { ($0, model(threadID: threadID, botID: "engine:\($0.rawValue)")) }
         await ensureRoomMembers(targetEngines, in: threadID)
@@ -2208,50 +2249,38 @@ final class AppStore {
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt,
                                        replyPreview: quotedMessage?.quoteText, attachments: pendingAttachments)
         let prompt = promptWithContext(userMsg)
-        messagesByThread[threadID, default: []].append(userMsg)
-        composerText = ""
-        quotedMessage = nil
-        pendingAttachments = []
-        errorByThread.removeValue(forKey: threadID)
-        lastErrorMessage = nil
-
-        _ = try? await core.insertMessage(MessageRecord(
-            id: userMsg.id,
-            threadID: threadID,
-            role: .user,
-            content: rawPrompt,
-            replyToID: replyToID,
-            attachmentPaths: userMsg.attachments.map(\.path)
-        ))
-
-        var placeholders: [ParallelMentionWorkItem] = []
-        for (eng, choice) in targets {
-            let runID = UUID().uuidString
-            let msgID = UUID().uuidString
-            _ = try? await core.insertRun(RunRecord(
-                id: runID,
-                threadID: threadID,
-                targetKind: "engine",
-                targetID: eng.rawValue,
-                status: .running
-            ))
-            // Do not pre-insert empty bubbles: whichever agent streams first appears first.
-            markTyping(eng, in: threadID)
-            placeholders.append(ParallelMentionWorkItem(engine: eng, model: choice, runID: runID, messageID: msgID))
+        let placeholders = targets.map { eng, choice in
+            ParallelMentionWorkItem(engine: eng, model: choice, runID: UUID().uuidString, messageID: UUID().uuidString)
         }
+        let runs = placeholders.map {
+            RunRecord(id: $0.runID, threadID: threadID, targetKind: "engine", targetID: $0.engine.rawValue, status: .running)
+        }
+        let record = MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: rawPrompt,
+                                   replyToID: replyToID, attachmentPaths: userMsg.attachments.map(\.path))
+        do { try await core.store.startTurn(message: record, runs: runs) }
+        catch { errorByThread[threadID] = L10n.pick("无法保存会话，请重试", "Could not save the conversation. Try again."); return }
+        messagesByThread[threadID, default: []].append(userMsg)
+        if selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawPrompt {
+            composerText = ""
+            if quotedMessage?.id == replyToID { quotedMessage = nil }
+            pendingAttachments.removeAll { record.attachmentPaths.contains($0.path) }
+            lastErrorMessage = nil
+        }
+        errorByThread.removeValue(forKey: threadID)
+        for eng in targetEngines { markTyping(eng, in: threadID) }
 
         startStream(threadID) {
             let gitTruth = needsGitContext ? await Task.detached {
                 workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
             }.value : nil
             await withTaskGroup(of: Bool.self) { group in
-                for (index, item) in placeholders.enumerated() {
-                    let taskPrompt = readOnly ? "你是\(item.engine.displayName)。若有并列子任务，负责第\(index + 1)项，否则独立回答。\n\(prompt)" : prompt
+                for item in placeholders {
+                    let taskPrompt = readOnly ? "这是群内公开消息。有实质补充就直接答复，否则只返回 [PASS]。\n\(prompt)" : prompt
                     group.addTask {
                         await self.runParallelMentionedResponse(
                             workItem: item, readOnly: readOnly,
                             rawPrompt: taskPrompt,
-                            priorMessages: history,
+                            priorMessages: histories[item.engine] ?? [],
                             gitTruth: gitTruth,
                             workingDirectory: workingDir,
                             threadID: threadID,
@@ -2284,16 +2313,16 @@ final class AppStore {
             clearTyping(workItem.engine, in: threadID)
         }
         let participantKey = "engine:\(workItem.engine.rawValue)"
-        let effectivePrompt = gitTruth.map { "\($0)\n\n\(rawPrompt)" } ?? rawPrompt
+        let memberPrompt = RitaRuntimeCore.groupPrompt(rawPrompt, member: workItem.engine.displayName)
+        let effectivePrompt = gitTruth.map { "\($0)\n\n\(memberPrompt)" } ?? memberPrompt
         var accumulated = ""
         var capturedSessionID: String?
         do {
             try Task.checkCancellation()
             let stream: AsyncThrowingStream<CLIStreamEvent, Error>
             if readOnly {
-                let reply = try await core.readOnlyReply(workItem.engine, model: workItem.model,
-                    prompt: RitaRuntimeCore.chatPrompt(rawPrompt, history: priorMessages, binding: nil), timeout: 100)
-                stream = AsyncThrowingStream { $0.yield(.text(reply)); $0.finish() }
+                stream = await core.freeSpeechEvents(workItem.engine, model: workItem.model,
+                    prompt: RitaRuntimeCore.chatPrompt(memberPrompt, history: priorMessages, binding: nil))
             } else {
                 let binding = try await core.getSessionBinding(threadID: threadID, participantKey: participantKey)
                 stream = await core.chatEvents(threadID: threadID, engine: workItem.engine, prompt: effectivePrompt,
@@ -2317,7 +2346,9 @@ final class AppStore {
                     capturedSessionID = sessionID
                 }
             }
-            if !Task.isCancelled { try RitaRuntimeCore.requireChatReply(accumulated) }
+            if !Task.isCancelled && (!readOnly || !accumulated.isEmpty) {
+                try RitaRuntimeCore.requireChatReply(accumulated)
+            }
             var persistedID: String?
             if !accumulated.isEmpty {
                 _ = try await core.insertMessage(MessageRecord(
@@ -2399,68 +2430,6 @@ final class AppStore {
         try? await core.finishRun(id: runID, status: .cancelled, exitCode: 130, errorMessage: nil)
     }
 
-    var plannerRaw = UserDefaults.standard.string(forKey: "rita.planner") ?? EngineID.codex.rawValue {
-        didSet { UserDefaults.standard.set(plannerRaw, forKey: "rita.planner") }
-    }
-    var plannerWarnings: [String: String] = [:]
-    var planning: Set<String> = []
-
-    struct Assignment: Equatable {
-        var members: [EngineID]
-        var sequential = false
-    }
-
-    static func assignment(_ output: String, candidates: [EngineID]) -> Assignment? {
-        let sequential = output.contains(">")
-        let names = output.lowercased().split(separator: sequential ? ">" : ",", omittingEmptySubsequences: false)
-        let ids = names.compactMap { EngineID(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        guard (1...2).contains(names.count), ids.count == names.count, Set(ids).count == ids.count,
-              ids.allSatisfy(candidates.contains) else { return nil }
-        return Assignment(members: ids, sequential: sequential)
-    }
-
-    private func assign(_ text: String, threadID: String, core: RitaRuntimeCore) async -> Assignment {
-        let online = orderedOnlineEngines(in: threadID)
-        // A choice or acknowledgement belongs to the last reply. The planner only sees
-        // the new text and cannot infer what "1" refers to.
-        if (text.utf8.count <= 8 && text.allSatisfy(\.isNumber)) ||
-            ["继续", "继续吧", "好", "好的", "确认", "是", "ok", "yes", "continue"].contains(text.lowercased()) {
-            if let last = messagesByThread[threadID]?.last(where: {
-                $0.role == .assistant && $0.errorText == nil && !$0.content.isEmpty
-            })?.engineID, online.contains(last) { return Assignment(members: [last]) }
-            return Assignment(members: Array(online.prefix(1)))
-        }
-        guard online.count > 1, let planner = EngineID(rawValue: plannerRaw) else {
-            plannerWarnings[threadID] = nil
-            return Assignment(members: Array(online.prefix(1)))
-        }
-        let preference = plannerRaw
-        let candidates = online.map(\.rawValue).joined(separator: ",")
-        let prompt = """
-        从 \(candidates) 中选一位最合适的成员。涉及文件、工具或修改时只选一位。纯文本任务可选两位，独立任务用英文逗号分隔，有依赖按顺序用 > 分隔。只返回 ID 和分隔符。
-        用户原话：\(text.prefix(1800))
-        """
-        planning.insert(threadID)
-        defer { planning.remove(threadID) }
-        let reason: String
-        if !engines.contains(where: { $0.id == planner && $0.status == .ready }) {
-            reason = L10n.pick("\(planner.displayName) 未就绪", "\(planner.displayName) isn't ready")
-        } else {
-            do {
-                let output = try await core.readOnlyReply(planner, model: model(threadID: threadID, botID: "engine:\(planner.rawValue)"),
-                                                         prompt: prompt, timeout: 10)
-                if let assignment = Self.assignment(output, candidates: online) { return assignment }
-                reason = L10n.pick("未识别分工结果", "Unrecognized assignment")
-            } catch CLIRunnerError.replyTimeout {
-                reason = L10n.pick("分工超时", "Routing timed out")
-            } catch {
-                reason = L10n.pick("\(planner.displayName) 分工失败", "Routing failed with \(planner.displayName)")
-            }
-        }
-        if preference == plannerRaw && !Task.isCancelled { plannerWarnings[threadID] = reason }
-        return Assignment(members: Array(online.prefix(1)))
-    }
-
     func discussionMembers(_ plan: RelayIntentPlan) -> [RelayParticipant] {
         plan.participants.filter { member in
             guard let id = member.engineID,
@@ -2474,12 +2443,20 @@ final class AppStore {
         let online = orderedOnlineEngines(in: threadID)
         let room = roomMembers(for: threadID)
         let direct = threads.first(where: { $0.id == threadID }).map(isDirectBotThread) ?? false
-        let invited = direct ? online : online + room.filter { !online.contains($0) }
+        let invited = direct || RelayLifecycle.requestsOpenFloor(text) ? online : online + room.filter { !online.contains($0) }
+        let mentioned = RitaRuntimeCore.parseMentionedEngines(in: text, availableEngines: online)
+        if !RitaRuntimeCore.containsAllMention(in: text), mentioned.count == 1, !RelayLifecycle.requiresSequence(text) {
+            return (nil, mentioned)
+        }
+        if !direct, RitaRuntimeCore.containsAllMention(in: text), !RelayLifecycle.requestsOpenFloor(text),
+           !RelayLifecycle.requiresSequence(text), !text.contains("讨论"), !text.contains("聊会天"), !text.contains("圆桌") {
+            return (nil, online)
+        }
         if let plan = RelayLifecycle.parseIntent(from: text, availableEngines: invited, allowImplicitDiscussion: !direct) {
             return (plan, [])
         }
         guard !online.isEmpty || !RitaRuntimeCore.containsAllMention(in: text) else { return (nil, []) }
-        return (nil, RitaRuntimeCore.parseMentionedEngines(in: text, availableEngines: online))
+        return (nil, mentioned)
     }
 
     func sendMessage() async {
@@ -2489,18 +2466,17 @@ final class AppStore {
               let core = runtimeCore else { return }
 
         guard preparingTurns.insert(threadID).inserted else { return }
-        plannerWarnings[threadID] = nil
         defer { preparingTurns.remove(threadID) }
 
         if let thread = selectedThread, !isDirectBotThread(thread),
            pendingAttachments.isEmpty, quotedMessage == nil, rawTrimmed.hasPrefix("@"),
            currentThreadRelay?.status != .waitingUser {
             let (members, body) = leadingMentions(rawTrimmed)
-            if !members.isEmpty, body.isEmpty {
-                guard members.allSatisfy({ canChooseSpeaker($0, in: threadID) }) else {
-                    lastErrorMessage = L10n.pick("请选择可接手的在线群成员", "Choose an available group member")
-                    return
-                }
+            if !members.isEmpty, body.allSatisfy({ $0.isWhitespace }) {
+                guard await inviteSpeakers(members, in: threadID),
+                      composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawTrimmed,
+                      pendingAttachments.isEmpty, quotedMessage == nil else { return }
+                errorByThread[threadID] = nil
                 if isStreaming {
                     for bot in members { selectMentionedSpeaker(bot, in: threadID) }
                     return
@@ -2600,7 +2576,15 @@ final class AppStore {
                     lastErrorMessage = L10n.pick("至少需要两位只读成员。不可用：\(excluded)", "Two read-only agents required. Unavailable: \(excluded)")
                     return
                 }
-                if !excluded.isEmpty || !RelayLifecycle.explicitlyRequestsDiscussion(rawTrimmed) {
+                if relayPlan.participants.first?.openFloor == true && RelayLifecycle.explicitlyRequestsDiscussion(rawTrimmed) {
+                    var members = eligible
+                    members[0].openFloor = true
+                    relayPlan = RelayIntentPlan(goal: relayPlan.goal, participants: members, maxRounds: members.count)
+                    if !excluded.isEmpty {
+                        lastErrorMessage = L10n.pick("无法只读发言：\(excluded)", "Read-only chat unavailable: \(excluded)")
+                        return
+                    }
+                } else if !excluded.isEmpty || !RelayLifecycle.explicitlyRequestsDiscussion(rawTrimmed) {
                     guard let confirmed = confirmDiscussion(goal: relayPlan.goal, eligible: eligible, excluded: excluded, openFloor: relayPlan.participants.first?.openFloor == true) else { return }
                     relayPlan = confirmed
                 }
@@ -2619,41 +2603,25 @@ final class AppStore {
             return
         }
 
-        var assignment = Assignment(members: [])
-        if pluginCommand == nil, !enqueue, multiMentionedEngines.isEmpty, activeAPIBotID == nil,
-           let thread = selectedThread, !isDirectBotThread(thread), pendingAttachments.isEmpty, quotedMessage == nil,
-           !rawTrimmed.contains("@"), !rawTrimmed.hasPrefix("/") {
-            let preference = plannerRaw
-            assignment = await assign(rawTrimmed, threadID: threadID, core: core)
-            guard !Task.isCancelled, preference == plannerRaw, activeAPIBotID == nil,
-                  selectedThreadID == threadID, streams[threadID] == nil,
-                  composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawTrimmed,
-                  pendingAttachments.isEmpty, quotedMessage == nil else { return }
-        }
-        let assigned = assignment.members
-        if !assigned.isEmpty && !assigned.allSatisfy(orderedOnlineEngines(in: threadID).contains) {
-            lastErrorMessage = L10n.pick("群成员已更改，请重新发送", "Group changed. Send again.")
-            return
-        }
-        if assigned.count == 2 {
-            let safe = assigned.allSatisfy { id in
-                engines.contains { $0.id == id && CLIRunner.supportsDiscussion(id, path: $0.executablePath ?? "") }
-            }
-            if safe {
-                if assignment.sequential || RelayLifecycle.requiresSequence(rawTrimmed) {
-                    let steps = assigned.enumerated().map { index, id in
-                        var step = RelayParticipant(engineID: id, role: index == 0 ? "完成前置任务，交付中间结果" : "依据前一步结果完成后续任务")
-                        step.isolatedReply = true
-                        return step
-                    }
-                    await runNaturalLanguageRelay(plan: RelayIntentPlan(goal: rawTrimmed, participants: steps, maxRounds: 2),
-                                                  rawPrompt: rawTrimmed, threadID: threadID, core: core)
-                } else {
-                    await sendParallelMentionedMessage(rawPrompt: rawTrimmed, engines: assigned, readOnly: true, threadID: threadID, core: core)
-                }
+        let online = orderedOnlineEngines(in: threadID)
+        let groupText = pluginCommand == nil && !enqueue && activeAPIBotID == nil &&
+            selectedThread.map { !isDirectBotThread($0) } == true && pendingAttachments.isEmpty &&
+            quotedMessage == nil && !rawTrimmed.hasPrefix("/") && roomMembers(for: threadID).count > 1
+        if groupText && multiMentionedEngines.isEmpty && resolveMentionTarget(from: rawTrimmed).bot == nil {
+            if rawTrimmed.hasPrefix("@") {
+                lastErrorMessage = L10n.pick("未找到点名的成员", "Mentioned member not found")
                 return
             }
-            plannerWarnings[threadID] = L10n.pick("成员不支持只读并行", "Read-only parallel runs unsupported")
+            let listeners = online.filter { id in
+                engines.contains { $0.id == id && CLIRunner.supportsDiscussion(id, path: $0.executablePath ?? "") }
+            }
+            guard !listeners.isEmpty else {
+                lastErrorMessage = L10n.pick("暂无可只读发言的成员，请点名", "No read-only speakers available. Mention a member.")
+                return
+            }
+            await sendParallelMentionedMessage(rawPrompt: rawTrimmed, engines: listeners, readOnly: true,
+                                               threadID: threadID, core: core)
+            return
         }
         if multiMentionedEngines.count > 1 {
             await sendParallelMentionedMessage(
@@ -2675,8 +2643,8 @@ final class AppStore {
             }
         }
 
-        let selectedBot = activeAPIBotID.flatMap { id in apiBots.first(where: { $0.id == id }) }
-        let selectedEngine = assigned.first ?? activeEngineID
+        let selectedBot = (mentionedBot == nil && !multiMentionedEngines.isEmpty ? nil : activeAPIBotID).flatMap { id in apiBots.first(where: { $0.id == id }) }
+        let selectedEngine = mentionedBot?.engineID ?? multiMentionedEngines.first ?? activeEngineID
         let workingDir = RitaRuntimeCore.effectiveWorkingDirectory(
             projectRoot: selectedProject?.rootPath,
             threadWorktreePath: selectedThread?.worktreePath
@@ -2724,7 +2692,7 @@ final class AppStore {
     private func sendSingle(
         _ userMsg: PrototypeMessage, threadID: String, replyToID: String?, basePrompt: String, draft: ChatPlugin?,
         selectedBot: APIBotRecord?, selectedEngine: EngineID, workingDir: String?,
-        chosenModel: String?, needsGitContext: Bool, core: RitaRuntimeCore
+        chosenModel: String?, needsGitContext: Bool, core: RitaRuntimeCore, handoff: Bool = false
     ) async -> Bool {
         guard let thread = threads.first(where: { $0.id == threadID }),
               let project = projects.first(where: { $0.id == thread.projectID }),
@@ -2733,12 +2701,13 @@ final class AppStore {
             lastErrorMessage = L10n.pick("工作区或 Agent 已变更，请重新发送", "Workspace or agent changed. Send again.")
             return false
         }
+        let recipient = selectedBot.map { "api:" + $0.id } ?? "engine:" + selectedEngine.rawValue
         var history: [ChatHistoryItem]
-        do { history = draft == nil ? try await core.store.chatHistory(threadID: threadID) : [] }
+        do { history = draft == nil ? try await core.store.chatHistory(threadID: threadID, participant: handoff ? nil : recipient) : [] }
         catch { lastErrorMessage = error.localizedDescription; return false }
-        if let replyToID, let index = history.lastIndex(where: { $0.id == replyToID && $0.role == .assistant }),
-           basePrompt.hasSuffix(L10n.pick("接着上一条继续", "Continue from the last reply")) {
-            history = Array(history[...index].suffix(2))
+        if handoff {
+            guard let reply = history.first(where: { $0.id == replyToID && $0.role == .assistant }) else { return false }
+            history = [reply]
         }
         let trimmed = userMsg.content
         let targetName = selectedBot?.name ?? selectedEngine.displayName
@@ -2821,16 +2790,9 @@ final class AppStore {
                 ) : nil
                 defer { withExtendedLifetime(lease) {} }
                 try Task.checkCancellation()
-                let preparation = Task.detached {
-                    let checkpoint = lease == nil ? nil : workingDir.flatMap { core.worktreeManager.captureCheckpoint(repoPath: $0) }
-                    let context = needsGitContext && !Task.isCancelled ? workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) } : nil
-                    return (checkpoint, context)
-                }
-                let (preTurnCheckpoint, truth) = await withTaskCancellationHandler {
-                    await preparation.value
-                } onCancel: {
-                    preparation.cancel()
-                }
+                let truth = needsGitContext ? await Task.detached {
+                    workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
+                }.value : nil
                 let promptText = truth.map { $0 + "\n\n" + basePrompt } ?? basePrompt
                 try Task.checkCancellation()
                 // Runtime Hook: `before_run` (allows enabled plugins to inject context or inspect the run)
@@ -2852,6 +2814,9 @@ final class AppStore {
                     }
                 }
 
+                if !self.isDirectBotThread(thread) {
+                    hookedPrompt = RitaRuntimeCore.groupPrompt(hookedPrompt, member: targetName)
+                }
                 if let bot = selectedBot {
                     var effectiveTurns = history.filter { !$0.content.isEmpty }.map { ChatTurn(role: $0.role.rawValue, content: $0.content) }
                     effectiveTurns.append(ChatTurn(role: "user", content: hookedPrompt))
@@ -2913,24 +2878,6 @@ final class AppStore {
                         )
                     )
                 }
-                // Compute lightweight post-turn Git diff summary for inline change pill & checkpoint rollback
-                var turnDiff: TurnDiffInfo?
-                if lease != nil, finalStatus != .cancelled, let workingDir, let preTurnCheckpoint,
-                   let summary = await Task.detached(operation: {
-                       core.worktreeManager.diffSummary(repoPath: workingDir, since: preTurnCheckpoint)
-                   }).value {
-                    turnDiff = TurnDiffInfo(
-                        filesChanged: summary.filesChanged,
-                        insertions: summary.insertions,
-                        deletions: summary.deletions,
-                        checkpointRef: summary.checkpointRef,
-                        repoPath: workingDir
-                    )
-                    self.updateAssistantMessage(threadID: threadID, messageID: assistantMsgID) { msg in
-                        msg.diffInfo = turnDiff
-                    }
-                }
-
                 try? await core.finishRun(
                     id: runID,
                     status: finalStatus,
@@ -2942,12 +2889,7 @@ final class AppStore {
                     self.unreadThreadIDs.insert(threadID)
                 }
                 if finalStatus != .cancelled && NSApp?.isActive == false {
-                    let subtitle: String
-                    if let d = turnDiff {
-                        subtitle = "\(d.filesChanged) 个文件变更 +\(d.insertions) -\(d.deletions)"
-                    } else {
-                        subtitle = "已完成回复"
-                    }
+                    let subtitle = L10n.pick("已完成回复", "Reply complete")
                     self.postBackgroundNotification(title: "\(targetName) 已完成", body: subtitle)
                 }
 
@@ -2992,35 +2934,6 @@ final class AppStore {
             }
         }
         return true
-    }
-
-    func rollbackTurn(message: PrototypeMessage) {
-        guard let core = runtimeCore,
-              let threadID = selectedThreadID,
-              let diff = message.diffInfo,
-              let checkpoint = diff.checkpointRef,
-              !diff.rolledBack else { return }
-        do {
-            try core.worktreeManager.restoreCheckpoint(repoPath: diff.repoPath, checkpoint: checkpoint)
-            updateAssistantMessage(threadID: threadID, messageID: message.id) { msg in
-                msg.diffInfo?.rolledBack = true
-            }
-            lastErrorMessage = nil
-        } catch {
-            lastErrorMessage = L10n.pick("撤回失败：\(error.localizedDescription)", "Rollback failed: \(error.localizedDescription)")
-        }
-    }
-
-    func handoffDiffReview(message: PrototypeMessage, to engine: EngineID) {
-        activeAPIBotID = nil
-        activeEngineID = engine
-        if let core = runtimeCore,
-           let diff = message.diffInfo,
-           let patch = core.worktreeManager.diffPatch(repoPath: diff.repoPath, since: diff.checkpointRef) {
-            composerText = "请审阅以下本轮代码改动，指出潜在问题或优化建议：\n\n```diff\n\(patch)\n```"
-        } else {
-            handoffMessage(message, to: engine)
-        }
     }
 
     private func postBackgroundNotification(title: String, body: String) {
@@ -3443,18 +3356,10 @@ final class AppStore {
                 let gitDiff = isolated ? nil : await Task.detached {
                     workDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
                 }.value
-                // P1-4: Give the most recent prior turn up to 3600 chars so reviewers read the full summary
-                let priorMsgs = discussion ? "" : await MainActor.run {
-                    let revision = currentRun.participants.first?.revisions?.last
-                    let recent = (self.messagesByThread[threadID] ?? []).dropLast().suffix(4).filter {
-                        $0.role != .system && $0.errorText == nil && !$0.content.isEmpty &&
-                        !($0.role == .user && ($0.content == currentRun.goal || $0.content == revision))
-                    }
-                    return recent.enumerated().map { idx, m in
-                        let budget = (idx == recent.count - 1) ? 3600 : 900
-                        return "\(m.authorName): \(m.content.prefix(budget))"
-                    }.joined(separator: "\n\n")
-                }
+                // Share only public replies from this execution, never unrelated room history.
+                let priorMsgs = discussion ? "" : (self.messagesByThread[threadID] ?? []).suffix(8).filter {
+                    $0.role == .assistant && $0.errorText == nil && !$0.content.isEmpty && $0.timestamp >= currentRun.createdAt
+                }.suffix(2).map { "\($0.authorName): \($0.content.prefix(1800))" }.joined(separator: "\n")
 
                 let relayPrompt = RelayLifecycle.buildRelayPromptHarness(
                     run: currentRun,
@@ -3599,7 +3504,7 @@ extension AppStore {
     }
 
     private func mobileBusy(_ id: String) -> Bool {
-        streams[id] != nil || preparingTurns.contains(id) || planning.contains(id)
+        streams[id] != nil || preparingTurns.contains(id)
             || activeRelayByThread[id]?.status == .running || activeRelayByThread[id]?.status == .waitingUser
     }
 
@@ -3700,12 +3605,12 @@ extension AppStore {
         await pushPhone()
     }
 
-    private func pushPhone(error: Bool = false, detail: String = "", browse: Bool = false) async {
+    private func pushPhone(error: Bool = false, detail: String = "", browse: Bool = false, skipUnchanged: Bool = false) async {
         guard phone.connected else { return }
         let catalog = browse ? phoneProjects : nil
         guard let id = mobileThread, let thread = threads.first(where: { $0.id == id }) else {
             await phone.publish(MobilePacket(action: "state", threadID: mobileThread, projects: catalog,
-                                             title: L10n.pick("选择会话", "Choose a chat"), error: error))
+                                             title: L10n.pick("选择会话", "Choose a chat"), error: error), skipUnchanged: skipUnchanged)
             return
         }
         let lines = (messagesByThread[id] ?? []).suffix(32).compactMap { message -> MobileLine? in
@@ -3718,16 +3623,23 @@ extension AppStore {
         let panels = mobilePanels(id).map { PhonePanel(id: $0.id, title: $0.title) }
         await phone.publish(MobilePacket(action: "state", threadID: id, projects: catalog, title: thread.title, agents: phoneAgents(id).map(\.displayName),
                                          lines: lines, panels: panels, detail: detail, busy: mobileBusy(id),
-                                         canStop: phoneStreams[id] != nil && streams[id]?.id == phoneStreams[id], error: error))
+                                         canStop: phoneStreams[id] != nil && streams[id]?.id == phoneStreams[id], error: error), skipUnchanged: skipUnchanged)
     }
 
     private func schedulePhoneUpdate(_ id: String) {
-        guard id == mobileThread, phone.connected, phoneUpdate == nil else { return }
+        guard id == mobileThread, phone.connected else { return }
+        phoneDirty = true
+        guard phoneUpdate == nil else { return }
         phoneUpdate = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(180))
-            self?.phoneUpdate = nil
-            guard self?.phone.processingRequest == false else { return }
-            await self?.pushPhone()
+            // Keep below the relay's per-room frame budget. Coalesce while the socket is busy.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self else { return }
+            if !self.phone.processingRequest {
+                self.phoneDirty = false
+                await self.pushPhone(skipUnchanged: true)
+            }
+            self.phoneUpdate = nil
+            if self.phoneDirty, let current = self.mobileThread { self.schedulePhoneUpdate(current) }
         }
     }
 }

@@ -5,6 +5,35 @@ import UniformTypeIdentifiers
 import RitaProtocol
 import RitaRuntime
 
+// Only the two overlays observe hover changes, never the transcript or the editor.
+@MainActor @Observable
+private final class DropFeedback {
+    var targeted = false
+}
+
+private struct DropDimmer: View {
+    let feedback: DropFeedback
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        Color(nsColor: .textBackgroundColor)
+            .opacity(feedback.targeted && !reduceTransparency ? 0.38 : 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct DropOutline: View {
+    let feedback: DropFeedback
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous)
+            .strokeBorder(feedback.targeted ? Color.accentColor.opacity(0.65) : .clear, lineWidth: 1.5)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 /// Codex Desktop-inspired native macOS 26/27 conversation canvas:
 /// - Pure adaptive canvas (`textBackgroundColor`) with soft translucent scroll edges.
 /// - 800pt centered editorial reading column (zero structural card soup).
@@ -21,8 +50,7 @@ struct ConversationView: View {
     @State private var decisionReply = ""
     @State private var savingMembers = false
     @State private var isLoadingOlderMessages = false
-    @State private var isDropTargeted = false
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var dropFeedback = DropFeedback()
     @State private var visibleMessageLimit = 30
     @State private var hasAnchoredBottom = false
 
@@ -81,6 +109,7 @@ struct ConversationView: View {
     }
 
     var body: some View {
+        @Bindable var feedback = dropFeedback
         ZStack(alignment: .bottom) {
             Color(nsColor: .textBackgroundColor)
                 .ignoresSafeArea()
@@ -129,10 +158,7 @@ struct ConversationView: View {
                                     phase: store.replyPhases[message.id],
                                     onQuote: { store.quotedMessage = message },
                                     onQuoteFile: { path in store.attachFile(path: path) },
-                                    onHandoff: { target in store.handoffMessage(message, to: target) },
-                                    onReviewDiff: { target in store.handoffDiffReview(message: message, to: target) },
-                                    onRollback: { store.rollbackTurn(message: message) },
-                                    onOpenInspector: { tab in store.openInspector(tab: tab) }
+                                    onHandoff: { target in store.handoffMessage(message, to: target) }
                                 )
                                 .equatable()
                                 .background(store.searchTargetID == message.id ? Color.yellow.opacity(0.15) : Color.clear)
@@ -194,26 +220,11 @@ struct ConversationView: View {
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
-            .blur(radius: isDropTargeted && !reduceTransparency ? 3 : 0)
-            .opacity(isDropTargeted ? 0.64 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isDropTargeted)
+            .overlay { DropDimmer(feedback: dropFeedback) }
 
             VStack(spacing: 10) {
                 if let threadID = groupThreadID, !store.isStreaming, activityRelay == nil {
                     WorkflowDraft(store: store, threadID: threadID).id(threadID)
-                }
-
-                if let id = store.selectedThreadID, store.planning.contains(id) {
-                    ProgressView().controlSize(.small).accessibilityLabel(L10n.pick("正在分工", "Assigning"))
-                }
-                if let id = store.selectedThreadID, let reason = store.plannerWarnings[id] {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.circle").foregroundStyle(RitaPalette.statusWarning)
-                        Text(L10n.pick("\(reason)，已切换到内置调度", "\(reason). Using local routing."))
-                        RitaIconButton("xmark", help: L10n.pick("关闭提示", "Dismiss")) { store.plannerWarnings[id] = nil }
-                    }
-                    .font(.callout).padding(.horizontal, 10).padding(.vertical, 4)
-                    .ritaGlass(in: Capsule(), interactive: false)
                 }
 
                 if let err = store.currentThreadError, !err.isEmpty {
@@ -259,15 +270,9 @@ struct ConversationView: View {
             }
         }
         .environment(store)
-        .overlay {
-            if pendingQuestion == nil {
-                Color.clear.contentShape(Rectangle())
-                    .onDrop(of: groupThreadID == nil ? [.fileURL] : [.fileURL, .json],
-                            isTargeted: $isDropTargeted, perform: receiveDrop)
-                    .onDisappear { isDropTargeted = false }
-                    .allowsHitTesting(false)
-            }
-        }
+        .onDrop(of: pendingQuestion != nil ? [] : (groupThreadID == nil ? [UTType.fileURL] : [.fileURL, .json]),
+                isTargeted: $feedback.targeted, perform: receiveDrop)
+        .onDisappear { dropFeedback.targeted = false }
         .toolbar {
             if let threadID = store.selectedThreadID {
                 ToolbarItem(placement: .primaryAction) {
@@ -436,7 +441,7 @@ struct ConversationView: View {
             return query.isEmpty || bot.name.lowercased().contains(query) || (bot.engineID?.rawValue.contains(query) ?? false)
         }
         if showAllOption || !matches.isEmpty {
-            let onlineCount = store.engines.filter { $0.status == .ready }.count
+            let onlineCount = groupThreadID.map { store.orderedOnlineEngines(in: $0).count } ?? 0
             let menu = RitaMenuList(width: 232) {
                 if showAllOption {
                     RitaMenuRow(
@@ -562,6 +567,7 @@ struct ConversationView: View {
     }
 
     private func receiveDrop(_ providers: [NSItemProvider]) -> Bool {
+        dropFeedback.targeted = false
         guard pendingQuestion == nil else { return false }
         if handleFileDrop(providers) { return true }
         guard let id = groupThreadID, !providers.isEmpty else { return false }
@@ -569,13 +575,7 @@ struct ConversationView: View {
         Task { @MainActor in
             let keys = await Self.droppedAgents(providers)
             guard groupThreadID == id, pendingQuestion == nil, store.speakerStreamID == stream else { return }
-            for key in keys {
-                if store.chooseSpeaker(key, in: id) {
-                    composerFocused = true
-                } else {
-                    store.lastErrorMessage = L10n.pick("请选择可接手的在线群成员", "Choose an available group member")
-                }
-            }
+            if await store.dropSpeakers(keys, in: id) { composerFocused = true }
         }
         return true
     }
@@ -586,10 +586,7 @@ struct ConversationView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .ritaGlass(in: RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous), interactive: false, elevated: true)
-            .overlay(
-                RoundedRectangle(cornerRadius: RitaTokens.Radius.dock, style: .continuous)
-                    .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.65) : .clear, lineWidth: 1.5)
-            )
+            .overlay { DropOutline(feedback: dropFeedback) }
         }
     }
 
@@ -651,9 +648,33 @@ struct ConversationView: View {
                     AttachmentStrip(items: store.pendingAttachments, quote: { store.attachFile(path: $0) },
                                     remove: { store.removePendingAttachment(id: $0) })
                 }
+                let recipients = store.recipients
+                if !recipients.isEmpty {
+                    let chips = HStack(spacing: 6) {
+                            ForEach(recipients) { bot in
+                                HStack(spacing: 5) {
+                                    EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+                                    Text(bot.name).font(.callout.weight(.medium)).lineLimit(1)
+                                    Button {
+                                        store.removeRecipient(bot.id)
+                                        composerFocused = true
+                                    } label: {
+                                        Image(systemName: "xmark").font(.caption2.weight(.medium))
+                                            .foregroundStyle(.secondary).frame(width: 18, height: 20)
+                                    }.buttonStyle(.plain)
+                                    .accessibilityLabel(L10n.pick("移除 \(bot.name)", "Remove \(bot.name)"))
+                                }.padding(.leading, 7).padding(.trailing, 3).padding(.vertical, 3)
+                                    .background(.quaternary, in: Capsule())
+                            }
+                        }
+                    ViewThatFits(in: .horizontal) {
+                        chips.fixedSize()
+                        ScrollView(.horizontal) { chips }.scrollIndicators(.hidden)
+                    }.frame(height: 30)
+                }
                 HStack(alignment: .bottom, spacing: 10) {
                     MentionComposerTextView(
-                        text: $store.composerText,
+                        text: $store.composerBody,
                         placeholder: L10n.t("composer.placeholder"),
                         scale: scale,
                         onPaste: { store.pasteAttachments($0) },
@@ -765,22 +786,11 @@ struct ConversationView: View {
                         Button {
                             showModels = true
                         } label: {
-                            let selectedModel = groupThreadID == nil ? target.flatMap { store.model(threadID: thread.id, botID: $0.id) } : nil
-                            HStack(spacing: 4) {
-                                if let selectedModel {
-                                    Text(selectedModel)
-                                        .lineLimit(1)
-                                } else {
-                                    Image(systemName: "cpu")
-                                        .font(.caption)
-                                }
-                                Image(systemName: "chevron.down").font(.caption2)
-                            }
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .frame(minWidth: 38, minHeight: 28)
-                            .contentShape(Rectangle())
+                            Image(systemName: "chevron.up")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 26, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .ritaGlassCapsule(interactive: true)
@@ -1436,9 +1446,6 @@ private struct MessageRowView: View, Equatable {
     let onQuote: () -> Void
     let onQuoteFile: (String) -> Void
     let onHandoff: (EngineID) -> Void
-    let onReviewDiff: (EngineID) -> Void
-    let onRollback: () -> Void
-    let onOpenInspector: (InspectorTab) -> Void
 
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.message == rhs.message
@@ -1497,17 +1504,6 @@ private struct MessageRowView: View, Equatable {
             }
         }
         .disabled(message.quoteText == nil)
-        if message.diffInfo != nil {
-            Divider()
-            Button(L10n.pick("在右侧查看 Diff", "Show Diff in Inspector"), systemImage: "sidebar.right") {
-                onOpenInspector(.diff)
-            }
-            Menu(L10n.pick("审阅改动", "Review Changes")) {
-                ForEach(EngineID.allCases) { engine in
-                    Button(engine.displayName) { onReviewDiff(engine) }
-                }
-            }
-        }
     }
 
     private var userBubbleRow: some View {
@@ -1610,65 +1606,6 @@ private struct MessageRowView: View, Equatable {
                 )
             }
 
-            // Antigravity-style inline turn diff pill + one-click checkpoint rollback
-            if let diff = message.diffInfo {
-                HStack(spacing: 10) {
-                    Text(L10n.pick("\(diff.filesChanged) 个文件变更", "Files changed: \(diff.filesChanged)"))
-                        .font(.caption.weight(.medium).monospacedDigit())
-                        .foregroundStyle(.primary)
-
-                    if diff.insertions > 0 {
-                        Text("+\(diff.insertions)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(RitaPalette.statusReady)
-                    }
-
-                    if diff.deletions > 0 {
-                        Text("-\(diff.deletions)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(RitaPalette.statusError)
-                    }
-
-                    Spacer()
-
-                    if diff.rolledBack {
-                        Text(L10n.pick("已撤回", "Undone"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        if diff.checkpointRef != nil {
-                            Button {
-                                onRollback()
-                            } label: {
-                                Label(L10n.t("composer.undo"), systemImage: "arrow.uturn.backward")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .help(L10n.pick("一键恢复到本轮修改之前", "Restore workspace to before this turn"))
-                        }
-
-                        Button {
-                            onOpenInspector(.diff)
-                        } label: {
-                            Label(L10n.t("composer.review_diff"), systemImage: "doc.text.magnifyingglass")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
-                )
-            }
         }
     }
 
@@ -1687,7 +1624,7 @@ private struct MessageRowView: View, Equatable {
 /// Highlights recognized `@mention` tokens in both the live composer and user message bubbles.
 private enum MentionHighlighter {
     static let regex = try? NSRegularExpression(
-        pattern: #"(?<![\w.+-])(?:@所有人|@全体|@全部|@(?:All|Claude\s+Code|DeepSeek\s+Harness|Claude|Codex|DSH|Antigravity|Agy|WorkBuddy|DeepSeek|Opus|Sonnet|Haiku|GPT-5(?:\.4)?)\b)"#,
+        pattern: #"(?<![A-Za-z0-9_.+@-])(?:@所有人|@全体|@全部|@(?:All|Claude\s+Code|DeepSeek\s+Harness|Claude|Codex|DSH|Antigravity|Agy|WorkBuddy|DeepSeek|Opus|Sonnet|Haiku|GPT-5(?:\.4)?)\b)"#,
         options: [.caseInsensitive]
     )
 
@@ -1828,11 +1765,9 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
             context.coordinator.updateHeight(for: textView)
         }
         if !textView.hasMarkedText(), textView.string != text {
-            let selected = textView.selectedRange()
             textView.string = text
             context.coordinator.applyHighlighting(to: textView)
-            let clamped = min(selected.location, (text as NSString).length)
-            textView.setSelectedRange(NSRange(location: clamped, length: 0))
+            textView.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
             context.coordinator.updateHeight(for: textView)
         }
     }
@@ -1852,7 +1787,7 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
             if parent.text != textView.string {
                 parent.text = textView.string
             }
-            applyHighlighting(to: textView)
+            if textView.string.contains("@") || hadMention { applyHighlighting(to: textView) }
             updateHeight(for: textView)
         }
 
@@ -1872,9 +1807,12 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
             return false
         }
 
+        private var hadMention = false
+
         func applyHighlighting(to textView: NSTextView) {
             guard !textView.hasMarkedText(), let storage = textView.textStorage else { return }
             let raw = textView.string
+            hadMention = raw.contains("@")
             let fullRange = NSRange(location: 0, length: (raw as NSString).length)
             let baseFont = NSFont.systemFont(ofSize: NSFont.systemFontSize * parent.scale)
             let mentionFont = NSFont.systemFont(ofSize: NSFont.systemFontSize * parent.scale, weight: .semibold)

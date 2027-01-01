@@ -9,10 +9,9 @@ struct RitaMobile: App {
     var body: some Scene {
         WindowGroup {
             Chat(link: link)
-                .task { link.restore() }
-                .onChange(of: phase) { _, value in
-                    if value == .active { link.restore() }
-                    if value == .background { link.suspend() }
+                .task(id: phase) {
+                    if phase == .active { await link.restoreFromDisk() }
+                    if phase == .background { link.suspend() }
                 }
         }
     }
@@ -200,17 +199,7 @@ struct Chat: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
                 ForEach(lines) { line in
-                    if line.mine {
-                        Text(line.text).textSelection(.enabled).padding(13)
-                            .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 20))
-                            .padding(.leading, 44).frame(maxWidth: .infinity, alignment: .trailing)
-                    } else {
-                        VStack(alignment:.leading, spacing:7) {
-                            Text(line.author).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                            Text((try? AttributedString(markdown: line.text, options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))) ?? AttributedString(line.text))
-                                .lineSpacing(4).textSelection(.enabled)
-                        }
-                    }
+                    TranscriptLine(line: line).equatable()
                 }
                 if link.state?.busy == true { ProgressView().controlSize(.small) }
             }.padding(18)
@@ -290,6 +279,24 @@ struct ConnectStyle: ViewModifier {
             content.buttonStyle(.glassProminent)
         } else {
             content.buttonStyle(.borderedProminent)
+        }
+    }
+}
+
+
+private struct TranscriptLine: View, Equatable {
+    let line: MobileLine
+    var body: some View {
+        if line.mine {
+            Text(line.text).textSelection(.enabled).padding(13)
+                .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 20))
+                .padding(.leading, 44).frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+            VStack(alignment:.leading, spacing:7) {
+                Text(line.author).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                Text((try? AttributedString(markdown: line.text, options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))) ?? AttributedString(line.text))
+                    .lineSpacing(4).textSelection(.enabled)
+            }
         }
     }
 }

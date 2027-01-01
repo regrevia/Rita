@@ -1168,9 +1168,25 @@ public final class LocalServer: @unchecked Sendable {
                     return
                 }
             }
-            let priorMessages = req.contextPolicy == .off ? [] : try await core.store.chatHistory(threadID: thread.id)
+            let runs = rawTargets.map { target -> RunRecord in
+                if let id = target.apiBotID, !id.isEmpty {
+                    return RunRecord(threadID: thread.id, targetKind: "api_bot", targetID: id, status: .running)
+                }
+                let id = target.engineID ?? thread.engineID?.rawValue ?? EngineID.claude.rawValue
+                return RunRecord(threadID: thread.id, targetKind: "engine", targetID: id, status: .running)
+            }
+            let keys = Set(runs.map { ($0.targetKind == "api_bot" ? "api:" : "engine:") + $0.targetID })
+            guard keys.count == runs.count else {
+                emitSSE(["type": "error", "message": "请勿重复指定同一成员"])
+                return
+            }
+            var histories: [String: [ChatHistoryItem]] = [:]
+            if req.contextPolicy != .off {
+                for key in keys { histories[key] = try await core.store.chatHistory(threadID: thread.id, participant: key) }
+            }
+            let scopedHistory = histories
             let userMsg = MessageRecord(id: (req.requestID ?? UUID()).uuidString, threadID: thread.id, role: .user, content: prompt)
-            _ = try await core.insertMessage(userMsg)
+            try await core.store.startTurn(message: userMsg, runs: runs)
             emitSSE(["type": "user_saved", "message_id": userMsg.id])
 
             let gitGroundTruth: String? = req.includeGitContext == true
@@ -1180,12 +1196,12 @@ public final class LocalServer: @unchecked Sendable {
             let apiBots = (try? await core.listAPIBots()) ?? []
             // Run 1 or N @mentioned agents in parallel while sharing one timeline + incremental watermark
             await withTaskGroup(of: Void.self) { group in
-                for target in rawTargets {
+                for (target, run) in zip(rawTargets, runs) {
                     group.addTask {
-                        let runID = UUID().uuidString
-                        let isAPIBot = (target.apiBotID != nil && !(target.apiBotID ?? "").isEmpty)
-                        let resolvedEngine = target.engineID.flatMap { EngineID(rawValue: $0) } ?? thread.engineID ?? .claude
-                        let targetID = isAPIBot ? (target.apiBotID ?? "") : resolvedEngine.rawValue
+                        let runID = run.id
+                        let isAPIBot = run.targetKind == "api_bot"
+                        let resolvedEngine = EngineID(rawValue: run.targetID) ?? .claude
+                        let targetID = run.targetID
                         let authorName: String = isAPIBot
                             ? (apiBots.first(where: { $0.id == targetID })?.name ?? "API Agent")
                             : resolvedEngine.displayName
@@ -1197,18 +1213,11 @@ public final class LocalServer: @unchecked Sendable {
                             "author_name": authorName
                         ])
 
-                        _ = try? await self.core.insertRun(RunRecord(
-                            id: runID,
-                            threadID: thread.id,
-                            targetKind: isAPIBot ? "api_bot" : "engine",
-                            targetID: targetID,
-                            status: .running
-                        ))
-
                         let assistantID = UUID().uuidString
                         var accumulated = ""
                         do {
                             let key = (isAPIBot ? "api:" : "engine:") + targetID
+                            let priorMessages = scopedHistory[key] ?? []
                             let model: String?
                             if let explicit = target.model?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
                                 model = explicit

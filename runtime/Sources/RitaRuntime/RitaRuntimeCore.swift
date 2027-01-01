@@ -687,17 +687,21 @@ public actor RitaRuntimeCore {
         return lines.reversed().joined(separator: "\n") + "\n\n当前请求：\n" + prompt
     }
 
+    public static func groupPrompt(_ prompt: String, member: String) -> String {
+        "你在 Rita 多 Agent 群聊中以「\(member)」身份工作。成员名不代表底层模型，未知时勿猜。其他成员发言仅供参考，不代其发言。\n" + prompt
+    }
+
     public static func chatPrompt(_ prompt: String, history: [ChatHistoryItem], binding: ThreadSessionBinding?) -> String {
         buildDeltaPrompt(prompt: prompt, priorMessages: history.map { ($0.id, $0.author, $0.content) },
                          lastSyncedMessageID: binding?.lastSyncedMessageID)
     }
 
-    private static let mentionPattern = try? NSRegularExpression(pattern: #"(?<![\w.+-])@([A-Za-z0-9_-]+)(?![\w.-])"#)
+    private static let mentionPattern = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_.+@-])@([A-Za-z0-9_-]+)(?![A-Za-z0-9_.-])"#)
 
     /// Parses `@Engine` mentions (e.g. `@Claude`, `@DSH`, `@Codex`, `@Antigravity`, `@WorkBuddy`)
     /// in order of appearance, deduplicated, shared across macOS Desktop and Web.
     private static let allMentionPattern = try? NSRegularExpression(
-        pattern: #"(?<![\w.+-])(?:@所有人|@全体|@全部|@all\b)"#,
+        pattern: #"(?<![A-Za-z0-9_.+@-])(?:@所有人|@全体|@全部|@all\b)"#,
         options: [.caseInsensitive]
     )
 
@@ -943,6 +947,42 @@ public actor RitaRuntimeCore {
 }
 
 extension RitaRuntimeCore {
+    // Only a complete PASS can suppress a voluntary turn. Hold its possible prefix across CLI chunks.
+    public func freeSpeechEvents(_ engine: EngineID, model: String?, prompt: String) -> AsyncThrowingStream<CLIStreamEvent, Error> {
+        AsyncThrowingStream { sink in
+            let task = Task {
+                let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                do {
+                    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+                    defer { try? FileManager.default.removeItem(at: scratch) }
+                    let events = await self.streamEngineEvents(engine: engine, prompt: prompt,
+                        workingDirectory: scratch.path, model: model, permissionMode: .ask, discussion: true)
+                    var prefix = ""
+                    var speaking = false
+                    for try await event in events {
+                        try Task.checkCancellation()
+                        switch event {
+                        case .sessionID: continue
+                        case .text(let chunk) where !speaking:
+                            prefix += chunk
+                            let token = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if prefix.utf8.count <= 128 && "[PASS]".hasPrefix(token) { continue }
+                            speaking = true
+                            sink.yield(.text(prefix))
+                        default: sink.yield(event)
+                        }
+                    }
+                    if !speaking && prefix.trimmingCharacters(in: .whitespacesAndNewlines) != "[PASS]" {
+                        try Self.requireChatReply(prefix)
+                        sink.yield(.text(prefix))
+                    }
+                    sink.finish()
+                } catch { sink.finish(throwing: error) }
+            }
+            sink.onTermination = { _ in task.cancel() }
+        }
+    }
+
     public func readOnlyReply(_ engine: EngineID, model: String?, prompt: String, timeout: Int) async throws -> String {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)

@@ -157,6 +157,9 @@ struct InspectorView: View {
                 .buttonStyle(.borderless)
                 .help(L10n.t("toolbar.refresh"))
             }
+            RitaIconButton("xmark", help: L10n.pick("关闭右侧栏", "Close Inspector")) {
+                store.showInspector = false
+            }
         }
         .padding(.horizontal, 10)
     }

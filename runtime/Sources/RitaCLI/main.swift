@@ -213,12 +213,10 @@ struct RitaCLIMain {
         if draft != nil { _ = await core.discoverPlugins(projectRoot: workdir) }
         let existingBinding = draft == nil ? try await core.getSessionBinding(threadID: thread.id, participantKey: participantKey)?
             .matching(model: model, directory: workdir) : nil
-        let history = draft == nil ? try await core.store.chatHistory(threadID: thread.id) : []
+        let history = draft == nil ? try await core.store.chatHistory(threadID: thread.id, participant: participantKey) : []
         let userMsg = MessageRecord(threadID: thread.id, role: .user, content: prompt)
-        _ = try await core.insertMessage(userMsg)
-
         let runID = UUID().uuidString
-        _ = try await core.insertRun(RunRecord(
+        try await core.store.startTurn(message: userMsg, run: RunRecord(
             id: runID,
             threadID: thread.id,
             targetKind: "engine",

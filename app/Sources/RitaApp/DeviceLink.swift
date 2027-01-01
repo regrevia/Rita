@@ -37,6 +37,31 @@ struct MobilePacket: Codable, Equatable {
     var prompt = ""
     var engine = ""
     var error = false
+    var tailUpdates: Bool?
+    var baseRevision: Int?
+
+    // Each update carries the current final line, including corrections and clipped previews.
+    func compacted(after base: MobilePacket?) -> Self {
+        guard let base, let revision = base.revision, threadID == base.threadID,
+              ticket == base.ticket, !lines.isEmpty, lines.count == base.lines.count,
+              lines.last?.id == base.lines.last?.id, lines.dropLast().elementsEqual(base.lines.dropLast()) else { return self }
+        var update = self
+        update.baseRevision = revision
+        update.lines = Array(lines.suffix(1))
+        return update
+    }
+
+    func expanded(after base: MobilePacket?) throws -> Self {
+        guard let baseRevision else { return self }
+        guard let base, base.revision == baseRevision, base.threadID == threadID,
+              base.ticket == ticket, lines.count == 1, base.lines.last?.id == lines.first?.id else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        var result = self
+        result.lines = base.lines.dropLast() + lines
+        result.baseRevision = nil
+        return result
+    }
 }
 
 // Only ciphertext and a random routing identifier leave the two devices.
@@ -106,19 +131,31 @@ final class DeviceLink {
     private var challenge = ""
     private var revision = 0
     private var pendingKey: Pairing?
-    private var sentTicket: String?
+    private var responseDeadline: Task<Void, Never>?
+    private var sentTicket: String? {
+        didSet {
+            responseDeadline?.cancel()
+            guard let sentTicket else { responseDeadline = nil; return }
+            // Reconnect for fresh state only. Never replay a possibly executed command.
+            responseDeadline = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                guard let self, self.sentTicket == sentTicket else { return }
+                self.socket?.cancel(with: .goingAway, reason: nil)
+            }
+        }
+    }
     private var responding = false
 
     func restoreFromDisk() async {
         guard key == nil else { restore(); return }
         let saved = await Task.detached(priority: .utility) { Pairing.load() }.value
-        guard key == nil, let saved else { return }
+        guard !Task.isCancelled, key == nil, let saved else { return }
         key = saved
         restore()
     }
 
     func restore() {
-        if key == nil { key = Pairing.load() }
+        guard key != nil else { return }
         paired = key != nil && !pairing
         if key != nil && reader == nil { connect() }
     }
@@ -189,6 +226,8 @@ final class DeviceLink {
         ticket = ""
         challenge = ""
         revision = 0
+        lastSnapshot = nil
+        supportsTail = false
         pendingKey = nil
         sentTicket = nil
         responding = false
@@ -218,7 +257,11 @@ final class DeviceLink {
                             challenge = UUID().uuidString
                             try await send(MobilePacket(action: pairing ? "invite" : "hello", ticket: challenge))
                         case .data(let bytes):
-                            let packet = try key.open(bytes, from: side == "mac" ? "phone" : "mac")
+                            let source = side == "mac" ? "phone" : "mac"
+                            let packet = try await Task.detached(priority: .userInitiated) {
+                                try key.open(bytes, from: source)
+                            }.value
+                            guard socket === ws else { return }
                             if pairing {
                                 if side == "phone", packet.action == "invite" {
                                     let permanent = Pairing()
@@ -247,11 +290,11 @@ final class DeviceLink {
                             if side == "phone" {
                                 if packet.action == "hello" {
                                     challenge = UUID().uuidString
-                                    try await send(MobilePacket(action: "sync", ticket: packet.ticket, prompt: challenge))
+                                    try await send(MobilePacket(action: "sync", ticket: packet.ticket, prompt: challenge, tailUpdates: true))
                                 } else if packet.action == "state", !challenge.isEmpty, packet.prompt == challenge, let next = packet.revision, next > revision {
                                     revision = next
                                     connected = true
-                                    state = packet
+                                    state = try packet.expanded(after: state)
                                     if packet.ticket != sentTicket {
                                         sentTicket = nil
                                         available = true
@@ -259,6 +302,7 @@ final class DeviceLink {
                                     problem = packet.error
                                 }
                             } else if packet.action == "sync", packet.ticket == challenge, !connected, !challenge.isEmpty {
+                                supportsTail = packet.tailUpdates == true
                                 challenge = packet.prompt
                                 connected = true
                                 await handler?(packet)
@@ -287,21 +331,33 @@ final class DeviceLink {
 
     private func send(_ packet: MobilePacket) async throws {
         guard let socket, let key else { throw URLError(.notConnectedToInternet) }
-        try await socket.send(.data(key.seal(packet, from: side)))
+        let source = side
+        let bytes = try await Task.detached(priority: .userInitiated) {
+            try key.seal(packet, from: source)
+        }.value
+        guard socket === self.socket else { throw CancellationError() }
+        try await socket.send(.data(bytes))
     }
 
     var processingRequest: Bool { responding }
 
-    func publish(_ snapshot: MobilePacket) async {
+    private var supportsTail = false
+    private var lastSnapshot: MobilePacket?
+
+    func publish(_ snapshot: MobilePacket, skipUnchanged: Bool = false) async {
         guard connected, side == "mac" else { return }
         var packet = snapshot
-        revision += 1
-        packet.revision = revision
-        packet.prompt = challenge
         if ticket.isEmpty { ticket = UUID().uuidString }
         packet.ticket = ticket
+        packet.prompt = challenge
+        packet.revision = revision
+        if skipUnchanged, packet == lastSnapshot { return }
+        revision += 1
+        packet.revision = revision
+        let outbound = supportsTail && skipUnchanged ? packet.compacted(after: lastSnapshot) : packet
+        lastSnapshot = packet
         let current = socket
-        do { try await send(packet) } catch { current?.cancel() }
+        do { try await send(outbound) } catch { current?.cancel() }
     }
 
     func request(_ action: String, engine: String = "", text: String = "") async {

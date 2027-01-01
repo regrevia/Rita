@@ -30,9 +30,14 @@ public enum RelayLifecycle {
     ]
 
     /// Words that indicate a live multi-turn round-table discussion between agents.
+    public static func requestsOpenFloor(_ text: String) -> Bool {
+        text.range(of: #"^\s*(?:请|让|请让)?(?:你们)?(?:@?(?:所有人|全体|全员|各位|大家|all))?[，,、\s]*(?:都|来|一起)?(?:自由发言|(?:轮流|依次|逐个|挨个|每人)(?:来|都)?(?:发个?言|说|回答|介绍|讲)|open floor\b)"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     public static func explicitlyRequestsDiscussion(_ text: String) -> Bool {
         let request = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !request.contains("先确认"), !request.contains("confirm first") else { return false }
+        if requestsOpenFloor(request) { return true }
         return request.range(of: #"^(?:请)?(?:大家|你们|各位|全员)?(?:一起)?(?:讨论|圆桌|自由发言|头脑风暴|辩论)|^(?:please )?(?:discuss|brainstorm|open floor|roundtable)\b"#,
                              options: .regularExpression) != nil
     }
@@ -68,7 +73,7 @@ public enum RelayLifecycle {
         let lowered = trimmed.lowercased()
 
         // R1: Reject parallel comparison prompts so "@Claude @Codex 比较一下" stays parallel!
-        let openFloor = allowImplicitDiscussion && (lowered.contains("自由发言") || lowered.contains("open floor"))
+        let openFloor = allowImplicitDiscussion && (requestsOpenFloor(trimmed) || lowered.contains("自由发言") || lowered.contains("open floor"))
         let sequential = requiresSequence(lowered)
         if !openFloor && !sequential && comparisonExclusionKeywords.contains(where: lowered.contains) { return nil }
 
@@ -96,7 +101,7 @@ public enum RelayLifecycle {
         ]
 
         let mentionsAll = ["@所有人", "@全体", "@全部"].contains(where: { lowered.contains($0) })
-            || lowered.range(of: #"(?<![\w.+-])@all\b"#, options: .regularExpression) != nil
+            || lowered.range(of: #"(?<![A-Za-z0-9_.+@-])@all\b"#, options: .regularExpression) != nil
 
         var matched: [(engine: EngineID, range: Range<String.Index>, modelHint: String?)] = []
         if mentionsAll {
@@ -445,14 +450,14 @@ public enum RelayLifecycle {
         deltaContext: String,
         gitDiffStat: String?
     ) -> String {
-        let language = "沿用用户语言，直接给结论，勿播报计划。"
+        let language = "Rita 群聊成员 \(participant.displayName)。沿用用户语言。"
         if let flow = RoundWorkflow(run.participants) {
             let phase = run.currentRound <= flow.discussions
                 ? "只读讨论，回应上轮观点，给出可执行建议。"
                 : "按讨论结论推进实现，核验已有工作，勿重复修改。"
             let revision = run.participants.first?.revisions?.last ?? ""
             return """
-            \(language)你是\(participant.displayName)，\(flow.label(at: run.currentRound))。\(phase)
+            \(language)\(flow.label(at: run.currentRound))。\(phase)
             目标：\(run.goal)
             \(run.lastHandoffReason?.hasPrefix("此前提问") == true ? run.lastHandoffReason ?? "" : "")\(revision.isEmpty ? "" : " 用户答复：" + revision)
             上下文：\(deltaContext.suffix(4000))
@@ -471,18 +476,18 @@ public enum RelayLifecycle {
                 instruction = "提出一项决定和依据，回应已有观点。如有争议可在末行写 [HANDOFF: @成员 问题]。"
             }
             let names = run.participants.compactMap { $0.engineID?.rawValue }.joined(separator: "、")
-            return "\(language)成员：\(names)\n议题：\(run.goal)\n你是\(participant.displayName)。只读讨论，不代他人发言。\(instruction)\n\(run.discussionContext)"
+            return "\(language)成员：\(names)\n议题：\(run.goal)\n只读讨论，不代他人发言。\(instruction)\n\(run.discussionContext)"
         }
 
         var lines = ["目标：\(run.goal)", "职责：\(participant.role)。\(language)"]
         if participant.isReadOnlyReviewer {
             let target = run.participants.last(where: { $0.role == "开发实现" })?.engineID
-            lines.append("只读审阅，通过时末行写 [DONE]。" + (target.map { "需修复写 [HANDOFF: @\($0.rawValue) 问题]。" } ?? ""))
+            lines.append("通过写 [DONE]。" + (target.map { "需修复写 [HANDOFF: @\($0.rawValue) 问题]。" } ?? ""))
         } else if participant.participantKey == run.participants.last?.participantKey {
             lines.append("完成时末行写 [DONE]。")
         }
         if run.permissionMode(for: participant) == .ask {
-            lines.append("只读，在聊天交付正文，勿提权。仅遇阻时末行写 [NEEDS_USER: 模块和动作的是非题，省略路径与命令]。")
+            lines.append("只读，聊天交付正文。遇阻写 [NEEDS_USER: 模块级是非题]。")
         } else {
             lines.append("仅遇阻时末行写 [NEEDS_USER: 模块和动作的是非题，省略路径与命令]，勿要求绕过权限。")
         }

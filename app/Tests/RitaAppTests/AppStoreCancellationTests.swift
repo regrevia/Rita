@@ -6,6 +6,47 @@ import XCTest
 
 @MainActor
 final class AppStoreCancellationTests: XCTestCase {
+    func testMobileStreamingOnlyReplacesTheMatchingLastLine() throws {
+        let lines = (0...31).map { MobileLine(id: String($0), author: "agent", text: String(repeating: "x", count: 5000), mine: false) }
+        let base = MobilePacket(action: "state", revision: 1, threadID: "t", lines: lines)
+        var next = base
+        next.revision = 2
+        next.lines[31] = MobileLine(id: "31", author: "agent", text: "new", mine: false)
+        let tail = next.compacted(after: base)
+        XCTAssertEqual(tail.lines.count, 1)
+        XCTAssertEqual(try tail.expanded(after: base), next)
+        XCTAssertThrowsError(try tail.expanded(after: next))
+        next.threadID = "other"
+        XCTAssertNil(next.compacted(after: base).baseRevision)
+        next.threadID = "t"
+        next.lines.removeFirst()
+        XCTAssertNil(next.compacted(after: base).baseRevision)
+    }
+
+    func testTrailingChineseMentionRoutesToHarnessWithoutOtherAgentsPrompt() async throws {
+        let f = try await makeStore()
+        let store = f.store
+        store.threadParticipants[f.thread.id] = ["claude", "dsh"]
+        store.engines = [EngineID.dsh, .claude].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        let run = RunRecord(threadID: f.thread.id, targetKind: "engine", targetID: "claude", status: .completed)
+        try await f.core.store.startTurn(message: MessageRecord(threadID: f.thread.id, role: .user, content: "PRIVATE_QUESTION"), run: run)
+        _ = try await f.core.insertMessage(MessageRecord(threadID: f.thread.id, role: .assistant, content: "PRIVATE_ANSWER", runID: run.id))
+        try "#!/bin/sh\nprintf '%s' \"$3\" > input\necho ok\n".write(to: f.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        store.activeEngineID = .claude
+        store.composerText = "你是啥模型@DeepSeek Harness"
+        await store.sendMessage()
+        let finished = await waitUntil { !store.isSending && !store.isStreaming }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(store.currentMessages.last?.engineID, .dsh)
+        let prompt = try String(contentsOf: f.root.appendingPathComponent("input"), encoding: .utf8)
+        XCTAssertTrue(prompt.contains("Rita") && prompt.contains("你是啥模型"))
+        XCTAssertFalse(prompt.contains("PRIVATE_"))
+        let history = try await f.core.store.chatHistory(threadID: f.thread.id, participant: "engine:claude")
+        XCTAssertEqual(Set(history.map(\.content)), ["PRIVATE_QUESTION", "PRIVATE_ANSWER"])
+    }
+
     func testMobileSwitchValidatesProjectAndPreservesDesktopSelection() async throws {
         let f = try await makeStore()
         let suite = UUID().uuidString
@@ -53,11 +94,31 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertFalse(link.pairing)
     }
 
+    func testDropInvitesOnlineAgentsAndPreservesDraft() async throws {
+        let fixture = try await makeStore()
+        let store = fixture.store
+        let id = fixture.thread.id
+        store.threadParticipants[id] = ["codex"]
+        store.engines = [EngineID.codex, .claude, .workbuddy].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        store.composerText = "draft"
+        let rejected = await store.dropSpeakers(["engine:claude", "engine:dsh"], in: id)
+        XCTAssertFalse(rejected)
+        XCTAssertEqual(store.roomMembers(for: id), [.codex])
+        XCTAssertEqual(store.composerText, "draft")
+        let accepted = await store.dropSpeakers(["engine:claude", "engine:workbuddy"], in: id)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(Set(store.roomMembers(for: id)), [.codex, .claude, .workbuddy])
+        XCTAssertEqual(store.composerText, "@Claude Code @WorkBuddy draft")
+        XCTAssertNil(store.errorByThread[id])
+    }
+
     func testIdleMentionsContinuePreviousReplyOrKeepDraftWithoutContext() async throws {
         let fixture = try await makeStore()
         let store = fixture.store
         let id = fixture.thread.id
-        store.threadParticipants[id] = ["dsh", "claude"]
+        store.threadParticipants[id] = ["dsh"]
         store.engines = [EngineID.dsh, .claude].map {
             EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
         }
@@ -153,12 +214,12 @@ final class AppStoreCancellationTests: XCTestCase {
         store.composerText += " @cl"
         XCTAssertEqual(store.mentionQuery, "cl")
         store.insertMention(claude)
-        XCTAssertEqual(store.composerText, "给 a@codex.com @Claude Code ")
+        XCTAssertEqual(store.composerText, "@Claude Code 给 a@codex.com ")
         XCTAssertEqual(store.resolveMentionTarget(from: store.composerText).bot, claude)
         XCTAssertNil(store.mentionQuery)
         store.composerText += "@"
         store.insertMention(try XCTUnwrap(store.bots.first { $0.engineID == .dsh }))
-        XCTAssertEqual(store.composerText, "给 a@codex.com @Claude Code @DeepSeek Harness ")
+        XCTAssertEqual(store.composerText, "@Claude Code @DeepSeek Harness 给 a@codex.com ")
         XCTAssertEqual(RitaRuntimeCore.parseMentionedEngines(in: store.composerText), [.claude, .dsh])
         XCTAssertNil(store.resolveMentionTarget(from: "@codex-extra").bot)
     }

@@ -35,22 +35,6 @@ struct APIBotSettingsView: View {
                     Label(L10n.pick("连接 iPhone", "Connect iPhone"), systemImage: "qrcode")
                 }
                 .popover(isPresented: $showingPhone) { PhonePairingView(store: store) }
-                Section(L10n.pick("群聊", "Group Chat")) {
-                    Picker(L10n.pick("Rita 分工", "Rita routing"), selection: $store.plannerRaw) {
-                        Text(L10n.pick("仅内置调度", "Local only")).tag("")
-                        Text("ChatGPT (Codex)").tag(EngineID.codex.rawValue)
-                        ForEach([EngineID.claude, .antigravity, .workbuddy]) { engine in
-                            Text(engine.displayName).tag(engine.rawValue)
-                        }
-                    }
-                    Picker(L10n.pick("优先发言", "First speaker"), selection: $store.preferredCoordinatorRaw) {
-                        Text(L10n.pick("自动（首个就绪 Agent）", "Auto (First Ready Agent)")).tag("")
-                        ForEach(EngineID.allCases) { engine in
-                            Text(engine.displayName).tag(engine.rawValue)
-                        }
-                    }
-                }
-
                 Section(L10n.pick("内置插件", "Built-in Plugins")) {
                     Toggle(L10n.pick("Agent 办公室", "Agent Office"), isOn: $officeEnabled)
                     if officeEnabled { OfficeIntervalPicker() }

@@ -733,6 +733,8 @@ final class PipelineCLITests: XCTestCase {
     }
 
     func testDiscussionReadOnlyAndNoEvidence() throws {
+        let harness = CLIRunner.buildArguments(engine: .dsh, prompt: "hello", workingDirectory: nil, discussion: true)
+        XCTAssertEqual(harness, ["headless", "--permission-mode", "read-only", "--approval-policy", "ask", "--", "hello"])
         for engine in [EngineID.claude, .workbuddy, .codex] {
             let args = CLIRunner.buildArguments(engine: engine, prompt: "hello", workingDirectory: nil, discussion: true)
             XCTAssertFalse(args.contains("acceptEdits"))

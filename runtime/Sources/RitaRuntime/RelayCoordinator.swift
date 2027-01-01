@@ -112,11 +112,10 @@ public actor RelayCoordinator {
             pinnedWorktree = existingWT
         } else if !isolated, createIsolatedWorktree, let repoPath, FileManager.default.fileExists(atPath: "\(repoPath)/.git") {
             let wtID = "relay-\(UUID().uuidString.prefix(8).lowercased())"
-            if let info = try? worktreeManager.createWorktree(repoPath: repoPath, threadID: wtID) {
-                pinnedWorktree = info.path
-                pinnedBranch = info.branch
-                try await store.setThreadWorktreePath(threadID: threadID, worktreePath: info.path)
-            }
+            let info = try worktreeManager.createWorktree(repoPath: repoPath, threadID: wtID)
+            pinnedWorktree = info.path
+            pinnedBranch = info.branch
+            try await store.setThreadWorktreePath(threadID: threadID, worktreePath: info.path)
         }
 
         let initialHash = pinnedWorktree.map { worktreeManager.computeProgressHash(in: $0) }

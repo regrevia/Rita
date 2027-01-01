@@ -10,6 +10,7 @@ final class DiscussionCapacityHardwareTests: XCTestCase {
             (4, 8, false, 3),
             (6, 12, false, 4),
             (8, 16, false, 4),
+            (8, 2, false, 1),
             (4, 8, true, 2),
             (6, 12, true, 2),
             (2, 4, true, 1)

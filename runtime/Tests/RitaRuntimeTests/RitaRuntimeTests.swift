@@ -154,10 +154,10 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(mode.lowercased(), "wal")
 
         let tables = try await store.tableNames()
-        XCTAssertEqual(tables.count, 16)
+        XCTAssertEqual(tables.count, 17)
         XCTAssertEqual(
             Set(tables),
-            Set(["projects", "threads", "messages", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules", "relay_runs", "pipeline_runs"])
+            Set(["projects", "threads", "messages", "message_recipients", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules", "relay_runs", "pipeline_runs"])
         )
 
         let project = try await store.createProject(ProjectRecord(name: "Rita", rootPath: "/tmp/rita-demo"))
@@ -275,6 +275,13 @@ final class RitaRuntimeTests: XCTestCase {
         let events = String(decoding: stream, as: UTF8.self)
         XCTAssertTrue(events.contains(#""type":"error""#))
         XCTAssertFalse(events.contains(#""type":"done""#))
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "thread_id": thread.id, "prompt": "duplicate", "targets": [["engine_id": "claude"], ["engine_id": "claude"]]
+        ])
+        let (rejected, _) = try await URLSession.shared.data(for: req)
+        XCTAssertFalse(String(decoding: rejected, as: UTF8.self).contains("user_saved"))
+        let runs = try await core.listRuns(threadID: thread.id)
+        XCTAssertEqual(runs.count, 1)
         req.httpMethod = "GET"
         req.httpBody = nil
         req.url = URL(string: base + "messages?thread_id=" + thread.id)
@@ -329,7 +336,7 @@ final class RitaRuntimeTests: XCTestCase {
         let health = try RitaJSON.makeDecoder().decode(HealthResponse.self, from: data)
         XCTAssertEqual(health.status, "ok")
         XCTAssertEqual(health.dbJournalMode.lowercased(), "wal")
-        XCTAssertEqual(health.dbTableCount, 16)
+        XCTAssertEqual(health.dbTableCount, 17)
     }
 
     func testCLIAndAPISSEParmers() {
@@ -525,11 +532,14 @@ final class RitaRuntimeTests: XCTestCase {
         let run = RunRecord(threadID: thread.id, targetKind: "engine", targetID: "codex", status: .running)
         try await store.startTurn(message: MessageRecord(threadID: thread.id, role: .user, content: "first"), run: run)
         do {
-            try await store.startTurn(message: MessageRecord(threadID: thread.id, role: .user, content: "second"), run: run)
+            let other = RunRecord(threadID: thread.id, targetKind: "engine", targetID: "claude", status: .running)
+            try await store.startTurn(message: MessageRecord(threadID: thread.id, role: .user, content: "second"), runs: [other, run])
             XCTFail("Duplicate run accepted")
         } catch is SQLiteStoreError {}
         let messages = try await store.listMessages(threadID: thread.id)
         XCTAssertEqual(messages.map(\.content), ["first"])
+        let runs = try await store.listRuns(threadID: thread.id)
+        XCTAssertEqual(runs.map(\.id), [run.id])
     }
 
     func testBindingsAcrossTwoConnectionsAndStaleCleanup() async throws {

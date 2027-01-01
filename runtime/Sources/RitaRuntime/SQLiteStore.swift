@@ -144,6 +144,12 @@ public actor SQLiteStore {
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS message_recipients (
+            message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            participant_key TEXT NOT NULL,
+            PRIMARY KEY (message_id, participant_key)
+        );
+
         CREATE TABLE IF NOT EXISTS attachments (
             id TEXT PRIMARY KEY,
             message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -1031,15 +1037,23 @@ public actor SQLiteStore {
     // MARK: - Messages & Runs
 
     public func startTurn(message: MessageRecord, run: RunRecord) throws {
+        try startTurn(message: message, runs: [run])
+    }
+
+    public func startTurn(message: MessageRecord, runs: [RunRecord]) throws {
+        guard !runs.isEmpty, runs.allSatisfy({ $0.threadID == message.threadID }) else {
+            throw SQLiteStoreError.executeFailed("Invalid turn participants")
+        }
         try withDirectWriteTransaction { _, _ in
-            _ = try insertMessage(message)
-            _ = try insertRun(run)
+            let keys = runs.map { ($0.targetKind == "api_bot" ? "api:" : "engine:") + $0.targetID }
+            _ = try insertMessage(message, recipients: keys)
+            for run in runs { _ = try insertRun(run) }
         }
     }
 
-    public func insertMessage(_ message: MessageRecord) throws -> MessageRecord {
+    public func insertMessage(_ message: MessageRecord, recipients: [String] = []) throws -> MessageRecord {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        let attached = !message.attachmentPaths.isEmpty
+        let attached = !message.attachmentPaths.isEmpty || !recipients.isEmpty
         if attached { try Self.exec(db, sql: "SAVEPOINT message_files") }
         var committed = false
         defer {
@@ -1067,6 +1081,16 @@ public actor SQLiteStore {
             throw SQLiteStoreError.stepFailed(lastError(db))
         }
         if attached {
+            for key in Set(recipients) {
+                var recipient: OpaquePointer?
+                defer { sqlite3_finalize(recipient) }
+                guard sqlite3_prepare_v2(db, "INSERT INTO message_recipients VALUES (?, ?)", -1, &recipient, nil) == SQLITE_OK else {
+                    throw SQLiteStoreError.prepareFailed(lastError(db))
+                }
+                bindText(recipient, 1, message.id)
+                bindText(recipient, 2, key)
+                guard sqlite3_step(recipient) == SQLITE_DONE else { throw SQLiteStoreError.stepFailed(lastError(db)) }
+            }
             let insert = """
             INSERT INTO attachments (id,message_id,file_name,file_path,mime_type,byte_size,created_at)
             VALUES (?,?,?,?,'application/octet-stream',?,?)
@@ -1159,7 +1183,7 @@ public actor SQLiteStore {
     }
 
     // Read a bounded snapshot before inserting the next user message. Never load attachment paths or UI notices.
-    public func chatHistory(threadID: String) throws -> [ChatHistoryItem] {
+    public func chatHistory(threadID: String, participant: String? = nil) throws -> [ChatHistoryItem] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
         SELECT m.id, m.role, r.target_kind, r.target_id,
@@ -1167,6 +1191,9 @@ public actor SQLiteStore {
         FROM messages m LEFT JOIN runs r ON r.id = m.run_id AND r.thread_id = m.thread_id
         WHERE m.thread_id = ? AND m.role IN ('user','assistant') AND m.content != ''
           AND (m.run_id IS NULL OR r.status IN ('completed','cancelled'))
+          AND (?2 IS NULL OR
+              (m.role = 'user' AND EXISTS (SELECT 1 FROM message_recipients mr WHERE mr.message_id = m.id AND mr.participant_key = ?2))
+              OR (m.role = 'assistant' AND CASE r.target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || r.target_id = ?2))
         ORDER BY m.created_at DESC, m.id DESC LIMIT 8
         """
         var stmt: OpaquePointer?
@@ -1175,6 +1202,7 @@ public actor SQLiteStore {
             throw SQLiteStoreError.prepareFailed(lastError(db))
         }
         bindText(stmt, 1, threadID)
+        bindOptionalText(stmt, 2, participant)
         var items: [ChatHistoryItem] = []
         var remaining = 16384
         while remaining > 0 {
@@ -1321,7 +1349,7 @@ public actor SQLiteStore {
 
     // Never infer death from a slow request or EPERM. Older clients had no owner marker.
     @discardableResult
-    func recoverOrphanRuns(now: Date = Date(), gone: (Int32) -> Bool = { kill($0, 0) == -1 && errno == ESRCH }) throws -> Int {
+    func recoverOrphanRuns(now: Date = Date(), gone: @Sendable (Int32) -> Bool = { kill($0, 0) == -1 && errno == ESRCH }) throws -> Int {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         var stmt: OpaquePointer?
         let sql = "SELECT DISTINCT owner_pid FROM runs WHERE status = 'running' AND finished_at IS NULL"
