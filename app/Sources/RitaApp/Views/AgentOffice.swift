@@ -32,7 +32,6 @@ struct OfficeMember: Identifiable, Equatable {
 struct AgentOffice: View {
     let store: AppStore
     @AppStorage("rita.office.interval") private var interval = 5
-    @AppStorage("rita.office.3d") private var threeD = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.ritaScale) private var scale
     @State private var snapshot: [String: Set<String>] = [:]
@@ -131,12 +130,8 @@ struct AgentOffice: View {
             .popover(isPresented: $expanded, arrowEdge: .trailing) {
                 VStack(spacing: 8) {
                     if !reduceMotion {
-                        Picker(Self.name, selection: $threeD) {
-                            Text("2D").tag(false)
-                            Text("3D").tag(true)
-                        }.labelsHidden().pickerStyle(.segmented).frame(width: 116)
-                        OfficeScene(rows: rows, threeD: threeD, jump: jump)
-                            .id(threeD).frame(height: 320)
+                        OfficeScene(rows: rows, jump: jump)
+                            .frame(height: 320)
                     }
                     ScrollView {
                         LazyVStack {
@@ -270,7 +265,6 @@ struct RoomOffice: View {
     let store: AppStore
     let threadID: String
     @AppStorage("rita.builtin.office") private var enabled = true
-    @AppStorage("rita.office.3d") private var threeD = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -284,8 +278,8 @@ struct RoomOffice: View {
                 return OfficeMember(botID: bot.id, name: bot.name, agent: bot.engineID?.rawValue ?? "api",
                     thread: nil, status: running.contains(bot.id) ? "typing" : waiting ? "waiting" : "idle", title: "")
             }
-            OfficeScene(rows: rows, threeD: threeD, jump: { _ in })
-                .id(threeD).frame(height: 184).clipShape(RoundedRectangle(cornerRadius: 10))
+            OfficeScene(rows: rows, jump: { _ in })
+                .frame(height: 184).clipShape(RoundedRectangle(cornerRadius: 10))
                 .accessibilityLabel(AgentOffice.name)
         }
     }
@@ -293,7 +287,6 @@ struct RoomOffice: View {
 
 struct OfficeScene: NSViewRepresentable {
     let rows: [OfficeMember]
-    let threeD: Bool
     let jump: (OfficeMember) -> Void
 
     static var page: URL? {
@@ -309,8 +302,7 @@ struct OfficeScene: NSViewRepresentable {
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = context.coordinator
         if let page = Self.page {
-            let url = threeD ? URL(string: page.absoluteString + "#3d") ?? page : page
-            web.loadFileURL(url, allowingReadAccessTo: page.deletingLastPathComponent())
+            web.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
         }
         return web
     }

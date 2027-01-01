@@ -581,29 +581,27 @@ final class ConversationInteractionTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.makeKeyAndOrderFront(nil)
-        for mode in ["2d", "3d"] {
-            let web = WKWebView()
-            window.contentView = web
-            let url = try XCTUnwrap(URL(string: page.absoluteString + "#" + mode))
-            web.loadFileURL(url, allowingReadAccessTo: page.deletingLastPathComponent())
-            for _ in 0..<100 {
-                try await Task.sleep(for: .milliseconds(50))
-                if !web.isLoading { break }
-            }
-            _ = try await web.evaluateJavaScript("refresh([{key:'sample',name:'Sample',agent:'codex',status:'typing'}])")
-            for _ in 0..<100 {
-                try await Task.sleep(for: .milliseconds(50))
-                if try await web.evaluateJavaScript("office.people.size === 1 && office.cw > 0 && (location.hash !== '#3d' || office.loaded)") as? Bool == true { break }
-            }
-            // Off-screen windows may have requestAnimationFrame suspended.
-            let hits = try await web.evaluateJavaScript("office.frame(performance.now()); office.hit.length")
-            XCTAssertEqual(hits as? Int, 1)
-            let count = try await web.evaluateJavaScript("office.people.size")
-            XCTAssertEqual(count as? Int, 1)
-            if mode == "3d" {
-                let loaded = try await web.evaluateJavaScript("typeof Office3D === 'function' && Object.keys(window.models).length > 12")
-                XCTAssertEqual(loaded as? Bool, true)
-            }
+        let web = WKWebView()
+        window.contentView = web
+        web.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(50))
+            if !web.isLoading { break }
+        }
+        _ = try await web.evaluateJavaScript("refresh([{key:'sample',name:'Sample',agent:'codex',status:'typing'}])")
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(50))
+            if try await web.evaluateJavaScript("office.people.size === 1 && office.cw > 0") as? Bool == true { break }
+        }
+        // Off-screen windows may have requestAnimationFrame suspended.
+        let hits = try await web.evaluateJavaScript("office.frame(performance.now()); office.hit.length")
+        XCTAssertEqual(hits as? Int, 1)
+        let count = try await web.evaluateJavaScript("office.people.size")
+        XCTAssertEqual(count as? Int, 1)
+        let renderer = try await web.evaluateJavaScript("office instanceof Office && typeof Office3D === 'undefined'")
+        XCTAssertEqual(renderer as? Bool, true)
+        for asset in ["office3d.js", "models.js"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: page.deletingLastPathComponent().appendingPathComponent(asset).path))
         }
     }
 
@@ -1057,7 +1055,10 @@ final class ConversationInteractionTests: XCTestCase {
             if let panel = NSApp.windows.first(where: { $0.isVisible && !visible.contains(ObjectIdentifier($0)) && $0.frame.width >= 480 }) {
                 XCTAssertGreaterThan(panel.frame.height, 24)
                 if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                    _ = try await control(.radioButton, label: "2D")
+                    func containsScene(_ view: NSView) -> Bool {
+                        view is WKWebView || view.subviews.contains(where: containsScene)
+                    }
+                    guard let content = panel.contentView, containsScene(content) else { continue }
                 }
                 return
             }
