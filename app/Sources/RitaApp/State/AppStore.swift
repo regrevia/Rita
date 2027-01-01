@@ -2397,7 +2397,7 @@ final class AppStore {
     var plannerRaw = UserDefaults.standard.string(forKey: "rita.planner") ?? EngineID.codex.rawValue {
         didSet { UserDefaults.standard.set(plannerRaw, forKey: "rita.planner") }
     }
-    var plannerWarnings: Set<String> = []
+    var plannerWarnings: [String: String] = [:]
     var planning: Set<String> = []
 
     static func assignment(_ output: String, candidates: [EngineID]) -> [EngineID]? {
@@ -2410,8 +2410,17 @@ final class AppStore {
 
     private func assign(_ text: String, threadID: String, core: RitaRuntimeCore) async -> [EngineID] {
         let online = orderedOnlineEngines(in: threadID)
+        // A choice or acknowledgement belongs to the last reply. The planner only sees
+        // the new text and cannot infer what "1" refers to.
+        if (text.utf8.count <= 8 && text.allSatisfy(\.isNumber)) ||
+            ["继续", "继续吧", "好", "好的", "确认", "是", "ok", "yes", "continue"].contains(text.lowercased()) {
+            if let last = messagesByThread[threadID]?.last(where: {
+                $0.role == .assistant && $0.errorText == nil && !$0.content.isEmpty
+            })?.engineID, online.contains(last) { return [last] }
+            return Array(online.prefix(1))
+        }
         guard online.count > 1, let planner = EngineID(rawValue: plannerRaw) else {
-            plannerWarnings.remove(threadID)
+            plannerWarnings[threadID] = nil
             return Array(online.prefix(1))
         }
         let preference = plannerRaw
@@ -2422,14 +2431,22 @@ final class AppStore {
         """
         planning.insert(threadID)
         defer { planning.remove(threadID) }
-        if engines.contains(where: { $0.id == planner && $0.status == .ready }),
-           let output = try? await core.readOnlyReply(planner, model: model(threadID: threadID, botID: "engine:\(planner.rawValue)"),
-                                                     prompt: prompt, timeout: 10),
-           let assignment = Self.assignment(output, candidates: online), preference == plannerRaw {
-            plannerWarnings.remove(threadID)
-            return assignment
+        let reason: String
+        if !engines.contains(where: { $0.id == planner && $0.status == .ready }) {
+            reason = L10n.pick("\(planner.displayName) 未就绪", "\(planner.displayName) isn't ready")
+        } else {
+            do {
+                let output = try await core.readOnlyReply(planner, model: model(threadID: threadID, botID: "engine:\(planner.rawValue)"),
+                                                         prompt: prompt, timeout: 10)
+                if let assignment = Self.assignment(output, candidates: online) { return assignment }
+                reason = L10n.pick("未识别分工结果", "Unrecognized assignment")
+            } catch CLIRunnerError.replyTimeout {
+                reason = L10n.pick("分工超时", "Routing timed out")
+            } catch {
+                reason = L10n.pick("\(planner.displayName) 分工失败", "Routing failed with \(planner.displayName)")
+            }
         }
-        if preference == plannerRaw && !Task.isCancelled { plannerWarnings.insert(threadID) }
+        if preference == plannerRaw && !Task.isCancelled { plannerWarnings[threadID] = reason }
         return Array(online.prefix(1))
     }
 
@@ -2461,6 +2478,7 @@ final class AppStore {
               let core = runtimeCore else { return }
 
         guard preparingTurns.insert(threadID).inserted else { return }
+        plannerWarnings[threadID] = nil
         defer { preparingTurns.remove(threadID) }
 
         if let thread = selectedThread, !isDirectBotThread(thread),
@@ -2613,7 +2631,7 @@ final class AppStore {
                 await sendParallelMentionedMessage(rawPrompt: rawTrimmed, engines: assigned, readOnly: true, threadID: threadID, core: core)
                 return
             }
-            plannerWarnings.insert(threadID)
+            plannerWarnings[threadID] = L10n.pick("成员不支持只读并行", "Read-only parallel runs unsupported")
         }
         if multiMentionedEngines.count > 1 {
             await sendParallelMentionedMessage(

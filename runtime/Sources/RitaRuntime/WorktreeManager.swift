@@ -198,6 +198,20 @@ public struct WorktreeManager: Sendable {
         return nil
     }
 
+    // A linked worktree may be readable while its parent repository is protected
+    // by macOS. Bound Git discovery before agy tries to open that repository.
+    static func checkLinkedRepository(in directory: String) throws {
+        let marker = URL(fileURLWithPath: directory).appendingPathComponent(".git")
+        guard (try? marker.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return }
+        let result = turnGit(["rev-parse", "--is-inside-work-tree"], in: directory,
+                             deadline: .now.advanced(by: .seconds(4)))
+        try Task.checkCancellation()
+        guard result?.trimmingCharacters(in: .whitespacesAndNewlines) == "true" else {
+            throw CLIRunnerError.processFailed(exitCode: 1, stderr:
+                "无法读取工作树关联的 Git 仓库。请检查原项目路径和 macOS「隐私与安全性」中的文件访问权限。")
+        }
+    }
+
     /// Captures a non-intrusive Git snapshot SHA before an Agent turn (zero commits, zero stash list entries).
     public func captureCheckpoint(repoPath: String) -> String? {
         guard FileManager.default.fileExists(atPath: (repoPath as NSString).appendingPathComponent(".git")) else {

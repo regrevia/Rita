@@ -957,7 +957,7 @@ extension RitaRuntimeCore {
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(timeout))
-                throw CLIRunnerError.processFailed(exitCode: 1, stderr: "\(engine.displayName) 超时")
+                throw CLIRunnerError.replyTimeout(engine)
             }
             defer { group.cancelAll() }
             return try await group.next() ?? ""

@@ -15,6 +15,7 @@ public enum CLIStreamEvent: Sendable, Equatable {
 
 public enum CLIRunnerError: Error, LocalizedError, Sendable {
     case executableNotFound(EngineID)
+    case replyTimeout(EngineID)
     case processFailed(exitCode: Int32, stderr: String)
 
     public var isStaleSession: Bool {
@@ -24,6 +25,8 @@ public enum CLIRunnerError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .replyTimeout(let engine):
+            return "\(engine.displayName) 超时"
         case .executableNotFound(let engine):
             return "\(engine.displayName) 未安装或未找到可执行文件"
         case .processFailed(let code, let stderr):
@@ -172,6 +175,10 @@ public struct CLIRunner: Sendable {
                 var waited = 0.0
                 var retry = 0
                 do {
+                    if engine == .antigravity, let workingDirectory {
+                        try Task.checkCancellation()
+                        try WorktreeManager.checkLinkedRepository(in: workingDirectory)
+                    }
                     while true {
                         try Task.checkCancellation()
                         if discussion { try await capacity.acquire(engine) }

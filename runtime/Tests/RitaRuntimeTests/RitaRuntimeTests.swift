@@ -997,6 +997,14 @@ final class RitaRuntimeTests: XCTestCase {
         let created = try manager.createWorktree(repoPath: repoDir.path, threadID: "thread-abc12345")
         XCTAssertTrue(FileManager.default.fileExists(atPath: created.path))
 
+        try WorktreeManager.checkLinkedRepository(in: created.path)
+        let broken = dir.appendingPathComponent("broken")
+        try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: true)
+        try "gitdir: ../missing".write(to: broken.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try WorktreeManager.checkLinkedRepository(in: broken.path)) {
+            XCTAssertTrue($0.localizedDescription.contains("Git"))
+        }
+
         let listed = try manager.listWorktrees(repoPath: repoDir.path)
         XCTAssertEqual(listed.count, 2)
 

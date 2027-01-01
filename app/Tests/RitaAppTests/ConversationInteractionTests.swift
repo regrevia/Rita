@@ -95,6 +95,14 @@ final class ConversationInteractionTests: XCTestCase {
         for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
         XCTAssertEqual(store.currentMessages.last?.engineID, .claude)
         XCTAssertTrue(store.plannerWarnings.isEmpty)
+        store.plannerRaw = "workbuddy"
+        store.plannerWarnings[thread.id] = "old"
+        store.composerText = "1"
+        await store.sendMessage()
+        for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertEqual(store.currentMessages.last?.engineID, .claude)
+        XCTAssertTrue(store.plannerWarnings.isEmpty)
+        store.plannerRaw = "codex"
         store.composerText = "两种观点"
         await store.sendMessage()
         for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
@@ -105,8 +113,8 @@ final class ConversationInteractionTests: XCTestCase {
         store.composerText = "给我一些具体改进建议"
         await store.sendMessage()
         for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
-        XCTAssertTrue(store.plannerWarnings.contains(thread.id))
-        XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 4)
+        XCTAssertEqual(store.plannerWarnings[thread.id], L10n.pick("WorkBuddy 未就绪", "WorkBuddy isn't ready"))
+        XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 5)
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
                               styleMask: [.titled], backing: .buffered, defer: false)

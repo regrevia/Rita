@@ -206,11 +206,11 @@ struct ConversationView: View {
                 if let id = store.selectedThreadID, store.planning.contains(id) {
                     ProgressView().controlSize(.small).accessibilityLabel(L10n.pick("正在分工", "Assigning"))
                 }
-                if let id = store.selectedThreadID, store.plannerWarnings.contains(id) {
+                if let id = store.selectedThreadID, let reason = store.plannerWarnings[id] {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.circle").foregroundStyle(RitaPalette.statusWarning)
-                        Text(L10n.pick("智能分工不可用，已切换到内置调度", "Planner unavailable. Using local routing."))
-                        RitaIconButton("xmark", help: L10n.pick("关闭提示", "Dismiss")) { store.plannerWarnings.remove(id) }
+                        Text(L10n.pick("\(reason)，已切换到内置调度", "\(reason). Using local routing."))
+                        RitaIconButton("xmark", help: L10n.pick("关闭提示", "Dismiss")) { store.plannerWarnings[id] = nil }
                     }
                     .font(.callout).padding(.horizontal, 10).padding(.vertical, 4)
                     .ritaGlass(in: Capsule(), interactive: false)
