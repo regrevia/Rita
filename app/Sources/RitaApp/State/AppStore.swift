@@ -2368,11 +2368,7 @@ final class AppStore {
         nameNewThread(threadID, from: userMsg.content)
         for eng in targetEngines { markTyping(eng, in: threadID) }
 
-        let previous = messagesByThread[threadID, default: []].dropLast().suffix(40)
-            .filter { $0.role == .user }.suffix(4).map(\.content)
         startStream(threadID) {
-            let brief = readOnly && ProjectBrief.requested(userMsg.content, previous: previous)
-                ? await Task.detached { ProjectBrief.snapshot(workingDir) }.value : ""
             let gitTruth = needsGitContext ? await Task.detached {
                 workingDir.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
             }.value : nil
@@ -2382,7 +2378,7 @@ final class AppStore {
                     group.addTask {
                         await self.runParallelMentionedResponse(
                             workItem: item, readOnly: readOnly, required: required,
-                            rawPrompt: brief + taskPrompt,
+                            rawPrompt: taskPrompt,
                             priorMessages: histories[item.engine] ?? [],
                             gitTruth: gitTruth,
                             workingDirectory: workingDir,
@@ -2431,7 +2427,7 @@ final class AppStore {
             let stream: AsyncThrowingStream<CLIStreamEvent, Error>
             if readOnly {
                 stream = await core.freeSpeechEvents(workItem.engine, model: workItem.model,
-                    prompt: RitaRuntimeCore.chatPrompt(memberPrompt, history: priorMessages, binding: nil), required: required)
+                    prompt: RitaRuntimeCore.chatPrompt(memberPrompt, history: priorMessages, binding: nil), required: required, directory: workingDirectory)
             } else {
                 let binding = try await core.getSessionBinding(threadID: threadID, participantKey: participantKey)
                 stream = await core.chatEvents(threadID: threadID, engine: workItem.engine, prompt: effectivePrompt,
@@ -3417,6 +3413,9 @@ final class AppStore {
                     break
                 }
 
+                let root = self.projects.first { $0.id == currentRun.projectID }?.rootPath
+                let workDir = currentRun.worktreePath ?? RitaRuntimeCore.effectiveWorkingDirectory(
+                    projectRoot: root, threadWorktreePath: self.threads.first { $0.id == threadID }?.worktreePath)
                 if let flow = RoundWorkflow(currentRun.participants), currentRun.currentRound <= flow.discussions {
                     let choices = Dictionary(uniqueKeysWithValues: flow.readers.compactMap { member -> (EngineID, String)? in
                         guard let id = member.engineID, let model = self.model(threadID: threadID, botID: member.participantKey) else { return nil }
@@ -3429,7 +3428,7 @@ final class AppStore {
                             ($0, self.roomInstruction($0, in: threadID))
                         })
                         let (updated, messages) = try await core.relayCoordinator.discussStep(
-                            currentRun, models: choices, context: context, core: core,
+                            currentRun, models: choices, context: context, core: core, directory: workDir,
                             instructions: instructions, nextSpeaker: nextSpeaker)
                         guard !Task.isCancelled else { return }
                         currentRun = updated
@@ -3477,11 +3476,7 @@ final class AppStore {
                 let discussion = currentRun.isDiscussion
                 let goal = currentRun.sharedGoal
                 let isolated = discussion || participant.isolatedReply == true || (goal != nil && participant.isReadOnlyReviewer)
-                let root = self.projects.first { $0.id == currentRun.projectID }?.rootPath
-                let evidenceDir = currentRun.worktreePath ?? root
-                let brief = isolated && (goal != nil || ProjectBrief.requested(currentRun.goal)) ? await Task.detached { ProjectBrief.snapshot(evidenceDir) }.value : ""
-                let workDir = isolated ? nil : currentRun.worktreePath ?? self.projects.first { $0.id == currentRun.projectID }?.rootPath
-                let evidence = goal != nil && isolated ? currentRun.worktreePath : workDir
+                let evidence = isolated ? (goal == nil ? nil : currentRun.worktreePath) : workDir
                 let gitDiff = await Task.detached {
                     evidence.flatMap { RitaRuntimeCore.buildCompactGitGroundTruth(workdir: $0) }
                 }.value
@@ -3491,7 +3486,7 @@ final class AppStore {
                     $0.role == .assistant && $0.errorText == nil && !$0.content.isEmpty && $0.timestamp >= currentRun.createdAt
                 }.suffix(handoffCount).map { "\($0.authorName): \($0.content.prefix(1800))" }.joined(separator: "\n")
 
-                let relayPrompt = self.roomInstruction(engineID, in: threadID) + brief + RelayLifecycle.buildRelayPromptHarness(
+                let relayPrompt = self.roomInstruction(engineID, in: threadID) + RelayLifecycle.buildRelayPromptHarness(
                     run: currentRun,
                     participant: participant,
                     deltaContext: priorMsgs,
@@ -3515,7 +3510,7 @@ final class AppStore {
                                 throw NSError(domain: "RitaRelay", code: 409, userInfo: [NSLocalizedDescriptionKey: "目标工作树已失效"])
                             }
                         }
-                        let scratch = isolated ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
+                        let scratch = isolated && workDir == nil ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
                         if let scratch { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false) }
                         defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
                         var acc = ""
@@ -3526,7 +3521,7 @@ final class AppStore {
                             workingDirectory: scratch?.path ?? workDir,
                             resumeSessionID: nil,
                             model: roundModel,
-                            permissionMode: permMode, discussion: isolated, waiting: workspaceStatus
+                            permissionMode: permMode, discussion: isolated, projectDiscussion: isolated && workDir != nil, waiting: workspaceStatus
                         )
                         for try await event in stream {
                             if Task.isCancelled { break }

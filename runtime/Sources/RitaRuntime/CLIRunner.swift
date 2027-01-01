@@ -164,6 +164,7 @@ public struct CLIRunner: Sendable {
         model: String? = nil,
         permissionMode: BotPermissionMode = .ask,
         discussion: Bool = false,
+        projectDiscussion: Bool = false,
         workspaceLease: WorkspaceLease? = nil,
         freshPrompt: String? = nil,
         onStale: @escaping @Sendable () async throws -> Void = {}
@@ -188,7 +189,7 @@ public struct CLIRunner: Sendable {
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
             model: model,
-            permissionMode: permissionMode, discussion: discussion
+            permissionMode: permissionMode, discussion: discussion, projectDiscussion: projectDiscussion
         )
         var environment = Self.sanitizedEnvironment(from: baseEnvironment)
         if engine == .codex || engine == .antigravity,
@@ -458,6 +459,9 @@ public struct CLIRunner: Sendable {
                     }
                     if state.workBuddy.rejected { state.structuredErrors.append(WorkBuddyReply.invalid) }
                 }
+                if engine == .antigravity, !state.emittedText, finalErr.contains("auto-denied") {
+                    state.structuredErrors.append("Antigravity 后台调用未获工具授权，请检查 agy 的工具权限。")
+                }
                 let structuredErrs = state.structuredErrors
                 let pendingSession = state.emittedText ? nil : state.capturedSessionID
                 let beforeWork = !state.emittedText && !state.bufferedText && !state.observedActivity
@@ -542,10 +546,28 @@ public struct CLIRunner: Sendable {
         (version 1)
         (allow default)
         (deny file-write*)
-        (allow file-write* (subpath (param "STATE")) (literal "/dev/null"))
+        (allow file-write* (subpath (param "STATE")) (literal "/dev/null") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
         """
         let state = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli")
         return ["-D", "STATE=" + state.path, "-p", profile, executable] + arguments
+    }
+
+    // agy cannot approve a command interactively. Grant exact public GitHub reads only.
+    static func publicReads(_ prompt: String) -> [String] {
+        var commands: [String] = []
+        for raw in prompt.split(whereSeparator: { $0.isWhitespace || "，。！？、：；（）「」`".contains($0) }) {
+            guard !raw.contains("..") else { continue }
+            let url: String
+            if raw.wholeMatch(of: #/https://(?:raw\.githubusercontent\.com|github\.com)/[a-zA-Z0-9_./-]{1,300}/#) != nil {
+                url = String(raw)
+            } else if raw.wholeMatch(of: #/[a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_.-]{1,100}/#) != nil {
+                url = "https://raw.githubusercontent.com/\(raw)/HEAD/README.md"
+            } else { continue }
+            let command = "curl -fsSL " + url
+            if !commands.contains(command) { commands.append(command) }
+            if commands.count == 4 { break }
+        }
+        return commands
     }
 
     public static func supportsDiscussion(_ engine: EngineID, path: String) -> Bool {
@@ -564,8 +586,15 @@ public struct CLIRunner: Sendable {
         resumeSessionID: String? = nil,
         model: String? = nil,
         permissionMode: BotPermissionMode = .ask,
-        discussion: Bool = false
+        discussion: Bool = false,
+        projectDiscussion: Bool = false
     ) -> [String] {
+        let discussionTools: [String] = {
+            let tools = ["Read", "Glob", "Grep", "WebFetch", "WebSearch"]
+            return projectDiscussion
+                ? ["--strict-mcp-config", "--tools", tools.joined(separator: ","), "--allowedTools"] + tools
+                : ["--tools", "", "--strict-mcp-config"]
+        }()
         let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveModel = (trimmedModel?.isEmpty == false) ? trimmedModel : nil
 
@@ -581,6 +610,7 @@ public struct CLIRunner: Sendable {
             if discussion {
                 // One-shot turns never resume. Keep skill discovery without preloading descriptions.
                 args += ["--ephemeral", "-c", "features.omit_skill_descriptions=true"]
+                if projectDiscussion { args += ["-c", "web_search=\"live\""] }
             }
             switch permissionMode {
             case .ask:
@@ -599,7 +629,7 @@ public struct CLIRunner: Sendable {
 
         case .claude:
             var args = ["-p", prompt]
-            if discussion { args += ["--tools", "", "--strict-mcp-config"] }
+            if discussion { args += discussionTools }
             switch permissionMode {
             case .ask:
                 args.append(contentsOf: ["--permission-mode", "default"])
@@ -622,8 +652,17 @@ public struct CLIRunner: Sendable {
             return args
 
         case .antigravity:
-            var args = ["-p", prompt]
-            args.append("--no-server")
+            var args = ["-p", prompt, "--no-server"]
+            if projectDiscussion {
+                let commands = Self.publicReads(prompt)
+                args[1] = "本地源码用 read_file，搜索用 search_web。指定网址按下列命令原样读取，不加管道。\n" + commands.joined(separator: "\n") + "\n" + prompt
+                if !commands.isEmpty {
+                    let rules = ["permissions": ["allow": commands.map { "command(\($0))" }]]
+                    if let data = try? JSONEncoder().encode(rules) {
+                        args += ["--settings", String(decoding: data, as: UTF8.self)]
+                    }
+                }
+            }
             if discussion { args += ["--mode", "plan", "--disable-slash-commands"] }
             if let sid = resumeSessionID, !sid.isEmpty {
                 args.append(contentsOf: ["--resume", sid])
@@ -640,7 +679,7 @@ public struct CLIRunner: Sendable {
 
         case .workbuddy:
             var args = ["-p", prompt]
-            if discussion { args += ["--tools", "", "--strict-mcp-config"] }
+            if discussion { args += discussionTools }
             switch permissionMode {
             case .ask:
                 args.append(contentsOf: ["--permission-mode", "default"])
@@ -717,7 +756,7 @@ public struct CLIRunner: Sendable {
                     events.append(.text(delta))
                 } else if ["thinking", "reasoning"].contains(kind) {
                     events.append(.phase(step["state"] as? String == "DONE" ? .waiting : .thinking))
-                } else if ["tool_call", "tool_use", "run_command"].contains(kind) {
+                } else if ["tool", "tool_call", "tool_use", "run_command"].contains(kind) {
                     events.append(.phase(step["state"] as? String == "DONE" ? .waiting : .tool))
                 }
             } else if event == "result", let result = obj[event] as? [String: Any] {

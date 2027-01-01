@@ -100,11 +100,16 @@ final class ConversationInteractionTests: XCTestCase {
         let url = root.appendingPathComponent("speaker")
         let script = #"""
         #!/bin/sh
+        if [ -f Updated.swift ] || [ -f Example.swift ]; then
+          case "$*" in *"private body"*|*"不要调用工具"*) exit 1;; esac
+          grep -q 'private body' ./*.swift || exit 1
+          [ ! -f Updated.swift ] || set -- updated
+          [ ! -f Example.swift ] || set -- received
+        fi
         case "$*" in
-          *"private body"*) exit 1;;
-          *"Rita 当前项目结构摘录"*"Updated.swift"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"updated"}}'
+          updated) echo '{"type":"item.completed","item":{"type":"agent_message","text":"updated"}}'
                          echo '{"type":"result","result":"updated"}';;
-          *"Rita 当前项目结构摘录"*"Example.swift"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"received"}}'
+          received) echo '{"type":"item.completed","item":{"type":"agent_message","text":"received"}}'
                          echo '{"type":"result","result":"received"}';;
           *"只返回 ID"* ) exit 1;;
           *"群内点名"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'

@@ -624,6 +624,7 @@ public actor RitaRuntimeCore {
         model: String? = nil,
         permissionMode: BotPermissionMode = .ask,
         discussion: Bool = false,
+        projectDiscussion: Bool = false,
         discussionIdle: Duration? = nil,
         workspaceLease: WorkspaceLease? = nil,
         freshPrompt: String? = nil,
@@ -645,7 +646,7 @@ public actor RitaRuntimeCore {
         }
         let lease: WorkspaceLease?
         do {
-            lease = try await WorkspaceLease.acquire(
+            lease = discussion ? nil : try await WorkspaceLease.acquire(
                 directory: workingDirectory, engine: engine, resumeSessionID: resumeSessionID,
                 permissionMode: permissionMode, existing: workspaceLease, waiting: waiting
             )
@@ -661,7 +662,7 @@ public actor RitaRuntimeCore {
             workingDirectory: workingDirectory,
             resumeSessionID: resumeSessionID,
             model: effectiveModel,
-            permissionMode: permissionMode, discussion: discussion, workspaceLease: lease,
+            permissionMode: permissionMode, discussion: discussion, projectDiscussion: projectDiscussion, workspaceLease: lease,
             freshPrompt: freshPrompt, onStale: onStale
         )
     }
@@ -955,20 +956,20 @@ public actor RitaRuntimeCore {
 
 extension RitaRuntimeCore {
     // Only a complete PASS can suppress a voluntary turn. Hold its possible prefix across CLI chunks.
-    public func freeSpeechEvents(_ engine: EngineID, model: String?, prompt: String, required: Bool = false) -> AsyncThrowingStream<CLIStreamEvent, Error> {
+    public func freeSpeechEvents(_ engine: EngineID, model: String?, prompt: String, required: Bool = false, directory: String? = nil) -> AsyncThrowingStream<CLIStreamEvent, Error> {
         AsyncThrowingStream { sink in
             let task = Task {
-                let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                let scratch = directory == nil ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
                 do {
-                    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
-                    defer { try? FileManager.default.removeItem(at: scratch) }
-                    let instruction = "当前是 Rita 群聊只读发言，临时目录不是项目。只根据已提供的信息直接回答，默认用中文。不要调用工具、预告操作或输出内部标记，缺少源码时说明依据范围。\n"
+                    if let scratch { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false) }
+                    defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
+                    let instruction = directory == nil ? "未绑定项目目录。\n" : "当前工作目录是本群项目。需要时直接读源码、查询公开网址，按本次实际结果回答。\n"
                     for attempt in 0...1 {
                         try Task.checkCancellation()
                         let input = (attempt == 0 ? "" : "上一轮没有有效正文，请只输出简短的最终答复。\n") + instruction + prompt
                         let events = await self.streamEngineEvents(engine: engine, prompt: input,
-                            workingDirectory: scratch.path, model: model, permissionMode: .ask,
-                            discussion: true, discussionIdle: engine == .dsh ? .seconds(45) : nil)
+                            workingDirectory: directory ?? scratch?.path, model: model, permissionMode: .ask,
+                            discussion: true, projectDiscussion: directory != nil, discussionIdle: engine == .dsh && directory == nil ? .seconds(45) : nil)
                         var prefix = ""
                         var speaking = false
                         do {
@@ -1009,14 +1010,14 @@ extension RitaRuntimeCore {
         }
     }
 
-    public func readOnlyReply(_ engine: EngineID, model: String?, prompt: String, timeout: Int) async throws -> String {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: scratch) }
+    public func readOnlyReply(_ engine: EngineID, model: String?, prompt: String, timeout: Int, directory: String? = nil) async throws -> String {
+        let scratch = directory == nil ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
+        if let scratch { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false) }
+        defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
         return try await withThrowingTaskGroup(of: String.self) { group in
             group.addTask {
                 let events = await self.streamEngineEvents(engine: engine, prompt: prompt,
-                    workingDirectory: scratch.path, model: model, permissionMode: .ask, discussion: true)
+                    workingDirectory: directory ?? scratch?.path, model: model, permissionMode: .ask, discussion: true, projectDiscussion: directory != nil)
                 var output = ""
                 for try await event in events {
                     try Task.checkCancellation()

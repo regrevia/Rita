@@ -82,23 +82,46 @@ final class RoomReplyTests: XCTestCase {
 }
 
 extension RoomReplyTests {
-    func testProjectSnapshot() throws {
-        XCTAssertTrue(ProjectBrief.requested("你们看看这个项目"))
-        XCTAssertFalse(ProjectBrief.requested("不要读取这个项目"))
-        XCTAssertFalse(ProjectBrief.requested("你好"))
-        XCTAssertTrue(ProjectBrief.requested("现在呢？", previous: ["看看这个项目", "再看看"]))
-        XCTAssertFalse(ProjectBrief.requested("现在呢", previous: ["看看这个项目", "不要看了"]))
-        XCTAssertFalse(ProjectBrief.requested("现在呢"))
-        XCTAssertTrue(ProjectBrief.snapshot(nil).contains("选择工作区"))
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        for file in ["Package.swift", ".env", "secret.txt"] {
-            try "sensitive".write(to: root.appendingPathComponent(file), atomically: true, encoding: .utf8)
+    func testProjectTools() {
+        for engine in [EngineID.claude, .workbuddy] {
+            let args = CLIRunner.buildArguments(engine: engine, prompt: "inspect", workingDirectory: "/tmp", discussion: true, projectDiscussion: true)
+            XCTAssertTrue(args.contains("Read") && args.contains("WebFetch"))
+            XCTAssertFalse(args.contains("Bash") || args.contains("Edit"))
         }
-        let brief = ProjectBrief.snapshot(root.path)
-        XCTAssertTrue(brief.contains("Package.swift"))
-        for value in ["secret", ".env", "sensitive", root.path] { XCTAssertFalse(brief.contains(value)) }
+        XCTAssertEqual(CLIRunner.publicReads("GitHub 上 regrevia/Rita 的 README.md"), ["curl -fsSL https://raw.githubusercontent.com/regrevia/Rita/HEAD/README.md"])
+        XCTAssertEqual(CLIRunner.publicReads("https://github.com/org/repo;echo https://example.org/path ../abc https://github.com/foo/*"), [])
+    }
+
+    func testLiveProjectAccess() async throws {
+        guard ProcessInfo.processInfo.environment["RITA_LIVE_ACCESS"] == "1" else { throw XCTSkip("Opt-in provider smoke") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let repo = root.appendingPathComponent("sample")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let marker = UUID().uuidString
+        try "let check = \"\(marker)\"".write(to: repo.appendingPathComponent("Check.swift"), atomically: true, encoding: .utf8)
+        let core = try RitaRuntimeCore(config: RuntimeConfig(dataDir: root, dbPath: root.appendingPathComponent("db").path,
+                                                            socketPath: nil, tcpAddress: nil, authToken: "offline"))
+        let engines = ProcessInfo.processInfo.environment["RITA_TEST_ENGINES"]?.split(separator: ",").compactMap { EngineID(rawValue: String($0)) } ?? EngineID.allCases
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for engine in engines {
+                group.addTask {
+                    let prompt = "读取当前项目 Check.swift 中的 check 值，再访问 GitHub 上 regrevia/Rita 的 README.md 并找出第一张图片的相对路径。只返回这两个值。不要写文件。"
+                    var text = ""
+                    do {
+                        for try await event in await core.freeSpeechEvents(engine, model: nil, prompt: prompt, required: true, directory: repo.path) {
+                            if case .text(let chunk) = event { text += chunk }
+                        }
+                    } catch {
+                        XCTFail("Provider failed: " + engine.rawValue)
+                    }
+                    XCTAssertTrue(text.contains(marker), engine.rawValue + " local file")
+                    XCTAssertTrue(text.contains("brand/rita-icon.png"), engine.rawValue + " public README")
+                    print("access", engine.rawValue, text.contains(marker), text.contains("brand/rita-icon.png"))
+                }
+            }
+            try await group.waitForAll()
+        }
     }
 
     func testSharedGoalLifecycle() async throws {
