@@ -1462,7 +1462,13 @@ private struct WorkflowPrediction: View {
                 Text(store.roomName(engine, in: threadID)).lineLimit(1)
             }.font(.caption).foregroundStyle(.secondary)
         } else if route.parallel.count > 1 {
-            WorkflowSteps(members: route.parallel.map { RelayParticipant(engineID: $0, role: "") }, mode: .parallel)
+            HStack {
+                WorkflowSteps(members: route.parallel.map { RelayParticipant(engineID: $0, role: "") }, mode: .parallel)
+                if let owner = store.assignment(text, workers: route.parallel, in: threadID).owner {
+                    Image(systemName: "arrow.right")
+                    Text(store.roomName(owner, in: threadID) + L10n.pick(" 汇总", " reports")).lineLimit(1)
+                }
+            }.font(.caption).foregroundStyle(.secondary)
         }
     }
 }

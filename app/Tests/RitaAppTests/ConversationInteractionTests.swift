@@ -316,7 +316,8 @@ final class ConversationInteractionTests: XCTestCase {
             EngineRecord(id: $0, displayName: $0.displayName, status: .ready, executablePath: url.path)
         }
         let assignment = "上面说的性能问题 你们也每个人领取一两个任务 完成优化吧"
-        let plan = try XCTUnwrap(store.collaborationRoute(assignment, in: thread.id).plan)
+        let team = store.collaborationRoute(assignment, in: thread.id).parallel
+        let plan = RelayIntentPlan(goal: assignment, participants: team.map { RelayParticipant(engineID: $0, role: "") })
         XCTAssertEqual(plan.participants.compactMap(\.engineID), [.codex, .claude])
         var failed = try await core.relayCoordinator.beginRelay(threadID: thread.id, projectID: project.id,
             repoPath: nil, plan: plan, createIsolatedWorktree: false)

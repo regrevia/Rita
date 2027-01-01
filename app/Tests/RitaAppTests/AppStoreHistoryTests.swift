@@ -246,8 +246,8 @@ final class AppStoreHistoryTests: XCTestCase {
         fresh.engines = [EngineID.claude,.codex,.workbuddy].map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
         XCTAssertEqual(fresh.collaborationRoute("按照记忆发版", in: id).parallel, [.workbuddy])
         XCTAssertEqual(fresh.collaborationRoute("帮我看一下项目", in: other).parallel, [.codex])
-        XCTAssertEqual(fresh.collaborationRoute("前 3 个修复问题", in: id).plan?.participants.compactMap(\.engineID), [.workbuddy,.codex,.claude])
-        XCTAssertEqual(fresh.collaborationRoute("请前三个按照记忆发版", in: id).plan?.participants.compactMap(\.engineID), [.workbuddy,.codex,.claude])
+        XCTAssertEqual(fresh.collaborationRoute("前 3 个修复问题", in: id).parallel, [.workbuddy,.codex,.claude])
+        XCTAssertEqual(fresh.collaborationRoute("请前三个按照记忆发版", in: id).parallel, [.workbuddy,.codex,.claude])
         XCTAssertEqual(fresh.collaborationRoute("分析前三个文件", in: id).parallel, [.workbuddy])
         XCTAssertEqual(fresh.collaborationRoute("@Claude 按记忆发版", in: id).parallel, [.claude])
         let review = fresh.collaborationRoute("@Claude Code @Codex 请只读复核配对、签名和记忆修复", in: id)

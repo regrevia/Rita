@@ -33,7 +33,7 @@ final class AppStoreCancellationTests: XCTestCase {
         let run = RunRecord(threadID: f.thread.id, targetKind: "engine", targetID: "claude", status: .completed)
         try await f.core.store.startTurn(message: MessageRecord(threadID: f.thread.id, role: .user, content: "PRIVATE_QUESTION"), run: run)
         _ = try await f.core.insertMessage(MessageRecord(threadID: f.thread.id, role: .assistant, content: "PRIVATE_ANSWER", runID: run.id))
-        try "#!/bin/sh\nprintf '%s' \"$3\" > input\necho ok\n".write(to: f.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\nprintf '%s' \"$3\" > input\necho ok\n".write(to: f.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
         store.activeEngineID = .claude
         store.composerText = "你是啥模型@DeepSeek Harness"
         await store.sendMessage()
@@ -171,7 +171,7 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertTrue(store.currentMessages.isEmpty)
         _ = try await fixture.core.insertMessage(MessageRecord(threadID: id, role: .assistant, content: "original reply"))
         _ = try await fixture.core.insertMessage(MessageRecord(threadID: id, role: .user, content: "@WorkBuddy"))
-        try "#!/bin/sh\nprintf '%s' \"$3\" > input\necho continued\n".write(to: fixture.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\nprintf '%s' \"$3\" > input\necho continued\n".write(to: fixture.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
         try #"""
         #!/bin/sh
         echo '{"type":"result","result":"reviewed"}'
@@ -199,7 +199,7 @@ final class AppStoreCancellationTests: XCTestCase {
         echo '{"type":"result","result":"first complete"}'
         """
         try script.write(to: fixture.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
-        try "#!/bin/sh\necho second\n".write(to: fixture.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\necho second\n".write(to: fixture.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
         store.composerText = "@Claude Code hello"
         await store.sendMessage()
         store.composerText = "draft"
@@ -380,7 +380,7 @@ final class AppStoreCancellationTests: XCTestCase {
         let fixture = try await makeStore()
         let store = fixture.store
         let id = fixture.thread.id
-        try "#!/bin/sh\nprintf '   '\n".write(to: fixture.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\nprintf '   '\n".write(to: fixture.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
         try #"""
         #!/bin/sh
         echo '{"type":"result","result":"unfinished-fragment","session_id":"bad"}'
@@ -431,16 +431,85 @@ final class AppStoreCancellationTests: XCTestCase {
         store.threadParticipants[id] = ["claude", "dsh"]
         store.engines = [EngineID.claude, .dsh].map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
         try "#!/bin/sh\nexit 0\n".write(to: fixture.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
-        try "#!/bin/sh\nsleep 0.5\necho success\n".write(to: fixture.root.appendingPathComponent("dsh-stub"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\nsleep 0.5\necho success\n".write(to: fixture.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
         store.composerText = "@Claude @DSH 请提供一个离线片段"
         await store.sendMessage()
         XCTAssertTrue(store.chooseSpeaker("engine:dsh", in: id))
         let done = await waitUntil { store.runningThreadIDs.isEmpty && !store.isSending }
         XCTAssertTrue(done)
         let runs = try await fixture.core.listRuns(threadID: id)
-        XCTAssertEqual(runs.count, 2)
+        XCTAssertEqual(runs.count, 3)
+        XCTAssertEqual(runs.filter { $0.status == .failed }.count, 2)
         XCTAssertEqual(Set(runs.map(\.status)), [.failed, .completed])
         XCTAssertNil(store.nextSpeaker)
+    }
+
+    func testParallelOwnerAndIsolatedHandoff() async throws {
+        let f = try await makeStore()
+        let store = f.store
+        let id = f.thread.id
+        store.threadParticipants[id] = ["claude", "dsh"]
+        store.engines = [EngineID.dsh, .claude].map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
+        func assignment(_ text: String) -> ParallelAssignment {
+            store.assignment(text, workers: [.dsh, .claude], in: id)
+        }
+        XCTAssertEqual(assignment("@DSH @Claude 各给一条建议").owner, .claude)
+        XCTAssertEqual(assignment("前两个修复，最后由 DeepSeek Harness 负责发版").owner, .dsh)
+        XCTAssertFalse(assignment("只读审查发版方案").gitAction)
+        XCTAssertNil(assignment("@所有人 报数").owner)
+        let git = Process()
+        git.currentDirectoryURL = f.root
+        git.executableURL = URL(fileURLWithPath: "/bin/sh")
+        git.arguments = ["-ec", "git init -q && git -c core.hooksPath=/dev/null -c user.name=test -c user.email=test@example.org commit --allow-empty -qm initial"]
+        try git.run()
+        git.waitUntilExit()
+        XCTAssertEqual(git.terminationStatus, 0)
+        for name in ["claude-stub", "dsh"] {
+            let script = #"""
+            #!/bin/sh
+            base=$(dirname "$0")
+            case "$*" in
+              *"本轮收尾负责人"*)
+                printf '%s' "$*" > "$base/closing"
+                printf summary
+                exit 0;;
+            esac
+            pwd > "$0.cwd"
+            for i in {1..60}; do
+              if [ -s "$base/claude-stub.cwd" ] && [ -s "$base/dsh.cwd" ]; then
+                echo '{"type":"result","result":"worker-done"}'
+                exit 0
+              fi
+              sleep 0.05
+            done
+            exit 9
+            """#
+            try script.write(to: f.root.appendingPathComponent(name), atomically: false, encoding: .utf8)
+        }
+        store.composerText = "前两个并行修复，最后由 @DSH 汇总"
+        await store.sendMessage()
+        let done = await waitUntil { store.runningThreadIDs.isEmpty }
+        XCTAssertTrue(done)
+        func read(_ file: String) throws -> String {
+            try String(contentsOf: f.root.appendingPathComponent(file), encoding: .utf8)
+        }
+        XCTAssertNotEqual(try read("claude-stub.cwd"), try read("dsh.cwd"))
+        let closing = try read("closing")
+        XCTAssertTrue(closing.contains("核验各工作树"))
+        XCTAssertEqual(closing.components(separatedBy: "工作树 /").count, 3)
+        let runs = try await f.core.listRuns(threadID: id)
+        XCTAssertEqual(runs.count, 3)
+        XCTAssertTrue(runs.allSatisfy { $0.status == .completed })
+        await store.reloadThreadMessages(threadID: id)
+        XCTAssertEqual(store.currentMessages.last?.engineID, .dsh)
+        XCTAssertEqual(store.currentMessages.last?.content, "summary")
+        try "#!/bin/sh\nexit 9\n".write(to: f.root.appendingPathComponent("claude-stub"), atomically: false, encoding: .utf8)
+        store.composerText = "前两个检查，最后由 DeepSeek Harness 发版"
+        await store.sendMessage()
+        let finished = await waitUntil { store.runningThreadIDs.isEmpty }
+        XCTAssertTrue(finished)
+        XCTAssertTrue(try read("closing").contains("只读汇总"))
+        XCTAssertTrue(try read("closing").contains("Claude Code（未完成）"))
     }
 
     func testParallelStopPersistsPartialTextAndCancelledRuns() async throws {
@@ -514,7 +583,7 @@ final class AppStoreCancellationTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("rita-cancel-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let claude = root.appendingPathComponent("claude-stub")
-        let dsh = root.appendingPathComponent("dsh-stub")
+        let dsh = root.appendingPathComponent("dsh")
         let claudeScript = """
         #!/bin/sh
         if [ "$1" = "--version" ]; then printf 'offline-claude\\n'; exit 0; fi
