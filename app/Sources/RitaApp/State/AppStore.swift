@@ -73,7 +73,7 @@ struct MessageAttachment: Identifiable, Equatable {
 struct PrototypeMessage: Identifiable, Equatable {
     let id: String
     let role: MessageRole
-    let authorName: String
+    var authorName: String
     let authorKey: String?
     let engineID: EngineID?
     var content: String
@@ -123,7 +123,7 @@ struct PrototypeMessage: Identifiable, Equatable {
 
 struct RitaBotProfile: Identifiable, Equatable {
     let id: String
-    let name: String
+    var name: String
     let engineID: EngineID?
     let apiBotID: String?
     let avatar: String?
@@ -244,6 +244,9 @@ private struct ParallelMentionWorkItem: Sendable {
 final class AppStore {
     init(runtimeCore: RitaRuntimeCore? = nil, panelDefaults: UserDefaults = .standard) {
         self.panelDefaults = panelDefaults
+        if let data = panelDefaults.data(forKey: "rita.roomCards.v1") {
+            roomCards = (try? JSONDecoder().decode([String: [String: RoomCard]].self, from: data)) ?? [:]
+        }
         self.mobileThread = panelDefaults.string(forKey: "rita.mobile.thread")
         self.runtimeCore = runtimeCore
     }
@@ -271,6 +274,7 @@ final class AppStore {
     var engines: [EngineRecord] = [] { didSet { if let mobileThread { schedulePhoneUpdate(mobileThread) } } }
     var apiBots: [APIBotRecord] = []
     var providerBalances: [String: ProviderUsage] = [:]
+    var lastWorkBuddyCost: Double?
     var usageError: String?
     private var refreshingBalances = false
     private var balanceRefreshPending = false
@@ -278,6 +282,7 @@ final class AppStore {
 
     func refreshBalances(force: Bool = false) async {
         guard let core = runtimeCore else { return }
+        lastWorkBuddyCost = await core.cliRunner.lastWorkBuddyCost
         if refreshingBalances {
             if force { balanceRefreshPending = true }
             return
@@ -318,6 +323,26 @@ final class AppStore {
     var liveQuotas: [EngineQuotaInfo] = []
     var discoveredPlugins: [DiscoveredPlugin] = []
     private let panelDefaults: UserDefaults
+    private(set) var roomCards: [String: [String: RoomCard]] = [:] {
+        didSet { panelDefaults.set(try? JSONEncoder().encode(roomCards), forKey: "rita.roomCards.v1") }
+    }
+
+    func saveCard(_ draft: RoomCard, engine: EngineID, in id: String) async throws {
+        let card = try validatedCard(draft, engine: engine, in: id)
+        let key = "engine:" + engine.rawValue
+        try await runtimeCore?.clearSessionBinding(threadID: id, participantKey: key)
+        guard threads.contains(where: { $0.id == id }), !isRunning(id), !preparingTurns.contains(id) else { throw RoomCard.Invalid.busy }
+        roomCards[id, default: [:]][engine.rawValue] = card == RoomCard() ? nil : card
+        if roomCards[id]?.isEmpty == true { roomCards[id] = nil }
+        let name = roomName(engine, in: id)
+        if var messages = messagesByThread[id] {
+            for i in messages.indices where messages[i].role == .assistant && messages[i].engineID == engine {
+                messages[i].authorName = name
+            }
+            messagesByThread[id] = messages
+        }
+    }
+
     private(set) var sidebarPanel: SidebarPanel?
     private(set) var pluginRoot: String?
     private(set) var pluginRevision = 0
@@ -471,7 +496,7 @@ final class AppStore {
         let existing = messagesByThread[threadID]?.contains(where: { $0.id == messageID }) == true
         guard !existing else { return }
         let key = "engine:\(engine.rawValue)"
-        let name = botAliases[key] ?? engine.displayName
+        let name = roomName(engine, in: threadID)
         messagesByThread[threadID, default: []].append(PrototypeMessage(
             id: messageID,
             role: .assistant,
@@ -486,24 +511,37 @@ final class AppStore {
         let preview: String
         let send: @MainActor () async -> Bool
     }
-    private var nextTurns: [String: NextTurn] = [:]
-    var canQueue: Bool {
-        guard let id = selectedThreadID else { return false }
-        return streams[id]?.singleMember != nil && isStreaming
-    }
-    var queuedPreview: String? { selectedThreadID.flatMap { nextTurns[$0]?.preview } }
+    private var nextTurns: [String: [NextTurn]] = [:]
+    var canQueue: Bool { isStreaming || queuedPreview != nil }
+    var queuedPreviews: [String] { selectedThreadID.flatMap { nextTurns[$0]?.map(\.preview) } ?? [] }
+    var queuedPreview: String? { selectedThreadID.flatMap { nextTurns[$0]?.first?.preview } }
 
-    func cancelNextTurn() {
-        if let id = selectedThreadID { nextTurns[id] = nil }
+    func cancelNextTurn(at index: Int = 0) {
+        guard let id = selectedThreadID, nextTurns[id]?.indices.contains(index) == true else { return }
+        nextTurns[id]?.remove(at: index)
+        if nextTurns[id]?.isEmpty == true { nextTurns[id] = nil }
     }
 
     func sendNextTurn(in id: String) async {
         guard !preparingTurns.contains(id), streams[id] == nil,
-              let turn = nextTurns.removeValue(forKey: id),
-              threads.contains(where: { $0.id == id }) else { return }
+              activeRelayByThread[id]?.status != .waitingUser, activeRelayByThread[id]?.status != .running,
+              threads.contains(where: { $0.id == id }),
+              let turn = nextTurns[id]?.removeFirst() else { return }
+        if nextTurns[id]?.isEmpty == true { nextTurns[id] = nil }
         preparingTurns.insert(id)
         defer { preparingTurns.remove(id) }
-        if !(await turn.send()) { nextTurns[id] = turn }
+        if !(await turn.send()), threads.contains(where: { $0.id == id }) {
+            nextTurns[id, default: []].insert(turn, at: 0)
+        }
+    }
+
+    private func submit(_ turn: NextTurn, in id: String) async {
+        if streams[id] != nil || nextTurns[id] != nil {
+            speakerChoices[id] = nil
+            nextTurns[id, default: []].append(turn)
+        } else if !(await turn.send()) {
+            nextTurns[id] = [turn]
+        }
     }
 
     private var waitingRuns: [String: (thread: String, member: String)] = [:]
@@ -1051,7 +1089,8 @@ final class AppStore {
 
     var nextSpeakers: [RitaBotProfile] {
         guard let id = selectedThreadID, let choice = speakerChoices[id], streams[id]?.id == choice.stream else { return [] }
-        return choice.botIDs.compactMap { key in bots.first { $0.id == key } }
+        let members = roomBots
+        return choice.botIDs.compactMap { key in members.first { $0.id == key } }
     }
 
     var nextSpeaker: RitaBotProfile? { nextSpeakers.first }
@@ -1076,7 +1115,7 @@ final class AppStore {
         var body = text[...]
         var members: [RitaBotProfile] = []
         guard body.first == "@" else { return ([], body) }
-        let candidates = bots
+        let candidates = roomBots + bots
         while body.first == "@" {
             let tail = body.dropFirst()
             guard let bot = candidates.first(where: { bot in
@@ -1166,7 +1205,7 @@ final class AppStore {
     @discardableResult
     func chooseSpeaker(_ botID: String, in id: String) -> Bool {
         guard let thread = selectedThread, thread.id == id, !isDirectBotThread(thread),
-              let bot = bots.first(where: { $0.id == botID }), canChooseSpeaker(bot, in: id) else { return false }
+              let bot = roomBots.first(where: { $0.id == botID }), canChooseSpeaker(bot, in: id) else { return false }
         if let stream = streams[id], !stream.task.isCancelled {
             var queue = nextSpeakers.map(\.id)
             if !queue.contains(botID) { queue.append(botID) }
@@ -1185,7 +1224,8 @@ final class AppStore {
         guard let core = runtimeCore, let thread = threads.first(where: { $0.id == id }),
               let project = projects.first(where: { $0.id == thread.projectID }),
               let bot = bots.first(where: { $0.id == key && $0.isOnline }) else { return }
-        let text = L10n.pick("@\(bot.name) 接着上一条继续", "@\(bot.name) Continue from the last reply")
+        let name = bot.engineID.map { roomName($0, in: id) } ?? bot.name
+        let text = L10n.pick("@\(name) 接着上一条继续", "@\(name) Continue from the last reply")
         let message = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: text)
         let directory = RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)
         let inserted = preparingTurns.insert(id).inserted
@@ -1226,7 +1266,7 @@ final class AppStore {
     func resolveMentionTarget(from text: String) -> (bot: RitaBotProfile?, cleanedPrompt: String) {
         guard text.contains("@") else { return (nil, text.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidates = bots
+        let candidates = roomBots + bots
         for index in trimmed.indices where trimmed[index] == "@" {
             if index != trimmed.startIndex {
                 let previous = trimmed[trimmed.index(before: index)]
@@ -1376,7 +1416,7 @@ final class AppStore {
                 let engine = lastRun.targetKind == "engine" ? EngineID(rawValue: lastRun.targetID) : nil
                 let key = lastRun.targetKind == "engine" ? "engine:\(lastRun.targetID)" : "api:\(lastRun.targetID)"
                 let api = apiBots.first { "api:\($0.id)" == key }
-                let name = botAliases[key] ?? api?.name ?? engine?.displayName ?? lastRun.targetID
+                let name = engine.map { roomName($0, in: threadID) } ?? botAliases[key] ?? api?.name ?? lastRun.targetID
                 combined.append(PrototypeMessage(
                     id: "run-err-\(lastRun.id)",
                     role: .assistant,
@@ -1412,14 +1452,14 @@ final class AppStore {
         }
         let engine = key.flatMap { $0.hasPrefix("engine:") ? EngineID(rawValue: String($0.dropFirst(7))) : nil }
         let api = key.flatMap { id in apiBots.first { "api:\($0.id)" == id } }
-        let name = key.flatMap { botAliases[$0] } ?? api?.name ?? engine?.displayName ?? "Agent"
+        let name = engine.map { roomName($0, in: threadID) } ?? key.flatMap { botAliases[$0] } ?? api?.name ?? "Agent"
         return PrototypeMessage(
             id: record.id,
             role: record.role,
             authorName: record.role == .user ? L10n.t("composer.you") : name,
             authorKey: key,
             engineID: engine,
-            content: record.content,
+            content: engine == .workbuddy && record.role == .assistant ? RitaRuntimeCore.publicWorkBuddyReply(record.content) : record.content,
             attachments: record.attachmentPaths.map(MessageAttachment.from),
             timestamp: record.createdAt,
             errorText: record.runError
@@ -1611,6 +1651,7 @@ final class AppStore {
             threads.removeAll { $0.projectID == id }
             for tid in removedThreadIDs {
                 drafts[tid] = nil
+                roomCards[tid] = nil
                 nextTurns[tid] = nil
                 historyRequests[tid] = nil
                 olderMessageCursors[tid] = nil
@@ -1763,6 +1804,7 @@ final class AppStore {
             self.localRevision = res.revision
             threads.removeAll { $0.id == id }
             drafts[id] = nil
+            roomCards[id] = nil
             nextTurns[id] = nil
             historyRequests[id] = nil
             olderMessageCursors[id] = nil
@@ -2139,6 +2181,7 @@ final class AppStore {
         let id = UUID()
         let task = Task {
             await operation()
+            if let core = runtimeCore { lastWorkBuddyCost = await core.cliRunner.lastWorkBuddyCost }
             guard streams[threadID]?.id == id else { return }
             let speaker = takeSpeaker(in: threadID, stream: id)
             let tail = speakerChoices.removeValue(forKey: threadID)?.botIDs ?? []
@@ -2151,7 +2194,10 @@ final class AppStore {
                 if let last = messagesByThread[threadID]?.last, last.role == .assistant, !last.content.isEmpty {
                     await handOver(speaker, in: threadID, after: last.id, remaining: tail)
                 }
-            } else if singleMember != nil, !Task.isCancelled, nextTurns[threadID] != nil, messagesByThread[threadID]?.last?.errorText == nil {
+            } else if !Task.isCancelled, nextTurns[threadID] != nil,
+                      errorByThread[threadID] == nil, messagesByThread[threadID]?.last?.errorText == nil,
+                      activeRelayByThread[threadID]?.status != .running,
+                      activeRelayByThread[threadID]?.status != .waitingUser {
                 await sendNextTurn(in: threadID)
             }
         }
@@ -2244,14 +2290,6 @@ final class AppStore {
         threadID: String,
         core: RitaRuntimeCore
     ) async {
-        var scoped: [EngineID: [ChatHistoryItem]] = [:]
-        do {
-            for engine in targetEngines {
-                scoped[engine] = try await core.store.chatHistory(threadID: threadID, participant: "engine:" + engine.rawValue)
-            }
-        }
-        catch { lastErrorMessage = error.localizedDescription; return }
-        let histories = scoped
         let needsGitContext = !readOnly && includeGitContext
         let targets = targetEngines.map { ($0, model(threadID: threadID, botID: "engine:\($0.rawValue)")) }
         await ensureRoomMembers(targetEngines, in: threadID)
@@ -2263,6 +2301,41 @@ final class AppStore {
         let replyToID = quotedMessage?.id
         let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt,
                                        replyPreview: quotedMessage?.quoteText, attachments: pendingAttachments)
+        let required = readOnly && Self.requestsRollCall(rawPrompt)
+        composerText = ""
+        quotedMessage = nil
+        pendingAttachments = []
+        lastErrorMessage = nil
+        await submit(NextTurn(preview: rawPrompt) { [weak self] in
+            guard let self else { return false }
+            return await self.startParallel(userMsg, targets: targets, readOnly: readOnly, required: required,
+                needsGitContext: needsGitContext, workingDir: workingDir, replyToID: replyToID, threadID: threadID, core: core)
+        }, in: threadID)
+    }
+
+    static func requestsRollCall(_ text: String) -> Bool {
+        text.range(of: #"^(?:请|麻烦|告诉我)?(?:你们|大家|全体|所有人|各位)?(?:请|都|各自|分别|每人|依次|来)*(?:报(?:个)?数|报到|签到|报一下(?:模型|名字)|(?:是|用的(?:是)?)(?:啥|什么)模型)"#, options: .regularExpression) != nil
+    }
+
+    private func startParallel(_ userMsg: PrototypeMessage, targets: [(EngineID, String?)], readOnly: Bool,
+                               required: Bool, needsGitContext: Bool, workingDir: String?, replyToID: String?,
+                               threadID: String, core: RitaRuntimeCore) async -> Bool {
+        let targetEngines = targets.map { $0.0 }
+        guard let thread = threads.first(where: { $0.id == threadID }),
+              let project = projects.first(where: { $0.id == thread.projectID }),
+              RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath) == workingDir,
+              targetEngines.allSatisfy((engines.isEmpty ? roomMembers(for: threadID) : orderedOnlineEngines(in: threadID)).contains) else {
+            errorByThread[threadID] = L10n.pick("工作区或成员已变更，请检查队列", "Workspace or members changed. Check the queue.")
+            return false
+        }
+        var scoped: [EngineID: [ChatHistoryItem]] = [:]
+        do {
+            for engine in targetEngines {
+                scoped[engine] = try await core.store.chatHistory(threadID: threadID, participant: "engine:" + engine.rawValue)
+            }
+        }
+        catch { errorByThread[threadID] = error.localizedDescription; return false }
+        let histories = scoped
         let prompt = promptWithContext(userMsg)
         let placeholders = targets.map { eng, choice in
             ParallelMentionWorkItem(engine: eng, model: choice, runID: UUID().uuidString, messageID: UUID().uuidString)
@@ -2270,17 +2343,11 @@ final class AppStore {
         let runs = placeholders.map {
             RunRecord(id: $0.runID, threadID: threadID, targetKind: "engine", targetID: $0.engine.rawValue, status: .running)
         }
-        let record = MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: rawPrompt,
+        let record = MessageRecord(id: userMsg.id, threadID: threadID, role: .user, content: userMsg.content,
                                    replyToID: replyToID, attachmentPaths: userMsg.attachments.map(\.path))
         do { try await core.store.startTurn(message: record, runs: runs) }
-        catch { errorByThread[threadID] = L10n.pick("无法保存会话，请重试", "Could not save the conversation. Try again."); return }
+        catch { errorByThread[threadID] = L10n.pick("无法保存会话，请重试", "Could not save the conversation. Try again."); return false }
         messagesByThread[threadID, default: []].append(userMsg)
-        if selectedThreadID == threadID, composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawPrompt {
-            composerText = ""
-            if quotedMessage?.id == replyToID { quotedMessage = nil }
-            pendingAttachments.removeAll { record.attachmentPaths.contains($0.path) }
-            lastErrorMessage = nil
-        }
         errorByThread.removeValue(forKey: threadID)
         for eng in targetEngines { markTyping(eng, in: threadID) }
 
@@ -2290,10 +2357,10 @@ final class AppStore {
             }.value : nil
             await withTaskGroup(of: Bool.self) { group in
                 for item in placeholders {
-                    let taskPrompt = readOnly ? "这是群内公开消息。有实质补充就直接答复，否则只返回 [PASS]。\n\(prompt)" : prompt
+                    let taskPrompt = required ? "群内点名，请你本人直接回答，不得跳过。\n\(prompt)" : readOnly ? "这是群内公开消息。有实质补充就直接答复，否则只返回 [PASS]。\n\(prompt)" : prompt
                     group.addTask {
                         await self.runParallelMentionedResponse(
-                            workItem: item, readOnly: readOnly,
+                            workItem: item, readOnly: readOnly, required: required,
                             rawPrompt: taskPrompt,
                             priorMessages: histories[item.engine] ?? [],
                             gitTruth: gitTruth,
@@ -2306,14 +2373,20 @@ final class AppStore {
                 // The last bubble alone cannot tell us whether the entire batch succeeded.
                 var complete = true
                 for await succeeded in group where !succeeded { complete = false }
-                if !complete && !Task.isCancelled { self.speakerChoices[threadID] = nil }
+                if !complete && !Task.isCancelled {
+                    self.speakerChoices[threadID] = nil
+                    if self.nextTurns[threadID] != nil {
+                        self.errorByThread[threadID] = L10n.pick("部分成员未完成，队列已暂停", "Some members failed. Queue paused.")
+                    }
+                }
             }
         }
+        return true
     }
 
     @MainActor
     private func runParallelMentionedResponse(
-        workItem: ParallelMentionWorkItem, readOnly: Bool,
+        workItem: ParallelMentionWorkItem, readOnly: Bool, required: Bool,
         rawPrompt: String,
         priorMessages: [ChatHistoryItem],
         gitTruth: String?,
@@ -2328,7 +2401,7 @@ final class AppStore {
             clearTyping(workItem.engine, in: threadID)
         }
         let participantKey = "engine:\(workItem.engine.rawValue)"
-        let memberPrompt = RitaRuntimeCore.groupPrompt(rawPrompt, member: workItem.engine.displayName)
+        let memberPrompt = RitaRuntimeCore.groupPrompt(roomInstruction(workItem.engine, in: threadID) + rawPrompt, member: roomName(workItem.engine, in: threadID))
         let effectivePrompt = gitTruth.map { "\($0)\n\n\(memberPrompt)" } ?? memberPrompt
         var accumulated = ""
         var capturedSessionID: String?
@@ -2337,7 +2410,7 @@ final class AppStore {
             let stream: AsyncThrowingStream<CLIStreamEvent, Error>
             if readOnly {
                 stream = await core.freeSpeechEvents(workItem.engine, model: workItem.model,
-                    prompt: RitaRuntimeCore.chatPrompt(memberPrompt, history: priorMessages, binding: nil))
+                    prompt: RitaRuntimeCore.chatPrompt(memberPrompt, history: priorMessages, binding: nil), required: required)
             } else {
                 let binding = try await core.getSessionBinding(threadID: threadID, participantKey: participantKey)
                 stream = await core.chatEvents(threadID: threadID, engine: workItem.engine, prompt: effectivePrompt,
@@ -2361,7 +2434,7 @@ final class AppStore {
                     capturedSessionID = sessionID
                 }
             }
-            if !Task.isCancelled && (!readOnly || !accumulated.isEmpty) {
+            if !Task.isCancelled && (!readOnly || required || !accumulated.isEmpty) {
                 try RitaRuntimeCore.requireChatReply(accumulated)
             }
             var persistedID: String?
@@ -2455,6 +2528,7 @@ final class AppStore {
 
     func collaborationRoute(_ text: String, in threadID: String) -> (plan: RelayIntentPlan?, parallel: [EngineID]) {
         guard !text.isEmpty, !ChatPlugin.matches(text) else { return (nil, []) }
+        let text = canonicalMentions(text, in: threadID)
         let online = orderedOnlineEngines(in: threadID)
         let room = roomMembers(for: threadID)
         let direct = threads.first(where: { $0.id == threadID }).map(isDirectBotThread) ?? false
@@ -2543,7 +2617,7 @@ final class AppStore {
         // If a previous session had a paused `waiting_user` relay and the user starts a brand-new relay plan,
         // close the old waiting relay first so the new relay runs cleanly.
         if let activeRelay = currentThreadRelay,
-           continuing || activeRelay.status == .running || activeRelay.status == .waitingUser {
+           activeRelay.status == .waitingUser || (continuing && activeRelay.status != .running) {
             if !continuing, activeRelay.status == .waitingUser, relayPlan != nil {
                 if let closed = try? await core.relayCoordinator.abortRelay(
                     threadID: threadID,
@@ -2563,13 +2637,13 @@ final class AppStore {
             }
         }
 
-        let enqueue = streams[threadID] != nil
-        guard nextTurns[threadID] == nil, !enqueue || canQueue else { return }
+        guard streams[threadID]?.task.isCancelled != true else { return }
+        let enqueue = canQueue
         if pluginCommand == nil, RitaRuntimeCore.containsAllMention(in: rawTrimmed), orderedOnlineEngines(in: threadID).isEmpty {
             lastErrorMessage = L10n.pick("群内暂无在线成员", "No online members in this chat")
             return
         }
-        if enqueue && (relayPlan != nil || multiMentionedEngines.count > 1) {
+        if enqueue && relayPlan != nil {
             lastErrorMessage = L10n.pick("本轮结束后再发起多人任务", "Start group tasks after this turn")
             return
         }
@@ -2619,7 +2693,7 @@ final class AppStore {
         }
 
         let online = orderedOnlineEngines(in: threadID)
-        let groupText = pluginCommand == nil && !enqueue && activeAPIBotID == nil &&
+        let groupText = pluginCommand == nil && activeAPIBotID == nil &&
             selectedThread.map { !isDirectBotThread($0) } == true && pendingAttachments.isEmpty &&
             quotedMessage == nil && !rawTrimmed.hasPrefix("/") && roomMembers(for: threadID).count > 1
         if groupText && multiMentionedEngines.isEmpty && resolveMentionTarget(from: rawTrimmed).bot == nil {
@@ -2670,7 +2744,7 @@ final class AppStore {
 
         if let eng = mentionedBot?.engineID, let thread = selectedThread, !isDirectBotThread(thread) {
             await ensureRoomMembers([eng], in: threadID)
-            guard selectedThreadID == threadID, !enqueue || canQueue,
+            guard selectedThreadID == threadID,
                   composerText.trimmingCharacters(in: .whitespacesAndNewlines) == rawTrimmed else { return }
         }
         let currentAttachments = pendingAttachments
@@ -2695,13 +2769,8 @@ final class AppStore {
                                    selectedBot: selectedBot, selectedEngine: selectedEngine, workingDir: workingDir,
                                    chosenModel: chosenModel, needsGitContext: needsGitContext, core: core)
         }
-        if enqueue, streams[threadID] != nil {
-            let preview = rawTrimmed.isEmpty ? currentAttachments.first?.displayName ?? "" : rawTrimmed
-            speakerChoices[threadID] = nil
-            nextTurns[threadID] = NextTurn(preview: preview, send: send)
-        } else {
-            if !(await send()) { nextTurns[threadID] = NextTurn(preview: rawTrimmed, send: send) }
-        }
+        let preview = rawTrimmed.isEmpty ? currentAttachments.first?.displayName ?? "" : rawTrimmed
+        await submit(NextTurn(preview: preview, send: send), in: threadID)
     }
 
     private func sendSingle(
@@ -2725,7 +2794,7 @@ final class AppStore {
             history = [reply]
         }
         let trimmed = userMsg.content
-        let targetName = selectedBot?.name ?? selectedEngine.displayName
+        let targetName = selectedBot?.name ?? roomName(selectedEngine, in: threadID)
         let participantKey = selectedBot.map { "api:\($0.id)" } ?? "engine:\(selectedEngine.rawValue)"
         // Auto-title blank "新会话" / "New Chat" threads from the first user message
         if !trimmed.isEmpty,
@@ -2830,7 +2899,7 @@ final class AppStore {
                 }
 
                 if !self.isDirectBotThread(thread) {
-                    hookedPrompt = RitaRuntimeCore.groupPrompt(hookedPrompt, member: targetName)
+                    hookedPrompt = RitaRuntimeCore.groupPrompt((selectedBot == nil ? self.roomInstruction(selectedEngine, in: threadID) : "") + hookedPrompt, member: targetName)
                 }
                 if let bot = selectedBot {
                     var effectiveTurns = history.filter { !$0.content.isEmpty }.map { ChatTurn(role: $0.role.rawValue, content: $0.content) }
@@ -3321,7 +3390,12 @@ final class AppStore {
                     let context = (self.messagesByThread[threadID] ?? []).suffix(6).filter { $0.role == .assistant && $0.timestamp >= currentRun.createdAt }.suffix(2)
                         .map { "\($0.authorName) \($0.content.prefix(1600))" }.joined(separator: "\n")
                     do {
-                        let (updated, messages) = try await core.relayCoordinator.discussStep(currentRun, models: choices, context: context, core: core, nextSpeaker: nextSpeaker)
+                        let instructions = Dictionary(uniqueKeysWithValues: EngineID.allCases.map {
+                            ($0, self.roomInstruction($0, in: threadID))
+                        })
+                        let (updated, messages) = try await core.relayCoordinator.discussStep(
+                            currentRun, models: choices, context: context, core: core,
+                            instructions: instructions, nextSpeaker: nextSpeaker)
                         guard !Task.isCancelled else { return }
                         currentRun = updated
                         self.activeRelayByThread[threadID] = updated
@@ -3359,7 +3433,7 @@ final class AppStore {
                     self.messagesByThread[threadID, default: []].append(PrototypeMessage(
                         id: placeholderID,
                         role: .assistant,
-                        authorName: participant.displayName,
+                        authorName: self.roomName(engineID, in: threadID),
                         engineID: engineID,
                         content: ""
                     ))
@@ -3376,7 +3450,7 @@ final class AppStore {
                     $0.role == .assistant && $0.errorText == nil && !$0.content.isEmpty && $0.timestamp >= currentRun.createdAt
                 }.suffix(2).map { "\($0.authorName): \($0.content.prefix(1800))" }.joined(separator: "\n")
 
-                let relayPrompt = RelayLifecycle.buildRelayPromptHarness(
+                let relayPrompt = self.roomInstruction(engineID, in: threadID) + RelayLifecycle.buildRelayPromptHarness(
                     run: currentRun,
                     participant: participant,
                     deltaContext: priorMsgs,

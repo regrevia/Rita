@@ -624,6 +624,7 @@ public actor RitaRuntimeCore {
         model: String? = nil,
         permissionMode: BotPermissionMode = .ask,
         discussion: Bool = false,
+        discussionIdle: Duration? = nil,
         workspaceLease: WorkspaceLease? = nil,
         freshPrompt: String? = nil,
         onStale: @escaping @Sendable () async throws -> Void = {},
@@ -652,7 +653,9 @@ public actor RitaRuntimeCore {
         } catch {
             return AsyncThrowingStream { $0.finish(throwing: error) }
         }
-        return cliRunner.streamEvents(
+        var runner = cliRunner
+        if discussion, let discussionIdle { runner.idleTimeout = min(runner.idleTimeout, discussionIdle) }
+        return runner.streamEvents(
             engine: engine,
             prompt: prompt,
             workingDirectory: workingDirectory,
@@ -675,7 +678,7 @@ public actor RitaRuntimeCore {
         var remaining = 16384
         for item in priorMessages.suffix(8).reversed() {
             if item.id == lastSyncedMessageID { break }
-            guard !item.content.isEmpty else { continue }
+            guard !item.content.isEmpty, !(item.author == EngineID.workbuddy.displayName && WorkBuddyReply.contaminated(item.content)) else { continue }
             let prefix = String(item.author.prefix(64)) + ": "
             let available = remaining - prefix.utf8.count
             guard available >= 4 else { break }
@@ -685,6 +688,10 @@ public actor RitaRuntimeCore {
         }
         guard !lines.isEmpty else { return prompt }
         return lines.reversed().joined(separator: "\n") + "\n\n当前请求：\n" + prompt
+    }
+
+    public static func publicWorkBuddyReply(_ text: String) -> String {
+        WorkBuddyReply.contaminated(text) ? WorkBuddyReply.invalid : text
     }
 
     public static func groupPrompt(_ prompt: String, member: String) -> String {
@@ -948,33 +955,52 @@ public actor RitaRuntimeCore {
 
 extension RitaRuntimeCore {
     // Only a complete PASS can suppress a voluntary turn. Hold its possible prefix across CLI chunks.
-    public func freeSpeechEvents(_ engine: EngineID, model: String?, prompt: String) -> AsyncThrowingStream<CLIStreamEvent, Error> {
+    public func freeSpeechEvents(_ engine: EngineID, model: String?, prompt: String, required: Bool = false) -> AsyncThrowingStream<CLIStreamEvent, Error> {
         AsyncThrowingStream { sink in
             let task = Task {
                 let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 do {
                     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
                     defer { try? FileManager.default.removeItem(at: scratch) }
-                    let events = await self.streamEngineEvents(engine: engine, prompt: prompt,
-                        workingDirectory: scratch.path, model: model, permissionMode: .ask, discussion: true)
-                    var prefix = ""
-                    var speaking = false
-                    for try await event in events {
+                    let instruction = "当前是 Rita 群聊只读发言，临时目录不是项目。只根据已提供的信息直接回答，默认用中文。不要调用工具、预告操作或输出内部标记，缺少源码时说明依据范围。\n"
+                    for attempt in 0...1 {
                         try Task.checkCancellation()
-                        switch event {
-                        case .sessionID: continue
-                        case .text(let chunk) where !speaking:
-                            prefix += chunk
+                        let input = (attempt == 0 ? "" : "上一轮没有有效正文，请只输出简短的最终答复。\n") + instruction + prompt
+                        let events = await self.streamEngineEvents(engine: engine, prompt: input,
+                            workingDirectory: scratch.path, model: model, permissionMode: .ask,
+                            discussion: true, discussionIdle: engine == .dsh ? .seconds(45) : nil)
+                        var prefix = ""
+                        var speaking = false
+                        do {
+                            for try await event in events {
+                                try Task.checkCancellation()
+                                switch event {
+                                case .sessionID: continue
+                                case .text(let chunk) where !speaking:
+                                    prefix += chunk
+                                    let token = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if token.isEmpty || "[PASS]".hasPrefix(token) { continue }
+                                    speaking = true
+                                    sink.yield(.text(prefix))
+                                case .error(let message):
+                                    throw CLIRunnerError.processFailed(exitCode: 1, stderr: message)
+                                default: sink.yield(event)
+                                }
+                            }
+                            try Task.checkCancellation()
+                            if speaking { break }
                             let token = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if prefix.utf8.count <= 128 && "[PASS]".hasPrefix(token) { continue }
-                            speaking = true
-                            sink.yield(.text(prefix))
-                        default: sink.yield(event)
+                            if token == "[PASS]" && !required { break }
+                            if !token.isEmpty && token != "[PASS]" { sink.yield(.text(prefix)); break }
+                            if attempt == 1 {
+                                throw CLIRunnerError.processFailed(exitCode: 1, stderr: "\(engine.displayName) 两次均未返回有效正文。")
+                            }
+                        } catch let CLIRunnerError.processFailed(code, detail) {
+                            // Only isolated read-only listeners may retry before publishing anything.
+                            guard attempt == 0, !speaking,
+                                  (engine == .dsh && code == 124) || (engine == .workbuddy && detail.contains(WorkBuddyReply.invalid))
+                            else { throw CLIRunnerError.processFailed(exitCode: code, stderr: detail) }
                         }
-                    }
-                    if !speaking && prefix.trimmingCharacters(in: .whitespacesAndNewlines) != "[PASS]" {
-                        try Self.requireChatReply(prefix)
-                        sink.yield(.text(prefix))
                     }
                     sink.finish()
                 } catch { sink.finish(throwing: error) }

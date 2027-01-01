@@ -63,6 +63,36 @@ final class ConversationInteractionTests: XCTestCase {
         }
     }
 
+    func testFastMouseSelectionAcrossMarkdown() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 260),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: RitaMarkdownView(markdown: "## 标题\n\n第一段 **重点**\n\n第二段内容"))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        func reader(_ view: NSView) -> SelectableReply.Reader? {
+            if let r = view as? SelectableReply.Reader { return r }
+            for child in view.subviews { if let r = reader(child) { return r } }
+            return nil
+        }
+        let view = try XCTUnwrap(reader(host))
+        XCTAssertGreaterThan(view.bounds.height, 40)
+        func mouse(_ kind: NSEvent.EventType, _ point: NSPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: view.convert(point, to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        let end = NSPoint(x: view.bounds.width - 4, y: view.bounds.height - 4)
+        let down = try mouse(.leftMouseDown, NSPoint(x: 1, y: 6))
+        NSApp.postEvent(try mouse(.leftMouseUp, end), atStart: true)
+        NSApp.postEvent(try mouse(.leftMouseDragged, end), atStart: true)
+        view.mouseDown(with: down)
+        XCTAssertEqual((view.string as NSString).substring(with: view.selectedRange()), "标题\n第一段 重点\n第二段内容")
+    }
+
     func testFreeSpeechAndOffice() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -72,7 +102,10 @@ final class ConversationInteractionTests: XCTestCase {
         #!/bin/sh
         case "$*" in
           *"只返回 ID"* ) exit 1;;
-          *"两种观点"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'
+          *"群内点名"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'
+                         echo '{"type":"result","result":"second"}';;
+          *"两种观点"*) sleep 1
+                         echo '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}'
                          echo '{"type":"result","result":"second"}';;
           *) echo '{"type":"item.completed","item":{"type":"agent_message","text":"[PASS]"}}'
              echo '{"type":"result","result":"fixture"}';;
@@ -87,7 +120,10 @@ final class ConversationInteractionTests: XCTestCase {
         let core = try RitaRuntimeCore(config: config, prober: prober)
         let project = try await core.createProject(CreateProjectRequest(name: "Test", rootPath: root.path))
         let thread = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
-        let store = AppStore(runtimeCore: core)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(runtimeCore: core, panelDefaults: defaults)
         store.projects = [project]
         store.threads = [thread]
         store.selectedProjectID = project.id
@@ -108,12 +144,6 @@ final class ConversationInteractionTests: XCTestCase {
         await store.sendMessage()
         XCTAssertNotNil(store.currentThreadError)
         XCTAssertEqual(store.currentMessages.count, 2)
-        store.composerText = "两种观点"
-        await store.sendMessage()
-        for _ in 0..<100 where store.isStreaming { try await Task.sleep(for: .milliseconds(30)) }
-        let parallel = store.currentMessages.suffix(2)
-        XCTAssertEqual(Set(parallel.compactMap(\.engineID)), [.claude, .codex])
-        XCTAssertEqual(Set(parallel.map(\.content)), ["first", "second"])
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -121,6 +151,28 @@ final class ConversationInteractionTests: XCTestCase {
         defer { window.close() }
         window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)
+        store.composerText = "两种观点"
+        await store.sendMessage()
+        store.composerText = "告诉我你们是啥模型"
+        let queue = try await control(.button, label: L10n.pick("排到下一条", "Queue next"))
+        _ = queue.accessibilityPerformPress?()
+        for _ in 0..<30 where store.queuedPreview == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(store.queuedPreview, "告诉我你们是啥模型")
+        for prompt in ["discard", "你们都报数"] {
+            store.composerText = prompt
+            await store.sendMessage()
+        }
+        store.cancelNextTurn(at: 1)
+        XCTAssertEqual(store.queuedPreviews, ["告诉我你们是啥模型", "你们都报数"])
+        for _ in 0..<200 where store.isStreaming || store.isSending || store.queuedPreview != nil {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let allRuns = try await core.listRuns(threadID: thread.id)
+        XCTAssertEqual(allRuns.count, 8)
+        XCTAssertEqual(store.currentMessages.filter { $0.role == .user }.suffix(2).map(\.content), ["告诉我你们是啥模型", "你们都报数"])
+        let parallel = store.currentMessages.suffix(2)
+        XCTAssertEqual(Set(parallel.compactMap(\.engineID)), [.claude, .codex])
+        XCTAssertEqual(Set(parallel.map(\.content)), ["first", "second"])
         let roster = try await control(.button, label: L10n.pick("群聊成员", "Group Members"))
         _ = roster.accessibilityPerformPress?()
         _ = try await control(.button, label: L10n.pick("全部加入", "Add All"))
@@ -132,7 +184,27 @@ final class ConversationInteractionTests: XCTestCase {
         for _ in 0..<100 {
             try await Task.sleep(for: .milliseconds(50))
             let loaded = NSApp.windows.filter(\.isVisible).compactMap(\.contentView).contains { containsOffice($0) }
-            if loaded == animated { return }
+            if loaded == animated {
+                let edit = try await control(.button, label: L10n.pick("编辑 Codex 的群名片", "Edit Codex group profile"))
+                _ = edit.accessibilityPerformPress?()
+                try await enter("大肥鱼", in: L10n.pick("群昵称", "Group nickname"))
+                let done = try await control(.button, label: L10n.pick("完成", "Done"))
+                _ = done.accessibilityPerformPress?()
+                for _ in 0..<50 where store.roomName(.codex, in: thread.id) != "大肥鱼" { try await Task.sleep(for: .milliseconds(20)) }
+                XCTAssertEqual(store.roomName(.codex, in: thread.id), "大肥鱼")
+                XCTAssertEqual(store.resolveMentionTarget(from: "@大肥鱼 hello").bot?.engineID, .codex)
+                XCTAssertEqual(store.collaborationRoute("@大肥鱼 @Claude hello", in: thread.id).parallel, [.codex, .claude])
+                let other = try await core.store.createThread(ThreadRecord(projectID: project.id, title: "Second"))
+                XCTAssertEqual(store.roomName(.codex, in: other.id), "Codex")
+                try await store.saveCard(RoomCard(nickname: "大肥鱼", prompt: "ROLE_TEST"), engine: .codex, in: thread.id)
+                let restored = AppStore(panelDefaults: defaults)
+                XCTAssertEqual(restored.roomName(.codex, in: thread.id), "大肥鱼")
+                XCTAssertTrue(restored.roomInstruction(.codex, in: thread.id).contains("ROLE_TEST"))
+                XCTAssertTrue(store.roomInstruction(.claude, in: thread.id).isEmpty)
+                XCTAssertTrue(store.roomInstruction(.codex, in: other.id).isEmpty)
+                try await store.saveCard(RoomCard(), engine: .codex, in: thread.id)
+                return
+            }
         }
         XCTFail("Room scene visibility mismatch, expected animation: \(animated)")
     }

@@ -407,55 +407,35 @@ struct RitaMarkdownView: View {
         let blocks = parser.blocks(for: markdown)
 
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(blocks) { block in
-                let grouped = block.id > 0 && block.isListItem && blocks[block.id - 1].isListItem
-                renderBlock(block)
-                    .padding(.top, block.id == 0 ? 0 : (grouped ? 4 : 13) * scale)
+            ForEach(sections(blocks), id: \.startIndex) { section in
+                render(section)
+                    .padding(.top, section.startIndex == 0 ? 0 : 13 * scale)
             }
         }
         .lineLimit(nil)
     }
 
-    @ViewBuilder
-    private func renderBlock(_ block: MarkdownBlock) -> some View {
-        switch block {
-        case .heading(_, let level, let text):
-            VStack(alignment: .leading, spacing: 4) {
-                InlineMarkdown(raw: text).equatable()
-                    .font(.system(size: (level == 1 ? 21 : level == 2 ? 17 : level == 3 ? 15 : 13) * scale,
-                                  weight: level == 1 ? .bold : .semibold))
-                    .foregroundStyle(level <= 3 ? .primary : .secondary)
-                    .textSelection(.enabled)
-                if level == 1 {
-                    Divider().opacity(0.3)
-                }
+    private func sections(_ blocks: [MarkdownBlock]) -> [ArraySlice<MarkdownBlock>] {
+        var result = [ArraySlice<MarkdownBlock>]()
+        var start = 0
+        for (i, block) in blocks.enumerated() {
+            switch block {
+            case .code, .table, .divider, .blockquote:
+                if start < i { result.append(blocks[start..<i]) }
+                result.append(blocks[i...i])
+                start = i + 1
+            default: break
             }
+        }
+        if start < blocks.count { result.append(blocks[start...]) }
+        return result
+    }
 
+    @ViewBuilder
+    private func render(_ section: ArraySlice<MarkdownBlock>) -> some View {
+        switch section[section.startIndex] {
         case .code(_, let lang, let code):
             CodeBlockCard(language: lang, code: code).equatable()
-
-        case .bullet(_, let text), .numbered(_, _, let text):
-            let marker = text.prefix(4).lowercased()
-            let task = marker == "[x] " || marker == "[ ] "
-            HStack(alignment: .firstTextBaseline, spacing: 8 * scale) {
-                Group {
-                    if task {
-                        Image(systemName: marker == "[x] " ? "checkmark.square" : "square")
-                            .accessibilityLabel(marker == "[x] " ? L10n.pick("已完成", "Done") : L10n.pick("待办", "To do"))
-                    } else if case .numbered(_, let number, _) = block {
-                        Text("\(number).").monospacedDigit()
-                    } else {
-                        Text("•")
-                    }
-                }
-                .fixedSize()
-                .frame(minWidth: 20 * scale, alignment: .trailing)
-                InlineMarkdown(raw: task ? String(text.dropFirst(4)) : text).equatable()
-                    .lineSpacing(5 * scale)
-                    .textSelection(.enabled)
-            }
-            .font(.system(size: 14 * scale))
-            .foregroundStyle(.primary)
 
         case .blockquote(_, let text):
             HStack(alignment: .top, spacing: 10) {
@@ -486,12 +466,9 @@ struct RitaMarkdownView: View {
             MarkdownTableView(headers: headers, rows: rows).equatable()
                 .padding(.vertical, 5)
 
-        case .paragraph(_, let text):
-            InlineMarkdown(raw: text).equatable()
-                .font(.system(size: 14 * scale))
-                .foregroundStyle(.primary)
-                .lineSpacing(5 * scale)
-                .textSelection(.enabled)
+        default:
+            SelectableReply(blocks: section, scale: scale)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

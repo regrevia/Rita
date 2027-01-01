@@ -147,3 +147,37 @@ actor ClaudeUsage {
             .map(\.0).min { $0.remaining < $1.remaining }
     }
 }
+
+/// CodeBuddy reports the cost of one turn, never an account balance.
+final class WorkBuddyMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var credits: Double?
+    var lastCost: Double? { lock.withLock { credits } }
+
+    func record(_ line: String) {
+        struct Event: Decodable {
+            struct Metadata: Decodable {
+                struct Turn: Decodable {
+                    struct Total: Decodable { let credits: Double?; let creditStatus: String? }
+                    let scope: String
+                    let total: Total
+                }
+                enum CodingKeys: String, CodingKey { case turn = "codebuddy.ai/turnUsage" }
+                let turn: Turn?
+            }
+            let type: String
+            let _meta: Metadata?
+        }
+        guard let event = try? JSONDecoder().decode(Event.self, from: Data(line.utf8)),
+              event.type == "result" else { return }
+        let turn = event._meta?.turn
+        lock.withLock {
+            guard turn?.scope == "turn", turn?.total.creditStatus == "known",
+                  let amount = turn?.total.credits, amount.isFinite, amount >= 0 else {
+                credits = nil
+                return
+            }
+            credits = amount
+        }
+    }
+}

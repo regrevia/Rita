@@ -218,8 +218,12 @@ struct QuotaPopoverView: View {
             } else if engine.id == .workbuddy {
                 if let usage { balance(usage) }
                 Button { openURL(plansURL) } label: {
-                    if usage == nil {
-                        Text(L10n.pick("查看积分", "View credits")).font(.subheadline)
+                    if usage == nil, let cost = store.lastWorkBuddyCost {
+                        let amount = cost.formatted(.number.precision(.fractionLength(0...6)))
+                        Text(L10n.pick("上次用 \(amount) 积分", "Last used \(amount) credits"))
+                            .font(.subheadline.monospacedDigit()).foregroundStyle(.primary)
+                    } else if usage == nil {
+                        Text(L10n.pick("— 积分", "— credits")).font(.subheadline.monospacedDigit())
                     } else {
                         Image(systemName: "arrow.up.right")
                     }

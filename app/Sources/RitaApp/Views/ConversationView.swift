@@ -44,6 +44,7 @@ struct ConversationView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.ritaScale) private var scale
     @FocusState private var composerFocused: Bool
+    @State private var editingMember: EngineID?
     @State private var showInvitePopover = false
     @State private var showTokenPie = false
     @State private var showModels = false
@@ -300,8 +301,9 @@ struct ConversationView: View {
     private func roomMembersButton(threadID: String) -> some View {
         let members = store.roomMembers(for: threadID)
         let title = L10n.pick("群聊成员", "Group Members")
-        let names = members.map(\.displayName).joined(separator: L10n.pick("、", ", "))
+        let names = members.map { store.roomName($0, in: threadID) }.joined(separator: L10n.pick("、", ", "))
         return Button {
+            editingMember = nil
             showInvitePopover.toggle()
         } label: {
             HStack(spacing: -6 * scale) {
@@ -323,33 +325,45 @@ struct ConversationView: View {
         .accessibilityValue(names)
         .help(names)
         .popover(isPresented: $showInvitePopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
-            RitaMenuList(width: 316 * scale) {
-                RoomOffice(store: store, threadID: threadID)
-                HStack {
-                    RitaMenuSectionHeader(title)
-                    Spacer()
-                    RitaIconButton("person.2.badge.plus", help: L10n.pick("全部加入", "Add All")) {
-                        editMembers { await store.ensureRoomMembers(EngineID.allCases, in: threadID) }
+            if let engine = editingMember {
+                RoomCardEditor(store: store, threadID: threadID, engine: engine,
+                               draft: store.roomCards[threadID]?[engine.rawValue] ?? RoomCard()) { editingMember = nil }
+            } else {
+                RitaMenuList(width: 316 * scale) {
+                    RoomOffice(store: store, threadID: threadID)
+                    HStack {
+                        RitaMenuSectionHeader(title)
+                        Spacer()
+                        RitaIconButton("person.2.badge.plus", help: L10n.pick("全部加入", "Add All")) {
+                            editMembers { await store.ensureRoomMembers(EngineID.allCases, in: threadID) }
+                        }
+                        .padding(.trailing, 8)
+                        .disabled(members.count == EngineID.allCases.count)
                     }
-                    .padding(.trailing, 8)
-                    .disabled(members.count == EngineID.allCases.count)
-                }
-                ForEach(EngineID.allCases) { engine in
-                    let inRoom = members.contains(engine)
-                    RitaMenuRow(title: engine.displayName, isSelected: inRoom) {
-                        editMembers { await store.toggleRoomMember(engine, in: threadID) }
-                    } leading: {
-                        EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
-                    } trailing: {
-                        if inRoom {
-                            ActivityLabel(running: store.runningMemberIDs.contains("engine:\(engine.rawValue)"))
+                    ForEach(EngineID.allCases) { engine in
+                        let inRoom = members.contains(engine)
+                        HStack(spacing: 2) {
+                            RitaMenuRow(title: store.roomName(engine, in: threadID), isSelected: inRoom) {
+                                editMembers { await store.toggleRoomMember(engine, in: threadID) }
+                            } leading: {
+                                EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
+                            } trailing: {
+                                if inRoom {
+                                    ActivityLabel(running: store.runningMemberIDs.contains("engine:\(engine.rawValue)"))
+                                }
+                            }
+                            .accessibilityAddTraits(inRoom ? .isSelected : [])
+                            .disabled(inRoom && members.count == 1)
+                            if inRoom {
+                                RitaIconButton("pencil", help: L10n.pick("编辑 \(engine.displayName) 的群名片", "Edit \(engine.displayName) group profile")) {
+                                    editingMember = engine
+                                }.disabled(store.isStreaming || store.isSending || store.queuedPreview != nil)
+                            }
                         }
                     }
-                    .accessibilityAddTraits(inRoom ? .isSelected : [])
-                    .disabled(inRoom && members.count == 1)
                 }
+                .disabled(savingMembers)
             }
-            .disabled(savingMembers)
         }
     }
 
@@ -436,7 +450,7 @@ struct ConversationView: View {
             || "所有人".contains(query)
             || "全体".contains(query)
             || "全部".contains(query))
-        let matches = store.bots.filter { bot in
+        let matches = store.roomBots.filter { bot in
             if choosing, let id = groupThreadID, !store.canChooseSpeaker(bot, in: id) { return false }
             return query.isEmpty || bot.name.lowercased().contains(query) || (bot.engineID?.rawValue.contains(query) ?? false)
         }
@@ -614,6 +628,17 @@ struct ConversationView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityLabel(L10n.pick("下一条", "Next"))
                         Text(preview).lineLimit(1).truncationMode(.tail)
+                        if store.queuedPreviews.count > 1 {
+                            Menu {
+                                ForEach(Array(store.queuedPreviews.enumerated()), id: \.offset) { index, text in
+                                    Button { store.cancelNextTurn(at: index) } label: {
+                                        Label(L10n.pick("取消", "Cancel") + " " + String(text.prefix(48)), systemImage: "xmark")
+                                    }
+                                }
+                            } label: {
+                                Text("+\(store.queuedPreviews.count - 1)")
+                            }.fixedSize()
+                        }
                         Spacer()
                         if !store.isStreaming {
                             RitaIconButton("arrow.up", help: L10n.pick("发送下一条", "Send next")) { Task { await store.sendNextTurn(in: id) } }
@@ -706,7 +731,7 @@ struct ConversationView: View {
                     }
                     let isEmptyInput = store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && store.pendingAttachments.isEmpty
-                    if !runningRelay && store.queuedPreview == nil && (!store.isStreaming || (store.canQueue && !isEmptyInput)) {
+                    if (!runningRelay && !store.canQueue) || (store.canQueue && !isEmptyInput) {
                         if isEmptyInput, let relay = activityRelay, relay.canResume {
                             let paused = relay.stopReason == .humanInterrupt
                             let action = paused ? L10n.pick("继续接力", "Resume relay") : L10n.pick("重试当前成员", "Retry current agent")
@@ -971,7 +996,7 @@ private struct ThreadModelPicker: View {
     @State private var failed = false
 
     private var targets: [RitaBotProfile] {
-        isGroup ? store.bots : [initial].compactMap { $0 }
+        isGroup ? store.roomBots : [initial].compactMap { $0 }
     }
 
     private var selectedBot: RitaBotProfile? {
@@ -1172,7 +1197,7 @@ private struct AgentActivity: View {
         let running = store.runningMemberIDs
         if expanded || !running.isEmpty {
             let room = group ? store.roomMembers(for: threadID) : []
-            let members = store.bots.filter { running.contains($0.id) || $0.engineID.map(room.contains) == true }
+            let members = store.roomBots.filter { running.contains($0.id) || $0.engineID.map(room.contains) == true }
             let active = members.filter { running.contains($0.id) }
             let title = L10n.pick("Agent 活动", "Agent activity")
             VStack(spacing: 0) {
@@ -1381,12 +1406,7 @@ struct ReplyDocument: View {
             if expanded {
                 RitaMarkdownView(markdown: text)
             } else {
-                InlineMarkdown(raw: excerpt)
-                    .font(.system(size: 14 * scale))
-                    .lineSpacing(4 * scale)
-                    .lineLimit(5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                SelectableReply(blocks: [.paragraph(id: 0, text: excerpt)], scale: scale, lineLimit: 5)
             }
             HStack(spacing: 8) {
                 if let attachment {

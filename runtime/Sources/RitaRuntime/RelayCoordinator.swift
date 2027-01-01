@@ -148,7 +148,7 @@ public actor RelayCoordinator {
 
     /// A read-only barrier. All members see the same input, then publish in plan order.
     public func discussStep(_ run: RelayRunRecord, models: [EngineID: String], context: String,
-                            core: RitaRuntimeCore, nextSpeaker: @escaping @Sendable () async -> String? = { nil }) async throws -> (RelayRunRecord, [MessageRecord]) {
+                            core: RitaRuntimeCore, instructions: [EngineID: String] = [:], nextSpeaker: @escaping @Sendable () async -> String? = { nil }) async throws -> (RelayRunRecord, [MessageRecord]) {
         try await turnSerializer.withLock(key: "relay:\(run.id)") { [store] in
             guard let flow = RoundWorkflow(run.participants), run.currentRound <= flow.discussions,
                   let live = try await store.getActiveRelayRun(threadID: run.threadID),
@@ -163,7 +163,7 @@ public actor RelayCoordinator {
                 let replies = try await withThrowingTaskGroup(of: (Int, String).self) { group in
                     for (index, reader) in reads.enumerated() {
                         guard let engine = reader.engineID else { throw CancellationError() }
-                        let prompt = RelayLifecycle.buildRelayPromptHarness(run: run, participant: reader,
+                        let prompt = (instructions[engine] ?? "") + RelayLifecycle.buildRelayPromptHarness(run: run, participant: reader,
                                                                           deltaContext: context, gitDiffStat: nil)
                         group.addTask {
                             let text = try await core.readOnlyReply(engine, model: models[engine], prompt: prompt, timeout: 100)

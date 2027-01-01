@@ -272,7 +272,7 @@ struct RoomOffice: View {
             let running = store.runningMemberIDs(in: threadID)
             let room = store.roomMembers(for: threadID)
             let relay = store.activeRelayByThread[threadID]
-            let rows = store.bots.compactMap { bot -> OfficeMember? in
+            let rows = store.roomBots.compactMap { bot -> OfficeMember? in
                 guard running.contains(bot.id) || bot.engineID.map(room.contains) == true else { return nil }
                 let waiting = relay?.status == .waitingUser && relay?.stopReason == .needsUser && relay?.activeParticipantKey == bot.id
                 return OfficeMember(botID: bot.id, name: bot.name, agent: bot.engineID?.rawValue ?? "api",

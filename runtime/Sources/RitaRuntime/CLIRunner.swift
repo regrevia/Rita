@@ -121,6 +121,8 @@ enum CLIRetry {
 public struct CLIRunner: Sendable {
     var idleTimeout: Duration = .seconds(120)
     let claudeUsage = ClaudeUsage()
+    let workBuddyMeter = WorkBuddyMeter()
+    public var lastWorkBuddyCost: Double? { workBuddyMeter.lastCost }
     private let capacity = DiscussionCapacity()
     private let prober: EngineProber
     private let baseEnvironment: [String: String]
@@ -301,6 +303,8 @@ public struct CLIRunner: Sendable {
                 var stderrBuffer = Data()
                 var structuredErrors: [String] = []
                 var phase: AgentPhase?
+                var workBuddy = WorkBuddyReply()
+                var bufferedText = false
                 var emittedText = false
                 var pendingParagraph = false
                 var trailingBreaks = 0
@@ -314,14 +318,15 @@ public struct CLIRunner: Sendable {
             state.capturedSessionID = resumed
 
             let handleParsedLine: @Sendable (String) -> Void = { line in
+                if engine == .workbuddy && line.contains("\"result\"") { workBuddyMeter.record(line) }
                 if engine == .claude && line.contains("rate_limit_event") {
                     Task { await claudeUsage.record(line) }
                 }
                 let events = Self.extractStreamEvents(
                     engine: engine,
                     line: line,
-                    alreadyEmittedText: state.emittedText,
-                    onBlockStart: { state.pendingParagraph = state.emittedText },
+                    alreadyEmittedText: state.emittedText || state.bufferedText,
+                    onBlockStart: { state.pendingParagraph = state.emittedText || state.bufferedText },
                     onActivity: { state.observedActivity = true }
                 )
                 for ev in events {
@@ -339,10 +344,9 @@ public struct CLIRunner: Sendable {
                         }
                     case .text(let txt):
                         if !txt.isEmpty {
-                            if !state.emittedText, let sid = state.capturedSessionID { output.yield(.sessionID(sid)) }
                             state.lastProgress = .now
                             state.phase = .replying
-                            state.emittedText = true
+                            state.bufferedText = true
                             var chunk = txt
                             if state.pendingParagraph {
                                 let leading = txt.prefix(2).prefix(while: \.isNewline).count
@@ -355,7 +359,12 @@ public struct CLIRunner: Sendable {
                             } else {
                                 state.trailingBreaks = 0
                             }
-                            output.yield(.text(chunk))
+                            if engine == .workbuddy { chunk = state.workBuddy.consume(chunk) }
+                            if !chunk.isEmpty {
+                                if !state.emittedText, let sid = state.capturedSessionID { output.yield(.sessionID(sid)) }
+                                state.emittedText = true
+                                output.yield(.text(chunk))
+                            }
                         }
                     case .error(let msg):
                         if !msg.isEmpty && !state.structuredErrors.contains(msg) {
@@ -440,9 +449,18 @@ public struct CLIRunner: Sendable {
                 if !state.finished { consume(remOut, true) }
                 state.stderrBuffer.append(remErr)
                 let finalErr = String(decoding: state.stderrBuffer, as: UTF8.self)
+                if engine == .workbuddy, !state.finished {
+                    let tail = state.workBuddy.consume("", final: true)
+                    if !tail.isEmpty {
+                        if !state.emittedText, let sid = state.capturedSessionID { output.yield(.sessionID(sid)) }
+                        state.emittedText = true
+                        output.yield(.text(tail))
+                    }
+                    if state.workBuddy.rejected { state.structuredErrors.append(WorkBuddyReply.invalid) }
+                }
                 let structuredErrs = state.structuredErrors
                 let pendingSession = state.emittedText ? nil : state.capturedSessionID
-                let beforeWork = !state.emittedText && !state.observedActivity
+                let beforeWork = !state.emittedText && !state.bufferedText && !state.observedActivity
                 let alreadyFinished = state.finished
                 state.finished = true
                 state.lock.unlock()
