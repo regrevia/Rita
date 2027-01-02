@@ -2232,10 +2232,75 @@ final class AppStore {
         }
     }
 
-    func updateAPIBot(_ id: String, model: String, avatar: String?) async -> Bool {
+    private func localTools(for bot: APIBotRecord, thread: ThreadRecord, directory: String?,
+                            prompt: String, replyID: String) -> APILocalTools? {
+        let policy = apiAccess(bot.id)
+        guard policy.mode != .chat, let directory,
+              thread.worktreePath == nil || thread.worktreePath == directory,
+              prompt.range(of: "不调用工具|禁用工具|不要调用工具|不使用工具|no tools", options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+        let readOnly = BotPermissionMode.requiresReadOnly(prompt)
+        return APILocalTools(policy: policy, directory: directory, readOnly: readOnly, authorize: { [weak self] tool, value in
+            guard let self else { return false }
+            return await self.authorizeTool(bot, policy: policy, thread: thread.id, replyID: replyID,
+                                            directory: directory, tool: tool, value: value)
+        }, activity: { [weak self] signal in
+            await self?.recordTool(signal, member: "api:" + bot.id, thread: thread.id)
+        })
+    }
+
+    private func authorizeTool(_ bot: APIBotRecord, policy: APIToolPolicy, thread: String, replyID: String,
+                               directory: String, tool: APITool, value: String) async -> Bool {
+        func current() -> Bool {
+            !Task.isCancelled && apiAccess(bot.id) == policy && apiBots.contains(bot) &&
+                memberClocks[thread]?["api:" + bot.id]?.id == replyID && isRunning(thread)
+        }
+        guard current() else { return false }
+        if policy.mode == .automatic { return true }
+        guard policy.mode == .ask, let window = NSApp.mainWindow, window.attachedSheet == nil else { return false }
+        let alert = NSAlert()
+        let action = switch tool {
+        case .shell: L10n.pick("执行本机命令", "Run local command")
+        case .list_directory: L10n.pick("查看目录", "List directory")
+        case .read_file: L10n.pick("读取文件", "Read file")
+        }
+        alert.messageText = bot.name + L10n.pick(" 请求", " requests ") + action
+        alert.informativeText = directory + "\n" + L10n.pick("结果将发送给模型。", "Results will be sent to the model.")
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: 105))
+        let text = NSTextView(frame: scroll.bounds)
+        text.isEditable = false
+        text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.string = value
+        scroll.documentView = text
+        scroll.hasVerticalScroller = true
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: L10n.pick("拒绝", "Deny"))
+        alert.addButton(withTitle: L10n.pick("允许一次", "Allow once"))
+        let sheet = alert.window
+        let result = await withTaskCancellationHandler {
+            await alert.beginSheetModal(for: window)
+        } onCancel: {
+            Task { @MainActor in
+                if let parent = sheet.sheetParent { parent.endSheet(sheet, returnCode: .cancel) }
+            }
+        }
+        return result == .alertSecondButtonReturn && current()
+    }
+
+    func apiAccess(_ id: String) -> APIToolPolicy {
+        var policy = APIToolPolicy()
+        policy.mode = APIToolPolicy.Mode(rawValue: panelDefaults.string(forKey: "rita.apiTools." + id) ?? "") ?? .chat
+        return policy
+    }
+
+    private func setAPIAccess(_ access: APIToolPolicy, id: String) {
+        panelDefaults.set(access.mode.rawValue, forKey: "rita.apiTools." + id)
+    }
+
+    func updateAPIBot(_ id: String, model: String, avatar: String?, access: APIToolPolicy? = nil) async -> Bool {
         guard let core = runtimeCore else { return false }
         do {
             try await core.store.updateAPIBotModel(id: id, model: model)
+            if let access { setAPIAccess(access, id: id) }
             apiBots = try await core.listAPIBots()
             if let avatar { await setAgentAvatar(id: "api:" + id, avatar: avatar) }
             return true
@@ -2252,7 +2317,8 @@ final class AppStore {
         defaultModel: String?,
         apiKey: String?,
         discoveredModels: [String] = [],
-        avatar: String? = nil
+        avatar: String? = nil,
+        access: APIToolPolicy = APIToolPolicy()
     ) async -> Bool {
         guard let core = runtimeCore else { return false }
         do {
@@ -2268,6 +2334,7 @@ final class AppStore {
             if let avatar, !avatar.isEmpty {
                 await setAgentAvatar(id: "api:\(bot.id)", avatar: avatar)
             }
+            setAPIAccess(access, id: bot.id)
             apiModelCatalogs[bot.id] = discoveredModels
             apiBots.insert(bot, at: 0)
             activeAPIBotID = bot.id
@@ -3200,7 +3267,9 @@ final class AppStore {
                 if let bot = selectedBot {
                     var effectiveTurns = history.filter { !$0.content.isEmpty }.map { ChatTurn(role: $0.role.rawValue, content: $0.content) }
                     effectiveTurns.append(ChatTurn(role: "user", content: hookedPrompt))
-                    let stream = try await core.streamAPIBot(bot: bot, turns: effectiveTurns, modelOverride: chosenModel)
+                    let tools = automated ? nil : self.localTools(for: bot, thread: thread, directory: workingDir,
+                                                                   prompt: trimmed, replyID: assistantMsgID)
+                    let stream = try await core.streamAPIBot(bot: bot, turns: effectiveTurns, modelOverride: chosenModel, tools: tools)
                     for try await chunk in stream {
                         if Task.isCancelled { break }
                         accumulated.append(chunk)

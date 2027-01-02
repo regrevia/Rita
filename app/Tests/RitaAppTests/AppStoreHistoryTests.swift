@@ -264,6 +264,32 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertTrue(store.isDirectBotThread(direct))
     }
 
+    func testAPILocalToolModesPersistPerAgent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let core = try makeCore(root: root, databaseURL: root.appendingPathComponent("room.sqlite"))
+        let store = AppStore(runtimeCore: core, panelDefaults: defaults)
+        let saved = await store.createAPIBot(name: "Fixture", baseURL: "https://example.invalid", apiProtocol: .responses,
+            defaultModel: "test", apiKey: nil)
+        XCTAssertTrue(saved)
+        let id = try XCTUnwrap(store.apiBots.first?.id)
+        XCTAssertEqual(store.apiAccess(id).mode, .chat)
+        for mode in [APIToolPolicy.Mode.ask, .automatic, .chat] {
+            var access = APIToolPolicy()
+            access.mode = mode
+            let ok = await store.updateAPIBot(id, model: "test", avatar: nil, access: access)
+            XCTAssertTrue(ok)
+            let restored = AppStore(runtimeCore: core, panelDefaults: defaults)
+            XCTAssertEqual(restored.apiAccess(id).mode, mode)
+            XCTAssertEqual(restored.apiAccess("another").mode, .chat)
+        }
+    }
+
     func testCustomAPIRoomMembershipAndModel() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import RitaProtocol
+import RitaRuntime
 
 struct MemorySwitches: View {
     @Binding var projectMemory: Bool
@@ -163,6 +164,7 @@ struct APIBotSettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
+    @State private var access = APIToolPolicy()
     @State private var selectedAvatar = "sparkles"
     @State private var baseURL = "https://api.openai.com/v1"
     @State private var apiProtocol: APIBotProtocol = .chatCompletions
@@ -234,6 +236,19 @@ struct APIBotSettingsView: View {
                         Text(validationError).font(.caption).foregroundStyle(RitaPalette.statusError)
                     }
                 }
+                Section {
+                    Picker(L10n.pick("本地工具", "Local tools"), selection: $access.mode) {
+                        Text(L10n.pick("仅对话", "Chat only")).tag(APIToolPolicy.Mode.chat)
+                        Text(L10n.pick("逐次确认", "Ask each time")).tag(APIToolPolicy.Mode.ask)
+                        Text(L10n.pick("全自动", "Automatic")).tag(APIToolPolicy.Mode.automatic)
+                    }.pickerStyle(.segmented)
+                } footer: {
+                    if access.mode != .chat {
+                        Text(access.mode == .ask
+                            ? L10n.pick("列目录、读文件和执行命令前先询问。结果会发给模型。", "Ask before listing, reading or running commands. Results go to the model.")
+                            : L10n.pick("无需确认即可执行本机命令，可能修改项目外文件。结果会发给模型。", "Commands run without confirmation and may modify files outside the project. Results go to the model."))
+                    }
+                }
             }
             .formStyle(.grouped)
             .disabled(savingAgent)
@@ -250,10 +265,11 @@ struct APIBotSettingsView: View {
                 .keyboardShortcut(.defaultAction)
             }.padding(14)
         }
-        .frame(width: 520, height: 440)
+        .frame(width: 520, height: editing == nil ? 540 : 440)
         .interactiveDismissDisabled(savingAgent)
         .onAppear {
             guard let editing else { return }
+            access = store.apiAccess(editing.id)
             name = editing.name
             baseURL = editing.baseURL
             defaultModel = editing.defaultModel ?? ""
@@ -346,11 +362,11 @@ struct APIBotSettingsView: View {
         }
         let ok: Bool
         if let editing {
-            ok = await store.updateAPIBot(editing.id, model: model, avatar: copiedAvatar?.path)
+            ok = await store.updateAPIBot(editing.id, model: model, avatar: copiedAvatar?.path, access: access)
         } else {
             ok = await store.createAPIBot(name: trimmedName, baseURL: trimmedURL, apiProtocol: apiProtocol,
                 defaultModel: model, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-                discoveredModels: discoveredModels, avatar: copiedAvatar?.path ?? selectedAvatar)
+                discoveredModels: discoveredModels, avatar: copiedAvatar?.path ?? selectedAvatar, access: access)
         }
         if ok {
             apiKey = ""

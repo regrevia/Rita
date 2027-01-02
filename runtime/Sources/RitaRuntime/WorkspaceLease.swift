@@ -54,7 +54,7 @@ public final class WorkspaceLease: Sendable {
     }
 
     public static func acquire(
-        directory: String?, engine: EngineID, resumeSessionID: String?,
+        directory: String?, engine: EngineID?, resumeSessionID: String?,
         permissionMode: BotPermissionMode = .ask, existing: WorkspaceLease? = nil,
         checkWaiting: @Sendable () async throws -> Void = {},
         waiting: @Sendable (Bool) async -> Void = { _ in }

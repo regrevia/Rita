@@ -781,14 +781,14 @@ public actor RitaRuntimeCore {
     public func streamAPIBot(
         bot: APIBotRecord,
         turns: [ChatTurn],
-        modelOverride _: String? = nil
+        modelOverride _: String? = nil, tools: APILocalTools? = nil
     ) async throws -> AsyncThrowingStream<String, Error> {
         // API agents own their model. Ignore stale conversation overrides from older clients.
         guard let saved = try await store.listAPIBots().first(where: { $0.id == bot.id }) else {
             throw APIBotRunnerError.missingModel
         }
         let apiKey = try await secretStore.getSecret(account: saved.keychainAccount)
-        return apiBotRunner.stream(bot: saved, apiKey: apiKey, turns: turns)
+        return apiBotRunner.stream(bot: saved, apiKey: apiKey, turns: turns, tools: tools)
     }
 
     // MARK: - Typed UI Slot Registry

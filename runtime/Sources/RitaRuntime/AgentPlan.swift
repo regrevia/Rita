@@ -68,7 +68,7 @@ public struct ToolActivity: Sendable, Equatable {
         "python", "python3", "pytest", "node", "npx", "yarn", "bun", "make", "xcodebuild", "xcrun",
         "swiftc", "ffprobe", "ffmpeg", "curl", "jq", "envoy", "rita", "echo", "date", "diff", "mkdir", "cp", "mv", "rm"
     ]
-    private static func preview(_ value: Any?) -> String? {
+    static func preview(_ value: Any?) -> String? {
         let raw = value as? String ?? (value as? [String])?.prefix(10).map { String($0.prefix(512)) }.joined(separator: " ")
         guard let raw else { return nil }
         var words = raw.prefix(512).split(whereSeparator: { $0.isWhitespace || "'\"".contains($0) })[...]
