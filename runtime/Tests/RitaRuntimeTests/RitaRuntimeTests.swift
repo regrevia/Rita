@@ -3083,29 +3083,31 @@ final class RitaRuntimeTests: XCTestCase {
             for try await _ in stream {}
         }
 
-        // Wait up to 1.5s for child process to write its real PID
-        var childPID: pid_t = 0
-        for _ in 0..<30 {
+        defer { streamTask.cancel() }
+        // Cold launch on a loaded runner can outlast the cancellation itself.
+        let startupDeadline = ContinuousClock.now + .seconds(10)
+        var observedPID: pid_t?
+        while ContinuousClock.now < startupDeadline {
             if let raw = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                let parsed = pid_t(raw), parsed > 0 {
-                childPID = parsed
+                observedPID = parsed
                 break
             }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTAssertGreaterThan(childPID, 0, "Real child process must have started and written its PID")
+        let childPID = try XCTUnwrap(observedPID, "Real child process must have started and written its PID")
         XCTAssertEqual(kill(childPID, 0), 0, "Child PID must be alive before cancellation")
 
         // Cancel the Swift task -> CLIRunner continuation.onTermination MUST terminate the real OS child PID!
         streamTask.cancel()
-        var died = false
-        for _ in 0..<20 {
-            if kill(childPID, 0) != 0 {
-                died = true
-                break
-            }
-            try await Task.sleep(nanoseconds: 50_000_000)
+        // CLIRunner escalates to SIGKILL after two seconds if graceful termination fails.
+        let stopDeadline = ContinuousClock.now + .seconds(4)
+        while kill(childPID, 0) == 0 && ContinuousClock.now < stopDeadline {
+            try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertTrue(died, "Real OS child process (PID \(childPID)) must be terminated upon Swift task cancellation")
+        let result = kill(childPID, 0)
+        let code = errno
+        XCTAssertEqual(result, -1)
+        XCTAssertEqual(code, ESRCH, "Child PID \(childPID) must be gone after cancellation")
     }
 }
