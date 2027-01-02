@@ -3,6 +3,9 @@ import CryptoKit
 import Security
 import LocalAuthentication
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 struct MobileLine: Codable, Identifiable, Equatable {
     let id: String
@@ -61,6 +64,7 @@ struct MobileTransfer {
 struct MobilePacket: Codable, Equatable {
     var action: String
     var deviceNumber: Int?
+    var deviceName: String?
     var revision: Int? = nil
     var ticket = UUID().uuidString
     var threadID: String?
@@ -168,6 +172,23 @@ struct Pairing {
 final class DeviceLink {
     let slot: Int
     let side: String
+    private(set) var alias = ""
+    private(set) var reportedName = ""
+    var deviceName: String { alias.isEmpty ? reportedName : alias }
+
+    func updateName(_ value: String, asAlias: Bool) {
+        let clean = String(value.components(separatedBy: .controlCharacters).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        if asAlias { alias = clean } else { reportedName = clean }
+        guard persist == nil else { return }
+        let key = asAlias ? "rita.mobile.alias.\(slot)" : "rita.mobile.name.\(slot)"
+        UserDefaults.standard.set(clean.isEmpty ? nil : clean, forKey: key)
+    }
+
+    private func clearNames() {
+        updateName("", asAlias: true)
+        updateName("", asAlias: false)
+    }
     private let endpoint: URL
     private let persist: ((Pairing?) -> Bool)?
     private(set) var session = UUID()
@@ -181,6 +202,10 @@ final class DeviceLink {
         self.side = side ?? "phone"
         #else
         self.side = side ?? "mac"
+        if persist == nil {
+            alias = UserDefaults.standard.string(forKey: "rita.mobile.alias.\(slot)") ?? ""
+            reportedName = UserDefaults.standard.string(forKey: "rita.mobile.name.\(slot)") ?? ""
+        }
         #endif
     }
     private(set) var paired = false
@@ -307,6 +332,7 @@ final class DeviceLink {
         #if os(macOS)
         if persist == nil { UserDefaults.standard.set(Self.signingRequirement(), forKey: Self.restorePreference) }
         #endif
+        clearNames()
         key = permanent
         paired = true
         connect()
@@ -325,6 +351,7 @@ final class DeviceLink {
 
     private func forget() {
         guard persist?(nil) ?? Pairing.save(nil, slot: slot) else { problem = true; return }
+        clearNames()
         suspend()
         paired = false
         key = nil
@@ -426,7 +453,11 @@ final class DeviceLink {
                                     try await sendPart(ticket: sentTicket, threadID: packet.threadID)
                                 } else if packet.action == "hello" {
                                     challenge = UUID().uuidString
-                                    try await send(MobilePacket(action: "sync", ticket: packet.ticket, prompt: challenge, tailUpdates: true))
+                                    var sync = MobilePacket(action: "sync", ticket: packet.ticket, prompt: challenge, tailUpdates: true)
+                                    #if os(iOS)
+                                    sync.deviceName = UIDevice.current.name
+                                    #endif
+                                    try await send(sync)
                                 } else if packet.action == "state", !challenge.isEmpty, packet.prompt == challenge, let next = packet.revision, next > revision {
                                     revision = next
                                     connected = true
@@ -448,6 +479,7 @@ final class DeviceLink {
                                     problem = update.error
                                 }
                             } else if packet.action == "sync", packet.ticket == challenge, !connected, !challenge.isEmpty {
+                                if let name = packet.deviceName { updateName(name, asAlias: false) }
                                 supportsTail = packet.tailUpdates == true
                                 challenge = packet.prompt
                                 connected = true
@@ -513,6 +545,7 @@ final class DeviceLink {
             transfer = MobileTransfer()
         }
         packet.deviceNumber = slot + 1
+        packet.deviceName = deviceName.isEmpty ? nil : deviceName
         packet.acknowledgedRequest = receivedTicket
         receivedTicket = nil
         packet.acceptsUploads = true

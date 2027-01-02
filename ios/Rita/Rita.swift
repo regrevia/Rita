@@ -47,7 +47,8 @@ struct Chat: View {
     @FocusState private var focused: Bool
     private var engine: String {
         let agents = link.state?.agents ?? []
-        return agents.contains(selected) ? selected : agents.first ?? ""
+        if selected.isEmpty { return agents.first ?? "" }
+        return agents.contains(selected) ? selected : ""
     }
 
     var body: some View {
@@ -118,7 +119,7 @@ struct Chat: View {
                         .disabled(!link.available)
                     }
                     Menu {
-                        if let number = link.state?.deviceNumber { Text("设备 \(number)") }
+                        if let number = link.state?.deviceNumber { Text(link.state?.deviceName ?? "设备 \(number)") }
                         Button("刷新", systemImage:"arrow.clockwise") {
                             link.suspend()
                             link.restore()
@@ -350,11 +351,14 @@ struct Chat: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
+                        Image(systemName: "at")
                         if !engine.isEmpty { AgentIcon(data: link.agentIcons[engine], name: engine) }
-                        Text(engine.isEmpty ? "无在线成员" : engine)
+                        Text(engine.isEmpty ? (state.agents.isEmpty ? "无在线成员" : "请重新选择") : engine)
                         Image(systemName: "chevron.up.chevron.down").font(.caption2)
                     }.font(.subheadline)
                 }
+                .accessibilityLabel("选择回复成员")
+                .accessibilityValue(engine)
                 Spacer()
                 Button {
                     if state.canStop { Task { await link.request("stop") } }

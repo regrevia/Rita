@@ -4200,7 +4200,7 @@ extension AppStore {
             if !targets.isEmpty || text.hasPrefix("@") {
                 return targets.allSatisfy(online.contains) ? targets : []
             }
-            return Array(online.prefix(1))
+            if command.engine.isEmpty { return Array(online.prefix(1)) }
         }
         return online.filter { $0.displayName == command.engine }
     }

@@ -202,8 +202,36 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(targets("@WorkBuddy 请报数"), [])
         XCTAssertEqual(targets("@DSH @Codex"), [])
         XCTAssertEqual(targets("@未知"), [])
+        store.threadParticipants[id] = ["codex", "antigravity"]
+        store.engines = [EngineID.codex, .antigravity].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        var request = MobilePacket(action: "send", threadID: id, prompt: "你好", engine: "Antigravity")
+        XCTAssertEqual(store.phoneTargets(request, in: f.thread), [.antigravity])
+        request.prompt = "@Codex 你好"
+        XCTAssertEqual(store.phoneTargets(request, in: f.thread), [.codex])
+        request.prompt = ""
+        XCTAssertEqual(store.phoneTargets(request, in: f.thread), [.antigravity])
+        store.engines.removeLast()
+        XCTAssertEqual(store.phoneTargets(request, in: f.thread), [])
+        request.engine = ""
+        XCTAssertEqual(store.phoneTargets(request, in: f.thread), [.codex])
         store.engines = []
         XCTAssertEqual(targets("@all"), [])
+    }
+
+    func testMobileDeviceNameSurvivesDisconnectButNotUnpair() async {
+        let device = DeviceLink(persist: { _ in true })
+        device.updateName(" iPhone\n", asAlias: false)
+        XCTAssertEqual(device.deviceName, "iPhone")
+        device.updateName("测试手机", asAlias: true)
+        device.updateName("iPhone", asAlias: false)
+        device.suspend()
+        XCTAssertEqual(device.deviceName, "测试手机")
+        device.updateName("", asAlias: true)
+        XCTAssertEqual(device.deviceName, "iPhone")
+        await device.unpair()
+        XCTAssertEqual(device.deviceName, "")
     }
 
     func testMobileEncryptedAttachmentTransfer() async throws {
