@@ -346,7 +346,9 @@ struct Chat: View {
                     ForEach(state.agents,id:\.self) { name in
                         Button { selections[id] = name } label: {
                             if name == engine { Label(name, systemImage: "checkmark") }
-                            else { Label { Text(name) } icon: { AgentIcon(data: link.agentIcons[name], name: name) } }
+                            else if let data = link.agentIcons[name], let image = UIImage(data: data) {
+                                Label { Text(name) } icon: { Image(uiImage: image).renderingMode(.original) }
+                            } else { Text(name) }
                         }
                     }
                 } label: {
