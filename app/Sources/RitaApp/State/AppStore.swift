@@ -431,6 +431,7 @@ final class AppStore {
     private var catalogDirty = false
     private var phoneUpdate: Task<Void, Never>?
     private var phoneDirty = false
+    @ObservationIgnored private var nextPhoneFrame = ContinuousClock.now
     private(set) var mobileThread: String? {
         didSet { panelDefaults.set(mobileThread, forKey: "rita.mobile.thread") }
     }
@@ -949,6 +950,14 @@ final class AppStore {
     /// Returns true if a thread is a standalone direct chat belonging to an Agent under `Agents`
     /// (so it lives under its Agent's collapsible list and is never duplicated under Workspace folders).
     func isDirectBotThread(_ thread: ThreadRecord) -> Bool {
+        isDirectBotThread(thread, legacyNames: legacyBotNames)
+    }
+
+    private var legacyBotNames: Set<String> {
+        Set(bots.map(\.name)).union(EngineID.allCases.map(\.displayName))
+    }
+
+    private func isDirectBotThread(_ thread: ThreadRecord, legacyNames: @autoclosure () -> Set<String>) -> Bool {
         if let bid = thread.botID, !bid.isEmpty {
             return true
         }
@@ -957,9 +966,7 @@ final class AppStore {
         }
         // Only legacy rooms lack an explicit roster and need title-based matching.
         if threadParticipants[thread.id] != nil { return false }
-        var botNames = Set(bots.map(\.name))
-        for eng in EngineID.allCases { botNames.insert(eng.displayName) }
-        return botNames.contains(thread.title)
+        return legacyNames().contains(thread.title)
     }
 
     /// Returns all standalone direct threads belonging to `bot`, newest first.
@@ -4134,7 +4141,10 @@ extension AppStore {
                 self.mobileCommand = next
                 await next.value
                 self.mobileCommandCount -= 1
-                if self.mobileCommandCount == 0 { self.mobileCommand = nil }
+                if self.mobileCommandCount == 0 {
+                    self.mobileCommand = nil
+                    if self.phoneDirty { self.schedulePhoneUpdate(self.mobileThread) }
+                }
             }
         }
     }
@@ -4160,7 +4170,8 @@ extension AppStore {
     }
 
     var phoneProjects: [PhoneProject] {
-        let grouped = Dictionary(grouping: threads.filter { !isDirectBotThread($0) }, by: \.projectID)
+        let names = legacyBotNames
+        let grouped = Dictionary(grouping: threads.lazy.filter { !self.isDirectBotThread($0, legacyNames: names) }, by: \.projectID)
         return projects.map { project in
             PhoneProject(id: project.id, title: project.name, chats: (grouped[project.id] ?? []).map {
                 PhonePanel(id: $0.id, title: String(phoneTitle($0).prefix(100)))
@@ -4379,12 +4390,14 @@ extension AppStore {
     private func schedulePhoneUpdate(_ id: String?) {
         guard id == mobileThread, phone.connected else { return }
         phoneDirty = true
-        guard phoneUpdate == nil else { return }
+        guard phoneUpdate == nil, mobileCommandCount == 0 else { return }
+        let deadline = nextPhoneFrame
         phoneUpdate = Task { [weak self] in
-            // Keep below the relay's per-room frame budget. Coalesce while the socket is busy.
-            try? await Task.sleep(for: .milliseconds(120))
+            // Send immediately after idle. Space bursts below the relay's 100 frames per 10 seconds.
+            if deadline > .now { try? await Task.sleep(until: deadline, clock: .continuous) }
             guard let self else { return }
             if self.mobileCommandCount == 0 {
+                self.nextPhoneFrame = .now + .milliseconds(120)
                 self.phoneDirty = false
                 let catalog = self.catalogDirty
                 self.catalogDirty = false

@@ -358,6 +358,15 @@ struct InspectorView: View {
                             .padding(16)
                         }
                     }.id(url).background(Color(nsColor: .textBackgroundColor))
+                    .task(id: filePreviewContent) {
+                        guard markdownPreview.isEmpty else { return }
+                        let source = filePreviewContent
+                        let text = await Task.detached(priority: .userInitiated) {
+                            MarkdownFiles.previewText(source)
+                        }.value
+                        guard !Task.isCancelled, store.previewFileURL == url, source == filePreviewContent else { return }
+                        markdownPreview = text
+                    }
                 } else {
                     NativeCodeTextView(text: filePreviewContent, isDiff: false)
                     .contextMenu {
@@ -668,13 +677,11 @@ struct InspectorView: View {
         guard let url, !usesQuickLook(url) else { return }
         let generation = selectedFileGeneration
         Task {
-            let (content, preview) = await Task.detached(priority: .utility) {
-                let text = InspectorWorkspaceIO.readFilePreview(url: url)
-                return (text, AttachmentKind.detect(url) == .markdown ? MarkdownFiles.previewText(text) : "")
+            let content = await Task.detached(priority: .utility) {
+                InspectorWorkspaceIO.readFilePreview(url: url)
             }.value
             guard generation == selectedFileGeneration, !Task.isCancelled else { return }
             filePreviewContent = content
-            markdownPreview = preview
         }
     }
 

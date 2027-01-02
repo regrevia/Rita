@@ -341,6 +341,17 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertThrowsError(try AppStore.saveUploads([MobileUpload(name: "big", data: Data(count: MobileUpload.limit + 1))], in: f.root))
     }
 
+    func testMobileCatalogKeepsExplicitRoomNamedLikeLegacyDirectChat() async throws {
+        let f = try await makeStore()
+        let store = f.store
+        try await store.refreshWorkspaceCatalog(f.core)
+        let legacy = ThreadRecord(projectID: f.thread.projectID, title: EngineID.codex.displayName)
+        let room = ThreadRecord(projectID: f.thread.projectID, title: legacy.title)
+        store.threads = [legacy, room]
+        store.threadParticipants[room.id] = ["codex"]
+        XCTAssertEqual(store.phoneProjects.flatMap(\.chats).map(\.id), [room.id])
+    }
+
     func testMobileCatalogDropsWebDeletesAndSeparatesDirectChatsByID() async throws {
         let f = try await makeStore()
         let project = f.thread.projectID
