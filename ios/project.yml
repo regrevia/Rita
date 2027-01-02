@@ -8,6 +8,7 @@ targets:
     platform: iOS
     sources:
       - Rita
+      - ../app/Sources/RitaApp/DesignSystem/RitaMarkdownView.swift
       - ../app/Sources/RitaApp/DeviceLink.swift
     settings:
       base:

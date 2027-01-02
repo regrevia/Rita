@@ -466,8 +466,7 @@ private struct TranscriptLine: View, Equatable {
                     AgentIcon(data: icon, name: line.agent ?? line.author)
                     Text(line.author).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                 }
-                Text((try? AttributedString(markdown: line.text, options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))) ?? AttributedString(line.text))
-                    .lineSpacing(4).textSelection(.enabled)
+                RitaMarkdownView(markdown: line.text)
             }
         }
     }

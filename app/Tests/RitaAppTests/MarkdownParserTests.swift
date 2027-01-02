@@ -20,6 +20,12 @@ final class MarkdownParserTests: XCTestCase {
         }
     }
 
+    func testSharedReplyListMarkersAndTaskText() {
+        let blocks = MarkdownParser().blocks(for: "- [X] **完成**\n- [ ] 待办\n+ 普通\n12) 继续")
+        XCTAssertEqual(blocks.map { $0.listLabel.marker }, ["☑", "☐", "•", "12."])
+        XCTAssertEqual(blocks.map { $0.listLabel.body }, ["**完成**", "待办", "普通", "继续"])
+    }
+
     func testMixedListsPreserveInlineFormatting() {
         let blocks = MarkdownParser().blocks(for: "**进度**\n\n+ 已完成\n2) [结果](https://example.com)\n\n后续")
         XCTAssertEqual(blocks, [.paragraph(id: 0, text: "**进度**"), .bullet(id: 1, text: "已完成"),

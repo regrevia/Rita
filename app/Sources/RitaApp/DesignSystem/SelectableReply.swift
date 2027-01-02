@@ -140,12 +140,10 @@ struct SelectableReply: NSViewRepresentable {
                 size = level == 1 ? 21 : level == 2 ? 17 : level == 3 ? 15 : 13
                 weight = level == 1 ? .bold : .semibold
             case .paragraph(_, let text): raw = text
-            case .numbered(_, let number, let text): raw = text; marker = number + ".  "
-            case .bullet(_, let text):
-                let prefix = text.prefix(4).lowercased()
-                let task = prefix == "[x] " || prefix == "[ ] "
-                raw = task ? String(text.dropFirst(4)) : text
-                marker = task ? (prefix == "[x] " ? "☑  " : "☐  ") : "•  "
+            case .numbered, .bullet:
+                let label = block.listLabel
+                raw = label.body
+                marker = label.marker + "  "
             default: continue
             }
             let style = NSMutableParagraphStyle()
