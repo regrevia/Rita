@@ -5,7 +5,7 @@ import RitaProtocol
 
 struct OfficeIntervalPicker: View {
     static let seconds = [1, 2, 5, 10, 30, 60]
-    @AppStorage("rita.office.interval") private var interval = 1
+    @Binding var interval: Int
 
     var body: some View {
         Picker(L10n.pick("轮询间隔", "Polling interval"), selection: $interval) {

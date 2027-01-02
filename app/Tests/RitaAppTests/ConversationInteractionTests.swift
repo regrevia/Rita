@@ -67,7 +67,26 @@ final class ConversationInteractionTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.contentView = NSHostingView(rootView: VStack { MemorySwitches(store: store) }.environment(\.accessibilityEnabled, true))
+        defaults.set(60, forKey: "rita.office.interval")
+        func editSettings() async throws {
+            window.contentView = NSHostingView(rootView: RitaSettingsView(store: store)
+                .defaultAppStorage(defaults).environment(\.accessibilityEnabled, true))
+            window.makeKeyAndOrderFront(nil)
+            let fast = try await control(.radioButton, label: L10n.pick("1 秒", "1 s"))
+            _ = fast.accessibilityPerformPress?()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await editSettings()
+        XCTAssertEqual(defaults.integer(forKey: "rita.office.interval"), 60)
+        try await press(L10n.pick("取消", "Cancel"))
+        XCTAssertEqual(defaults.integer(forKey: "rita.office.interval"), 60)
+        try await editSettings()
+        try await press(L10n.pick("保存", "Save"))
+        XCTAssertEqual(defaults.integer(forKey: "rita.office.interval"), 1)
+        @Bindable var preferences = store
+        window.contentView = NSHostingView(rootView: VStack {
+            MemorySwitches(projectMemory: $preferences.projectMemory, globalMemory: $preferences.globalMemory)
+        }.environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)
         let toggle = try await control(.checkBox, label: "项目记忆")
         XCTAssertTrue(toggle.accessibilityPerformPress?() == true)
@@ -823,7 +842,7 @@ final class ConversationInteractionTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.contentView = NSHostingView(rootView: VStack {
-            OfficeIntervalPicker()
+            OfficeIntervalPicker(interval: Binding(get: { defaults.integer(forKey: "rita.office.interval") }, set: { defaults.set($0, forKey: "rita.office.interval") }))
             AgentOffice(store: store)
         }.defaultAppStorage(defaults).environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)

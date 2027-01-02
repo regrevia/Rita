@@ -82,8 +82,7 @@ enum RitaFileActionHelper {
         return result
     }
 
-    @discardableResult
-    static func pickAndAddCustomOpener() -> CustomFileOpener? {
+    static func pickCustomOpener() -> CustomFileOpener? {
         let panel = NSOpenPanel()
         panel.title = L10n.pick("选择用于打开文件的应用", "Choose Application")
         panel.prompt = L10n.pick("添加", "Add")
@@ -94,19 +93,17 @@ enum RitaFileActionHelper {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         let name = url.deletingPathExtension().lastPathComponent
-        let opener = CustomFileOpener(name: name, appPath: url.path)
+        return CustomFileOpener(name: name, appPath: url.path)
+    }
+
+    static func pickAndAddCustomOpener() -> CustomFileOpener? {
+        guard let opener = pickCustomOpener() else { return nil }
         var current = customOpeners()
         if !current.contains(where: { $0.appPath == opener.appPath }) {
             current.append(opener)
             saveCustomOpeners(current)
         }
         return opener
-    }
-
-    static func removeCustomOpener(appPath: String) {
-        var current = customOpeners()
-        current.removeAll { $0.appPath == appPath }
-        saveCustomOpeners(current)
     }
 
     static func shareFile(path: String) {

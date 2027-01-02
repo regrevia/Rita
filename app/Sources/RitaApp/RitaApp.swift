@@ -93,7 +93,7 @@ struct RitaDesktopApp: App {
         }
 
         Settings {
-            APIBotSettingsView(store: store)
+            RitaSettingsView(store: store)
         }
     }
 
