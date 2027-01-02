@@ -173,16 +173,26 @@ struct Chat: View {
                         draft = draftID.flatMap { drafts.removeValue(forKey: $0) } ?? ""
                         pendingDraft = nil
                         detail = ""
+                        preview = nil
                     }
                     if let list = state.projects {
                         projects = list
                         let valid = Set(list.flatMap(\.chats).map(\.id))
+                        if let importID, !valid.contains(importID) { self.importID = nil }
                         attachments = attachments.filter { valid.contains($0.key) }
                         selections = selections.filter { valid.contains($0.key) }
                         drafts = drafts.filter { valid.contains($0.key) }
                     }
-                    if picking && link.available { picking = false; browser = false }
-                } else { picking = false; browser = false }
+                    if picking && link.available {
+                        picking = false
+                        if !state.error { browser = false }
+                    }
+                } else {
+                    picking = false
+                    browser = false
+                    detail = ""
+                    preview = nil
+                }
                 if let pendingDraft, link.available, let state = link.state {
                     if !state.error {
                         if draft == pendingDraft { draft = "" }
@@ -207,7 +217,7 @@ struct Chat: View {
                     .toolbar { Button("取消") { scan = false } }
                 }
             }
-            .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: MobileUpload.maxCount, matching: .images)
+            .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: max(1, MobileUpload.maxCount - (importID.flatMap { attachments[$0]?.count } ?? 0)), matching: .images)
             .onChange(of: photos) { _, items in
                 guard !items.isEmpty else { return }
                 photos = []
@@ -262,7 +272,14 @@ struct Chat: View {
     private func choose(_ project: String, _ thread: String?) {
         guard !picking, link.available else { return }
         picking = true
-        Task { await link.request(thread == nil ? "create" : "select", engine: project, text: thread ?? "") }
+        let displayed = link.state
+        Task {
+            guard let displayed, link.available, link.state?.acceptsAction(from: displayed) == true else {
+                picking = false
+                return
+            }
+            await link.request(thread == nil ? "create" : "select", engine: project, text: thread ?? "")
+        }
     }
 
     func openScanner() {
@@ -480,7 +497,11 @@ private struct TranscriptLine: View, Equatable {
                     AgentIcon(data: icon, name: line.agent ?? line.author)
                     Text(line.author).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                 }
-                RitaMarkdownView(markdown: line.text)
+                let body = line.bodyText
+                if !body.isEmpty { RitaMarkdownView(markdown: body) }
+                if let warning = line.warning {
+                    Label(warning, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(.red)
+                }
             }
         }
     }

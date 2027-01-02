@@ -4331,6 +4331,22 @@ extension AppStore {
         await pushPhone(source: source)
     }
 
+    static func mobileLines(_ messages: [PrototypeMessage]) -> [MobileLine] {
+        let visible = messages.reversed().lazy.compactMap { message -> MobileLine? in
+            guard message.role != .system else { return nil }
+            let files = message.attachments.map { "📎 " + $0.displayName }
+            let incomplete = message.errorText?.isEmpty == false
+            let body = ([message.content] + files).filter { !$0.isEmpty }.joined(separator: "\n")
+            guard !body.isEmpty || incomplete else { return nil }
+            // Keep partial output and a generic warning for older clients. Never send raw errors.
+            let warning = incomplete ? L10n.pick("回复未完成", "Incomplete reply") : nil
+            let text = [body, warning].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+            return MobileLine(id: message.id, author: message.authorName, text: MobileLine.preview(text),
+                              mine: message.role == .user, agent: message.engineID?.displayName, warning: warning)
+        }
+        return Array(visible.prefix(32).reversed())
+    }
+
     private func pushPhone(source: DeviceLink? = nil, broadcast: Bool = true, error: Bool = false, detail: String = "", browse: Bool = false, skipUnchanged: Bool = false, icons: [String: Data]? = nil) async {
         guard phone.connected else { return }
         let catalog = browse ? phoneProjects : nil
@@ -4339,15 +4355,7 @@ extension AppStore {
                                              title: L10n.pick("选择会话", "Choose a chat"), error: error, icons: icons), skipUnchanged: skipUnchanged, source: source, broadcast: broadcast)
             return
         }
-        let lines = (messagesByThread[id] ?? []).suffix(32).compactMap { message -> MobileLine? in
-            guard message.role != .system else { return nil }
-            let files = message.attachments.map { "📎 " + $0.displayName }
-            let text = message.errorText != nil ? L10n.pick("回复未完成", "Incomplete reply")
-                : ([message.content] + files).filter { !$0.isEmpty }.joined(separator: "\n")
-            guard !text.isEmpty else { return nil }
-            let preview = MobileLine.preview(text)
-            return MobileLine(id: message.id, author: message.authorName, text: preview, mine: message.role == .user, agent: message.engineID?.displayName)
-        }
+        let lines = Self.mobileLines(messagesByThread[id] ?? [])
         let panels = mobilePanels(id).map { PhonePanel(id: $0.id, title: $0.title) }
         await phone.publish(MobilePacket(action: "state", threadID: id, projects: catalog,
                                          projectName: projects.first(where: { $0.id == thread.projectID })?.name,

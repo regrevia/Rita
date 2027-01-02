@@ -13,6 +13,14 @@ struct MobileLine: Codable, Identifiable, Equatable {
     let text: String
     let mine: Bool
     var agent: String? = nil
+    var warning: String? = nil
+
+    var bodyText: String {
+        guard let warning else { return text }
+        if text == warning { return "" }
+        let suffix = "\n\n" + warning
+        return text.hasSuffix(suffix) ? String(text.dropLast(suffix.count)) : text
+    }
 
     static func preview(_ text: String) -> String {
         guard text.utf8.count > 6000 else { return text }
@@ -88,6 +96,8 @@ struct MobilePacket: Codable, Equatable {
     var error = false
     var icons: [String: Data]?
     var tailUpdates: Bool?
+    var multiUpdates: Bool?
+    var changedIndices: [Int]?
     var baseRevision: Int?
     var acceptsUploads: Bool?
     var acknowledgedRequest: String?
@@ -101,25 +111,41 @@ struct MobilePacket: Codable, Equatable {
         ticket == displayed.ticket && threadID == displayed.threadID
     }
 
-    // Each update carries the current final line, including corrections and clipped previews.
-    func compacted(after base: MobilePacket?) -> Self {
+    // Keep the legacy tail encoding for single replies. Parallel replies can change earlier rows.
+    func compacted(after base: MobilePacket?, multi: Bool = false) -> Self {
         guard let base, let revision = base.revision, threadID == base.threadID,
-              ticket == base.ticket, !lines.isEmpty, lines.count == base.lines.count,
-              lines.last?.id == base.lines.last?.id, lines.dropLast().elementsEqual(base.lines.dropLast()) else { return self }
+              ticket == base.ticket, !lines.isEmpty, lines.count == base.lines.count else { return self }
         var update = self
         update.baseRevision = revision
-        update.lines = Array(lines.suffix(1))
+        if lines.last?.id == base.lines.last?.id, lines.dropLast().elementsEqual(base.lines.dropLast()) {
+            update.lines = Array(lines.suffix(1))
+            return update
+        }
+        guard multi, lines.indices.allSatisfy({ lines[$0].id == base.lines[$0].id }) else { return self }
+        let changed = lines.indices.filter { lines[$0] != base.lines[$0] }
+        guard changed.count < lines.count else { return self }
+        update.changedIndices = changed
+        update.lines = changed.map { lines[$0] }
         return update
     }
 
     func expanded(after base: MobilePacket?) throws -> Self {
-        guard let baseRevision else { return self }
-        guard let base, base.revision == baseRevision, base.threadID == threadID,
-              base.ticket == ticket, lines.count == 1, base.lines.last?.id == lines.first?.id else {
-            throw URLError(.cannotDecodeContentData)
-        }
+        guard baseRevision != nil || changedIndices != nil else { return self }
+        guard let baseRevision, let base, base.revision == baseRevision, base.threadID == threadID,
+              base.ticket == ticket, !lines.isEmpty else { throw URLError(.cannotDecodeContentData) }
+        let indices = changedIndices ?? [base.lines.count - 1]
+        guard indices.count == lines.count else { throw URLError(.cannotDecodeContentData) }
         var result = self
-        result.lines = base.lines.dropLast() + lines
+        result.lines = base.lines
+        var previous = -1
+        for (index, line) in zip(indices, lines) {
+            guard index > previous, base.lines.indices.contains(index), base.lines[index].id == line.id else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            result.lines[index] = line
+            previous = index
+        }
+        result.changedIndices = nil
         result.baseRevision = nil
         return result
     }
@@ -391,6 +417,7 @@ final class DeviceLink {
         lastSnapshot = nil
         publishedStream = nil
         supportsTail = false
+        supportsMulti = false
         pendingKey = nil
         sentTicket = nil
         responding = false
@@ -463,7 +490,7 @@ final class DeviceLink {
                                     try await sendPart(ticket: sentTicket, threadID: packet.threadID)
                                 } else if packet.action == "hello" {
                                     challenge = UUID().uuidString
-                                    var sync = MobilePacket(action: "sync", ticket: packet.ticket, prompt: challenge, tailUpdates: true)
+                                    var sync = MobilePacket(action: "sync", ticket: packet.ticket, prompt: challenge, tailUpdates: true, multiUpdates: true)
                                     #if os(iOS)
                                     sync.deviceName = UIDevice.current.name
                                     #endif
@@ -491,6 +518,7 @@ final class DeviceLink {
                             } else if packet.action == "sync", packet.ticket == challenge, !connected, !challenge.isEmpty {
                                 if let name = packet.deviceName { updateName(name, asAlias: false) }
                                 supportsTail = packet.tailUpdates == true
+                                supportsMulti = packet.multiUpdates == true
                                 challenge = packet.prompt
                                 connected = true
                                 await handler?(packet)
@@ -541,6 +569,7 @@ final class DeviceLink {
     var processingRequest: Bool { responding }
 
     private var supportsTail = false
+    private var supportsMulti = false
     private var lastSnapshot: MobilePacket?
     private var sending: Task<Void, Never>?
 
@@ -568,7 +597,7 @@ final class DeviceLink {
         if skipUnchanged, packet == lastSnapshot { return }
         revision += 1
         packet.revision = revision
-        let outbound = supportsTail && skipUnchanged ? packet.compacted(after: lastSnapshot) : packet
+        let outbound = supportsTail && skipUnchanged ? packet.compacted(after: lastSnapshot, multi: supportsMulti) : packet
         lastSnapshot = packet
         let current = socket
         // Sealing is asynchronous. Serialize per device so deltas never overtake their base.

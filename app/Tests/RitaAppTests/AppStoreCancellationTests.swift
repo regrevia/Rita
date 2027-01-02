@@ -48,6 +48,16 @@ final class AppStoreCancellationTests: XCTestCase {
         await clients[2].request("send", text: "shared")
         let synced = await waitUntil { clients.allSatisfy { $0.state?.title == "shared" && $0.state?.busy == true } }
         XCTAssertTrue(synced)
+        var snapshot = MobilePacket(action: "state", threadID: "chat", lines: (0..<6).map {
+            MobileLine(id: String($0), author: "Agent", text: "initial", mine: false)
+        })
+        await hub.publish(snapshot, skipUnchanged: true)
+        for i in 1...5 {
+            snapshot.lines[i] = MobileLine(id: String(i), author: "Agent", text: "reply-\(i)", mine: false)
+        }
+        await hub.publish(snapshot, skipUnchanged: true)
+        let received = await waitUntil { clients.allSatisfy { $0.state?.lines == snapshot.lines } }
+        XCTAssertTrue(received)
         await hub.links[1].unpair()
         let removed = await waitUntil { !clients[1].paired }
         XCTAssertTrue(removed)
@@ -57,6 +67,43 @@ final class AppStoreCancellationTests: XCTestCase {
         let rejoined = await waitUntil { clients[1].connected }
         XCTAssertTrue(rejoined)
         XCTAssertNil(hub.begin())
+    }
+
+    func testMobileParallelUpdatesRequireMatchingRowsAndRevision() throws {
+        let lines = (0..<5).map { MobileLine(id: String($0), author: "Agent", text: "old", mine: false) }
+        let base = MobilePacket(action: "state", revision: 10, threadID: "room", lines: lines)
+        var next = base
+        next.revision = 11
+        for i in [0, 3] { next.lines[i] = MobileLine(id: String(i), author: "Agent", text: "new", mine: false) }
+        XCTAssertEqual(next.compacted(after: base), next)
+        let patch = next.compacted(after: base, multi: true)
+        XCTAssertEqual(patch.changedIndices, [0, 3])
+        XCTAssertEqual(try patch.expanded(after: base), next)
+        XCTAssertThrowsError(try patch.expanded(after: next))
+        for indices in [[0], [0, 0], [-1, 3], [0, 5], [3, 0], [1, 3]] {
+            var bad = patch
+            bad.changedIndices = indices
+            XCTAssertThrowsError(try bad.expanded(after: base))
+        }
+        next.lines.swapAt(1, 2)
+        XCTAssertEqual(next.compacted(after: base, multi: true), next)
+    }
+
+    func testMobilePreviewCountsVisibleRowsAndPreservesInterruptedText() throws {
+        var messages = (0..<32).map { PrototypeMessage(role: .user, authorName: "Me", content: String($0)) }
+        messages.append(PrototypeMessage(role: .system, authorName: "system", content: "hidden"))
+        messages.append(PrototypeMessage(role: .assistant, authorName: "Agent", content: ""))
+        messages.append(PrototypeMessage(role: .assistant, authorName: "Agent", content: "partial", errorText: "private error"))
+        let lines = AppStore.mobileLines(messages)
+        XCTAssertEqual(lines.count, 32)
+        XCTAssertEqual(lines.first?.text, "1")
+        let last = try XCTUnwrap(lines.last)
+        XCTAssertEqual(last.bodyText, "partial")
+        XCTAssertNotNil(last.warning)
+        XCTAssertFalse(last.text.contains("private error"))
+        XCTAssertTrue(last.text.hasSuffix(try XCTUnwrap(last.warning)))
+        messages[messages.count - 1].content = ""
+        XCTAssertEqual(AppStore.mobileLines(messages).last?.bodyText, "")
     }
 
     func testMobileClippingKeepsValidUnicode() {
