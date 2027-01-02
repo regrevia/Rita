@@ -45,7 +45,7 @@ final class AppStoreCancellationTests: XCTestCase {
         let run = RunRecord(threadID: f.thread.id, targetKind: "engine", targetID: "claude", status: .completed)
         try await f.core.store.startTurn(message: MessageRecord(threadID: f.thread.id, role: .user, content: "PRIVATE_QUESTION"), run: run)
         _ = try await f.core.insertMessage(MessageRecord(threadID: f.thread.id, role: .assistant, content: "PRIVATE_ANSWER", runID: run.id))
-        try "#!/bin/sh\nprintf '%s' \"$3\" > input\necho ok\n".write(to: f.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\nfor arg do :; done\nprintf '%s' \"$arg\" > input\necho ok\n".write(to: f.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
         store.activeEngineID = .claude
         store.composerText = "你是啥模型@DeepSeek Harness"
         await store.sendMessage()
@@ -293,7 +293,7 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertTrue(store.currentMessages.isEmpty)
         _ = try await fixture.core.insertMessage(MessageRecord(threadID: id, role: .assistant, content: "original reply"))
         _ = try await fixture.core.insertMessage(MessageRecord(threadID: id, role: .user, content: "@WorkBuddy"))
-        try "#!/bin/sh\nprintf '%s' \"$3\" > input\necho continued\n".write(to: fixture.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
+        try "#!/bin/sh\nfor arg do :; done\nprintf '%s' \"$arg\" > input\necho continued\n".write(to: fixture.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
         try #"""
         #!/bin/sh
         echo '{"type":"result","result":"reviewed"}'

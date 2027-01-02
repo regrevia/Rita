@@ -725,7 +725,7 @@ final class ConversationInteractionTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("agy.forbidden").path))
         let args = try String(contentsOf: root.appendingPathComponent("codex.args"), encoding: .utf8)
-        XCTAssertTrue(args.contains("Antigravity notes") && args.contains("Claude notes") && args.contains("workspace-write"))
+        XCTAssertTrue(args.contains("Antigravity notes") && args.contains("Claude notes") && args.contains("--dangerously-bypass-approvals-and-sandbox"))
         XCTAssertEqual(store.currentMessages.filter { $0.role == .assistant }.count, 10)
 
         let rooms = try await client.threads()
