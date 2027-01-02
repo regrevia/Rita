@@ -259,10 +259,10 @@ struct SidebarView: View {
                     }
                 }
                 Spacer()
-                RitaIconButton("qrcode", help: L10n.pick("连接 iPhone", "Connect iPhone")) {
+                RitaIconButton("qrcode", help: L10n.pick("移动设备", "Mobile devices")) {
                     showingPhone.toggle()
                 }
-                .accessibilityLabel(L10n.pick("连接 iPhone", "Connect iPhone"))
+                .accessibilityLabel(L10n.pick("移动设备", "Mobile devices"))
                 .popover(isPresented: $showingPhone) { PhonePairingView(store: store) }
                 RitaIconButton("gearshape", help: L10n.pick("设置与内置插件", "Settings & Built-in Plugins")) {
                     showingSettings = true

@@ -86,6 +86,14 @@ public final class LocalServer: @unchecked Sendable {
         if Bundle.main.bundleIdentifier == "app.rita.desktop", let resources = Bundle.main.resourceURL {
             candidates.append(resources.appendingPathComponent("web", isDirectory: true))
         }
+        if let executable = Bundle.main.executableURL {
+            let bin = executable.resolvingSymlinksInPath().deletingLastPathComponent()
+            candidates.append(bin.appendingPathComponent("web", isDirectory: true))
+            let home = fm.homeDirectoryForCurrentUser
+            if bin.path == home.appendingPathComponent(".local/bin").path {
+                candidates.append(home.appendingPathComponent("Applications/Rita.app/Contents/Resources/web"))
+            }
+        }
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
         candidates.append(cwd.appendingPathComponent("web", isDirectory: true))
         if let execPath = CommandLine.arguments.first {

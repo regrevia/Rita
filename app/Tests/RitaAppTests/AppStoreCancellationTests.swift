@@ -15,6 +15,50 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertTrue(RelayLifecycle.requiresSequence("先由 Codex 开发，然后由 Claude 审阅"))
     }
 
+    func testFiveMobileSlots() async throws {
+        let hub = MobileDevices { DeviceLink(slot: $0, persist: { _ in true }) }
+        XCTAssertEqual(hub.links.map(\.slot), [0, 1, 2, 3, 4])
+        XCTAssertNil(hub.begin())
+        await hub.restoreFromDisk(interactive: true)
+        XCTAssertTrue(hub.canAdd)
+    }
+
+    func testFiveMobileRelay() async throws {
+        guard ProcessInfo.processInfo.environment["RITA_TEST_RELAY"] == "1" else {
+            throw XCTSkip("Requires local relay on port 29717")
+        }
+        let endpoint = try XCTUnwrap(URL(string: "ws://127.0.0.1:29717/link"))
+        let hub = MobileDevices { DeviceLink(slot: $0, endpoint: endpoint, persist: { _ in true }) }
+        await hub.restoreFromDisk(interactive: true)
+        let clients = hub.links.map { _ in DeviceLink(endpoint: endpoint, side: "phone", persist: { _ in true }) }
+        defer { hub.suspend(); clients.forEach { $0.suspend() } }
+        for (link, client) in zip(hub.links, clients) {
+            link.handler = { [weak hub, weak link] cmd in
+                let packet = MobilePacket(action: "state", threadID: "chat", title: cmd.prompt, busy: cmd.action == "send")
+                await hub?.publish(packet, skipUnchanged: false, source: link, broadcast: cmd.action != "sync")
+            }
+            let key = try XCTUnwrap(hub.begin())
+            XCTAssertNil(hub.begin())
+            client.begin(key)
+            let connected = await waitUntil { client.connected }
+            guard connected else { return XCTFail("Pairing failed") }
+            XCTAssertEqual(client.state?.deviceNumber, link.slot + 1)
+        }
+        XCTAssertNil(hub.begin())
+        await clients[2].request("send", text: "shared")
+        let synced = await waitUntil { clients.allSatisfy { $0.state?.title == "shared" && $0.state?.busy == true } }
+        XCTAssertTrue(synced)
+        await hub.links[1].unpair()
+        let removed = await waitUntil { !clients[1].paired }
+        XCTAssertTrue(removed)
+        XCTAssertEqual(hub.devices.map(\.slot), [0, 2, 3, 4])
+        XCTAssertTrue(hub.devices.allSatisfy(\.connected))
+        clients[1].begin(try XCTUnwrap(hub.begin()))
+        let rejoined = await waitUntil { clients[1].connected }
+        XCTAssertTrue(rejoined)
+        XCTAssertNil(hub.begin())
+    }
+
     func testMobileStreamingOnlyReplacesTheMatchingLastLine() throws {
         let lines = (0...31).map { MobileLine(id: String($0), author: "agent", text: String(repeating: "x", count: 5000), mine: false) }
         let base = MobilePacket(action: "state", revision: 1, threadID: "t", lines: lines, icons: ["Codex": Data([1])])
@@ -449,6 +493,10 @@ final class AppStoreCancellationTests: XCTestCase {
         await store.sendMessage()
         let waiting = await waitUntil { store.isWaitingForWorkspace(fixture.thread.id) }
         XCTAssertTrue(waiting)
+        XCTAssertTrue(store.isWaitingForWorkspace(fixture.thread.id, member: "engine:claude"))
+        XCTAssertFalse(store.isWaitingForWorkspace(fixture.thread.id, member: "engine:codex"))
+        let clock = ReplyClock(phase: .waiting, started: .distantPast, queued: true)
+        XCTAssertEqual(clock.label(at: .distantPast), L10n.pick("等待工作区 0s", "Workspace queued 0s"))
         store.composerText = "later"
         await store.sendMessage()
         store.stopStreaming()
@@ -608,6 +656,47 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(f.store.currentMessages.first?.content, "earlier")
         XCTAssertEqual(f.store.currentMessages.last?.engineID, .claude)
         XCTAssertEqual(f.store.currentMessages.last?.content, "summary")
+    }
+
+    func testParallelSpecReviewAndSingleWriter() async throws {
+        let f = try await makeStore()
+        let id = f.thread.id
+        f.store.threadParticipants[id] = ["claude", "dsh"]
+        f.store.engines = [EngineID.dsh, .claude].map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
+        try FileManager.default.createDirectory(at: f.root.appendingPathComponent(".git"), withIntermediateDirectories: false)
+        for name in ["claude-stub", "dsh"] {
+            let script = #"""
+            #!/bin/sh
+            base=$(dirname "$0")
+            case "$*" in
+              *"你是第"*) exit 8;;
+              *"本轮收尾负责人"*)
+                test -e "$base/claude-stub.ready" && test -e "$base/dsh.ready" || exit 9
+                echo done >> "$base/report"
+                echo '{"type":"result","result":"summary"}'
+                exit 0;;
+              *"--tools Read"*|*"--permission-mode read-only"*) touch "$0.ready";;
+              *) exit 10;;
+            esac
+            for i in {1..50}; do
+                if [ -e "$base/claude-stub.ready" ] && [ -e "$base/dsh.ready" ]; then
+                    echo '{"type":"result","result":"review"}'
+                    exit 0
+                fi
+                sleep 0.05
+            done
+            exit 11
+            """#
+            try script.write(to: f.root.appendingPathComponent(name), atomically: false, encoding: .utf8)
+        }
+        f.store.composerText = "@所有人 审阅当前项目的并行和性能问题 写一份分析 spec"
+        await f.store.sendMessage()
+        let done = await waitUntil { f.store.runningThreadIDs.isEmpty }
+        XCTAssertTrue(done)
+        XCTAssertEqual(f.store.currentMessages.filter { $0.role == .assistant }.count, 3)
+        XCTAssertEqual(f.store.currentMessages.last?.content, "summary")
+        XCTAssertEqual(try String(contentsOf: f.root.appendingPathComponent("report"), encoding: .utf8), "done\n")
+        XCTAssertTrue(f.store.activeOfficeMembers(in: id).isEmpty)
     }
 
     func testParallelOwnerAndIsolatedHandoff() async throws {

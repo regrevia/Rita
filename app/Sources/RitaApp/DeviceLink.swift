@@ -60,6 +60,7 @@ struct MobileTransfer {
 
 struct MobilePacket: Codable, Equatable {
     var action: String
+    var deviceNumber: Int?
     var revision: Int? = nil
     var ticket = UUID().uuidString
     var threadID: String?
@@ -79,6 +80,7 @@ struct MobilePacket: Codable, Equatable {
     var tailUpdates: Bool?
     var baseRevision: Int?
     var acceptsUploads: Bool?
+    var acknowledgedRequest: String?
     var acknowledgedUpload: String?
     var uploads: [MobileUpload]?
     var chunk: Data?
@@ -129,12 +131,12 @@ struct Pairing {
                                           authenticating: Data(side.utf8))
         return try JSONDecoder().decode(MobilePacket.self, from: payload)
     }
-    private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: "device-link-v1",
+    private static func query(_ slot: Int) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: slot == 0 ? "device-link-v1" : "device-link-v1-\(slot)",
          kSecAttrService as String: "app.rita.desktop"]
     }
-    static func load(interactive: Bool) -> (key: Pairing?, blocked: Bool) {
-        var q = query
+    static func load(interactive: Bool, slot: Int = 0) -> (key: Pairing?, blocked: Bool) {
+        var q = query(slot)
         q[kSecReturnData as String] = true
         #if os(macOS)
         if !interactive {
@@ -149,7 +151,8 @@ struct Pairing {
               let bytes = result as? Data, let code = String(data: bytes, encoding: .utf8) else { return (nil, status != errSecItemNotFound) }
         return (Pairing(code: code.replacingOccurrences(of: "rita-pair:1:", with: "rita-pair:2:")), false)
     }
-    static func save(_ key: Pairing?) -> Bool {
+    static func save(_ key: Pairing?, slot: Int = 0) -> Bool {
+        let query = query(slot)
         guard let key else {
             let status = SecItemDelete(query as CFDictionary)
             return status == errSecSuccess || status == errSecItemNotFound
@@ -163,11 +166,23 @@ struct Pairing {
 
 @Observable @MainActor
 final class DeviceLink {
-    #if os(iOS)
-    let side = "phone"
-    #else
-    let side = "mac"
-    #endif
+    let slot: Int
+    let side: String
+    private let endpoint: URL
+    private let persist: ((Pairing?) -> Bool)?
+    private(set) var session = UUID()
+
+    init(slot: Int = 0, endpoint: URL = URL(string: "wss://rita.regrevia.com/link")!,
+         side: String? = nil, persist: ((Pairing?) -> Bool)? = nil) {
+        self.slot = slot
+        self.endpoint = endpoint
+        self.persist = persist
+        #if os(iOS)
+        self.side = side ?? "phone"
+        #else
+        self.side = side ?? "mac"
+        #endif
+    }
     private(set) var paired = false
     private(set) var pairing = false
     var onUnpair: (() -> Void)?
@@ -205,6 +220,7 @@ final class DeviceLink {
         }
     }
     private var responding = false
+    private var receivedTicket: String?
 
     private(set) var needsUnlock = false
     #if os(macOS)
@@ -238,13 +254,20 @@ final class DeviceLink {
             return
         }
         #endif
-        let saved = await Task.detached(priority: .utility) { Pairing.load(interactive: interactive) }.value
+        if persist != nil { return }
+        let slot = self.slot
+        let saved = await Task.detached(priority: .utility) { Pairing.load(interactive: interactive, slot: slot) }.value
         guard !Task.isCancelled, key == nil else { return }
         #if os(macOS)
-        if !saved.blocked { UserDefaults.standard.set(saved.key == nil ? nil : identity, forKey: Self.restorePreference) }
+        if saved.key != nil { UserDefaults.standard.set(identity, forKey: Self.restorePreference) }
         #endif
         needsUnlock = saved.blocked
         guard let restored = saved.key else { return }
+        resumeBond(restored)
+    }
+
+    func resumeBond(_ restored: Pairing) {
+        guard key == nil else { return }
         key = restored
         restore()
     }
@@ -279,10 +302,10 @@ final class DeviceLink {
 
     private func commit(_ permanent: Pairing) {
         guard pairing else { return }
-        guard Pairing.save(permanent) else { cancelPairing(); problem = true; return }
+        guard persist?(permanent) ?? Pairing.save(permanent, slot: slot) else { cancelPairing(); problem = true; return }
         cancelPairing()
         #if os(macOS)
-        UserDefaults.standard.set(Self.signingRequirement(), forKey: Self.restorePreference)
+        if persist == nil { UserDefaults.standard.set(Self.signingRequirement(), forKey: Self.restorePreference) }
         #endif
         key = permanent
         paired = true
@@ -301,10 +324,7 @@ final class DeviceLink {
     }
 
     private func forget() {
-        guard Pairing.save(nil) else { problem = true; return }
-        #if os(macOS)
-        UserDefaults.standard.removeObject(forKey: Self.restorePreference)
-        #endif
+        guard persist?(nil) ?? Pairing.save(nil, slot: slot) else { problem = true; return }
         suspend()
         paired = false
         key = nil
@@ -321,6 +341,7 @@ final class DeviceLink {
     }
 
     private func reset() {
+        session = UUID()
         connected = false
         available = false
         state = nil
@@ -328,12 +349,15 @@ final class DeviceLink {
         ticket = ""
         challenge = ""
         revision = 0
+        sending?.cancel()
+        sending = nil
         lastSnapshot = nil
         publishedStream = nil
         supportsTail = false
         pendingKey = nil
         sentTicket = nil
         responding = false
+        receivedTicket = nil
         transfer = MobileTransfer()
         receivedUpload = nil
         outgoing = Data()
@@ -347,7 +371,7 @@ final class DeviceLink {
             var delay = 1
             while !Task.isCancelled {
                 guard let self else { return }
-                var request = URLRequest(url: URL(string: "wss://rita.regrevia.com/link")!)
+                var request = URLRequest(url: endpoint)
                 request.setValue(key.room, forHTTPHeaderField: "X-Rita-Room")
                 request.setValue(side, forHTTPHeaderField: "X-Rita-Side")
                 let ws = URLSession.shared.webSocketTask(with: request)
@@ -408,7 +432,10 @@ final class DeviceLink {
                                     connected = true
                                     if let icons = packet.icons { agentIcons = icons }
                                     var update = try packet.expanded(after: state)
-                                    if !outgoing.isEmpty, packet.ticket != sentTicket, packet.acknowledgedUpload != sentTicket {
+                                    if let sentTicket, packet.deviceNumber != nil, packet.ticket != sentTicket, packet.acknowledgedRequest != sentTicket {
+                                        // Another device changed the chat or stream before our request was accepted.
+                                        update.error = true
+                                    } else if !outgoing.isEmpty, packet.ticket != sentTicket, packet.acknowledgedUpload != sentTicket {
                                         update.error = true
                                     }
                                     state = update
@@ -437,6 +464,7 @@ final class DeviceLink {
                                     receivedUpload = ticket
                                     command = complete
                                 }
+                                receivedTicket = ticket
                                 ticket = ""
                                 responding = true
                                 await handler?(command)
@@ -472,6 +500,7 @@ final class DeviceLink {
 
     private var supportsTail = false
     private var lastSnapshot: MobilePacket?
+    private var sending: Task<Void, Never>?
 
     private(set) var publishedStream: UUID?
 
@@ -483,6 +512,9 @@ final class DeviceLink {
             ticket = UUID().uuidString
             transfer = MobileTransfer()
         }
+        packet.deviceNumber = slot + 1
+        packet.acknowledgedRequest = receivedTicket
+        receivedTicket = nil
         packet.acceptsUploads = true
         packet.acknowledgedUpload = receivedUpload
         receivedUpload = nil
@@ -496,7 +528,15 @@ final class DeviceLink {
         let outbound = supportsTail && skipUnchanged ? packet.compacted(after: lastSnapshot) : packet
         lastSnapshot = packet
         let current = socket
-        do { try await send(outbound) } catch { current?.cancel() }
+        // Sealing is asynchronous. Serialize per device so deltas never overtake their base.
+        let previous = sending
+        let next = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, let current, self.socket === current else { return }
+            do { try await self.send(outbound) } catch { current.cancel() }
+        }
+        sending = next
+        await next.value
     }
 
     private func sendPart(ticket: String, threadID: String?) async throws {

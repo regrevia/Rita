@@ -247,9 +247,9 @@ final class ConversationInteractionTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         let activity = L10n.pick("Agent 活动", "Agent activity")
         try await press(activity)
+        try await press(L10n.pick("查看过程 Claude Code", "Show activity Claude Code"))
         _ = try await control(.staticText, label: "检查文件")
         _ = try await control(.staticText, label: "test.swift")
-        try await press(L10n.pick("查看过程 Claude Code", "Show activity Claude Code"))
         let next = #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"b","input":{"command":"git diff"}}]}}"#
         for case .activity(let signal) in CLIRunner.extractStreamEvents(engine: .claude, line: next, alreadyEmittedText: false) {
             store.recordTool(signal, member: key, thread: thread.id)
@@ -257,7 +257,7 @@ final class ConversationInteractionTests: XCTestCase {
         _ = try await control(.staticText, label: "git diff")
         _ = try await control(.staticText, label: "test.swift")
         try await press(L10n.pick("收起 Claude Code", "Collapse Claude Code"))
-        _ = try await control(.staticText, label: "git diff")
+        _ = try await control(.button, label: L10n.pick("查看过程 Claude Code", "Show activity Claude Code"))
         try await press(activity)
     }
 
@@ -446,7 +446,16 @@ final class ConversationInteractionTests: XCTestCase {
         }
         let roster = try await control(.button, label: L10n.pick("群聊成员", "Group Members"))
         _ = roster.accessibilityPerformPress?()
-        _ = try await control(.button, label: L10n.pick("全部加入", "Add All"))
+        let before = store.roomMembers(for: thread.id)
+        try await press(L10n.pick("添加成员", "Add members"))
+        _ = try await control(.button, label: L10n.pick("完成", "Done"))
+        XCTAssertEqual(store.roomMembers(for: thread.id), before)
+        try await press(L10n.pick("加入 WorkBuddy", "Add WorkBuddy"))
+        for _ in 0..<80 where !store.roomMembers(for: thread.id).contains(.workbuddy) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(store.roomMembers(for: thread.id), before + [.workbuddy])
+        try await press(L10n.pick("完成", "Done"))
         func containsOffice(_ view: NSView) -> Bool {
             if let web = view as? WKWebView { return web.url?.lastPathComponent == "index.html" }
             return view.subviews.contains { containsOffice($0) }
@@ -561,7 +570,7 @@ final class ConversationInteractionTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.contentView = NSHostingView(rootView: HStack {
-            ReplyDocument(text: String(body.prefix(170)), quote: { _ in }).padding().frame(width: 390)
+            ReplyDocument(text: String(body.prefix(170))).padding().frame(width: 390)
             Divider()
             InspectorView(store: store)
         }.environment(store).environment(\.accessibilityEnabled, true))
@@ -580,14 +589,6 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.pendingAttachments.first?.path, url.path)
         try await press(L10n.pick("展开全文", "Show full reply"))
         try await press(L10n.pick("收起", "Collapse"))
-    }
-
-    func testReplyFilePreservesMarkdown() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let text = String(repeating: "# 标题\n\n正文\n", count: 400)
-        let file = try ReplyDocument.materialize(text, filename: "Reply.md", root: root)
-        XCTAssertEqual(try String(contentsOfFile: file, encoding: .utf8), text)
     }
 
     func testGroupIconDropAndMention() async throws {

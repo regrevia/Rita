@@ -212,6 +212,18 @@ struct AttachmentStrip: View {
     }
 
     var body: some View {
+        if remove == nil && !items.contains(where: { $0.kind.large }) {
+            VStack(alignment: .leading, spacing: 7 * scale) {
+                ForEach(items) { item in
+                    RitaAttachmentThumbnail(attachment: item, onQuoteToComposer: quote)
+                }
+            }
+        } else {
+            strip
+        }
+    }
+
+    private var strip: some View {
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: 8) {
                 ForEach(Self.columns(items), id: \.first?.id) { column in
@@ -251,6 +263,7 @@ struct RitaAttachmentThumbnail: View {
     var body: some View {
         let url = URL(fileURLWithPath: attachment.path)
         let kind = attachment.kind
+        let flexible = !kind.large && onRemove == nil
         let shape = RoundedRectangle(cornerRadius: 10 * scale, style: .continuous)
         Button {
             store.previewFile(url)
@@ -271,8 +284,9 @@ struct RitaAttachmentThumbnail: View {
                             .foregroundStyle(kind.symbol.color)
                             .frame(width: 16 * scale)
                     }
-                    Text(attachment.displayName)
-                        .lineLimit(1)
+                    Text(verbatim: attachment.displayName)
+                        .lineLimit(flexible ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: true)
                         .truncationMode(.middle)
                 }
                 .font(.system(size: (kind.large ? 12 : 13) * scale))
@@ -280,7 +294,8 @@ struct RitaAttachmentThumbnail: View {
             }
             .padding(.horizontal, 9 * scale)
             .padding(.vertical, kind.large ? 9 * scale : 0)
-            .frame(width: (kind.large ? 122 : 212) * scale, height: (kind.large ? 122 : 36) * scale, alignment: .leading)
+            .frame(width: flexible ? nil : (kind.large ? 122 : 212) * scale, height: kind.large ? 122 * scale : nil, alignment: .leading)
+            .frame(minHeight: 36 * scale, alignment: .leading)
             .background(Color.primary.opacity(isHovered ? 0.055 : 0.015), in: shape)
             .contentShape(shape)
         }

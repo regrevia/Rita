@@ -1341,6 +1341,12 @@ function switchView(view) {
   if (view === 'automations') loadAudit();
 }
 
+const macKeys = /mac/i.test(navigator.userAgentData?.platform || navigator.platform);
+function shortcut(key) {
+  if (macKeys) return '⌘' + key;
+  return (key === 'K' || key === 'N' ? 'Ctrl+Alt+' : 'Ctrl+') + key;
+}
+
 function openCmdPalette() {
   $('cmd-palette-overlay').classList.remove('hidden');
   const input = $('cmd-palette-input');
@@ -1354,8 +1360,8 @@ function renderCmdResults(query) {
   const list = $('cmd-palette-results');
   list.innerHTML = '';
   const items = [
-    { label: '新建对话', meta: '⌘N', action: () => createNewThread() },
-    { label: '切换右侧检查器', meta: '⌘.', action: () => toggleInspector() },
+    { label: '新建对话', meta: shortcut('N'), action: () => createNewThread() },
+    { label: '切换右侧检查器', meta: shortcut('.'), action: () => toggleInspector() },
     { label: '撤回最近一次工作台变更', meta: 'Undo', action: () => undoLastStateChange() },
     { label: t('switchLangLabel'), meta: currentLang, action: () => openLanguageModal() },
     { label: '打开插件市场', meta: '插件', action: () => { state.pluginsTab = 'market'; switchView('plugins'); } },
@@ -1693,14 +1699,20 @@ function wireEvents() {
   };
   $('btn-add-bot').onclick = () => showToast('请在 macOS 桌面端或使用 rita secret bind 安全绑定 API 凭据');
 
-  // Command Palette & Global Shortcuts (macOS ⌘ + Windows/Linux Ctrl)
+  // Browsers reserve Ctrl+N and Ctrl+K on Windows.
+  document.querySelector('.nav-kbd').textContent = shortcut('N');
+  for (const id of ['btn-unlag-refresh', 'btn-cmd-palette', 'btn-toggle-inspector']) {
+    $(id).title = $(id).title.replace(/⌘(.)/, (_, key) => shortcut(key));
+  }
   $('cmd-palette-overlay').onclick = (e) => {
     if (e.target === $('cmd-palette-overlay')) $('cmd-palette-overlay').classList.add('hidden');
   };
   $('cmd-palette-input').addEventListener('input', (e) => renderCmdResults(e.target.value));
 
   window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.getModifierState('AltGraph')) return;
     const mod = e.metaKey || e.ctrlKey;
+    if (e.altKey && (macKeys || !e.ctrlKey || !['n', 'k'].includes(e.key.toLowerCase()))) return;
     if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmdPalette(); }
     else if (mod && e.key === '.') { e.preventDefault(); toggleInspector(); }
     else if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); createNewThread(); }

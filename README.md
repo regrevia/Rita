@@ -82,6 +82,14 @@ rita state undo                           # 撤销上一次工作区元数据变
 rita web --port 4789                      # 启动零依赖本地 Web 端
 ```
 
+**Windows 网页端**　先在 Mac 启动 Rita，或在解压后的 CLI 目录运行上面的 Web 命令。若已有访问 Mac 的 SSH 权限，在 Windows PowerShell 执行以下命令，将用户名和主机名替换为自己的配置。
+
+```powershell
+ssh -N -L 127.0.0.1:4789:127.0.0.1:4789 mac-user@mac-host
+```
+
+保持终端打开，在 Edge 或 Chrome 访问 http://127.0.0.1:4789 。用 Ctrl+Alt+N 新建会话，Ctrl+Alt+K 打开命令面板。项目文件、Agent 和命令都在 Mac 上运行。只在可信电脑使用，不要公开转发端口。关闭 SSH 即断开访问。
+
 [群聊交接、自然语言工作流与 Swift SDK](docs/AGENT_HANDOFF.md)
 
 ---

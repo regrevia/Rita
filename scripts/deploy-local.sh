@@ -127,12 +127,14 @@ if [[ -n "$PACKAGE_DIR" ]]; then
   zip="Rita-$VERSION-macos-arm64.zip"
   cli="rita-cli-$VERSION-macos-arm64.tar.gz"
   ditto -c -k --norsrc --keepParent "$STAGE_APP" "$zip"
-  COPYFILE_DISABLE=1 tar -czf "$cli" -C "$BIN_DIR" rita
+  COPYFILE_DISABLE=1 tar -czf "$cli" -C "$BIN_DIR" rita -C "$resources" web brand
   shasum -a 256 "$zip" "$cli" > SHA256SUMS.txt
   shasum -a 256 -c SHA256SUMS.txt
   check="$STAGING_ROOT/check"
   ditto -x -k "$zip" "$check"
   tar -xzf "$cli" -C "$check"
+  test -s "$check/web/app.js"
+  test -s "$check/brand/rita-icon-clean.png"
   codesign --verify --deep --strict "$check/Rita.app"
   test -s "$check/Rita.app/Contents/Resources/AppIcon.icns"
   test -s "$check/Rita.app/Contents/Resources/web/app.js"

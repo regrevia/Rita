@@ -1,4 +1,3 @@
-import CryptoKit
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
@@ -45,6 +44,7 @@ struct ConversationView: View {
     @Environment(\.ritaScale) private var scale
     @FocusState private var composerFocused: Bool
     @State private var editingMember: EngineID?
+    @State private var choosingMembers = false
     @State private var showInvitePopover = false
     @State private var showTokenPie = false
     @State private var showAdd = false
@@ -343,6 +343,7 @@ struct ConversationView: View {
         let names = (members.map { store.roomName($0, in: threadID) } + custom.map(\.name)).joined(separator: L10n.pick("、", ", "))
         return Button {
             editingMember = nil
+            choosingMembers = false
             showInvitePopover.toggle()
         } label: {
             HStack(spacing: -6 * scale) {
@@ -376,33 +377,34 @@ struct ConversationView: View {
                     HStack {
                         RitaMenuSectionHeader(title)
                         Spacer()
-                        RitaIconButton("person.2.badge.plus", help: L10n.pick("全部加入", "Add All")) {
-                            editMembers { await store.ensureRoomMembers(EngineID.allCases, in: threadID, apiIDs: available.map(\.id)) }
+                        RitaIconButton(choosingMembers ? "checkmark" : "person.2.badge.plus",
+                                       help: choosingMembers ? L10n.pick("完成", "Done") : L10n.pick("添加成员", "Add members")) {
+                            choosingMembers.toggle()
                         }
                         .padding(.trailing, 8)
-                        .disabled(members.count == EngineID.allCases.count && custom.count == available.count)
                     }
-                    ForEach(available) { bot in
+                    ForEach(choosingMembers ? available : custom) { bot in
                         let joined = custom.contains { $0.id == bot.id }
-                        RitaMenuRow(title: bot.name, isSelected: joined) {
+                        RitaMenuRow(title: bot.name, isSelected: choosingMembers && joined) {
                             editMembers { await store.toggleRoomAPI(bot, in: threadID) }
                         } leading: {
                             EngineIconView(engine: nil, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
                         } trailing: {
                             if joined { ActivityLabel(running: store.activeOfficeMembers(in: threadID).contains(bot.id)) }
                         }
-                        .accessibilityLabel(joined ? "移除 \(bot.name)" : "加入 \(bot.name)")
+                        .disabled(!choosingMembers)
+                        .accessibilityLabel(!choosingMembers ? bot.name : joined ? "移除 \(bot.name)" : "加入 \(bot.name)")
                     }
-                    ForEach(members + EngineID.allCases.filter { !members.contains($0) }) { engine in
+                    ForEach(choosingMembers ? EngineID.allCases : members) { engine in
                         let inRoom = members.contains(engine)
                         HStack(spacing: 2) {
-                            if inRoom {
+                            if inRoom && !choosingMembers {
                                 Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary)
                                     .frame(width: 22, height: 26).contentShape(Rectangle())
                                     .draggable(threadID + ":" + engine.rawValue)
                                     .help(L10n.pick("拖动排序", "Drag to reorder"))
                             }
-                            RitaMenuRow(title: store.roomName(engine, in: threadID), isSelected: inRoom) {
+                            RitaMenuRow(title: store.roomName(engine, in: threadID), isSelected: choosingMembers && inRoom) {
                                 editMembers { await store.toggleRoomMember(engine, in: threadID) }
                             } leading: {
                                 EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
@@ -411,16 +413,17 @@ struct ConversationView: View {
                                     ActivityLabel(running: store.activeOfficeMembers(in: threadID).contains("engine:\(engine.rawValue)"))
                                 }
                             }
+                            .accessibilityLabel(choosingMembers && !inRoom ? L10n.pick("加入 \(engine.displayName)", "Add \(engine.displayName)") : store.roomName(engine, in: threadID))
                             .accessibilityAddTraits(inRoom ? .isSelected : [])
-                            .disabled(inRoom && members.count == 1)
-                            if inRoom {
+                            .disabled(!choosingMembers || (inRoom && members.count == 1))
+                            if inRoom && !choosingMembers {
                                 RitaIconButton("pencil", help: L10n.pick("编辑 \(engine.displayName) 的群名片", "Edit \(engine.displayName) group profile")) {
                                     editingMember = engine
                                 }.disabled(store.isStreaming || store.isSending || store.queuedPreview != nil)
                             }
                         }
                         .dropDestination(for: String.self) { values, _ in
-                            guard inRoom, let item = values.first,
+                            guard !choosingMembers, inRoom, let item = values.first,
                                   let source = members.first(where: { threadID + ":" + $0.rawValue == item }) else { return false }
                             editMembers { await store.moveMember(source, onto: engine, in: threadID) }
                             return true
@@ -1303,7 +1306,7 @@ struct AgentActivity: View {
             let active = members.filter { running.contains($0.id) }
             let reporting = members.filter { !running.contains($0.id) && (plans[$0.id] != nil || history[$0.id] != nil) }
             let idle = members.filter { !running.contains($0.id) && plans[$0.id] == nil && history[$0.id] == nil }
-            let steps = members.flatMap { plans[$0.id] ?? [] }
+            let steps = active.flatMap { plans[$0.id] ?? [] }
             let done = steps.filter { $0.status == .completed }.count
             let title = L10n.pick("Agent 活动", "Agent activity")
             VStack(spacing: 0) {
@@ -1368,6 +1371,11 @@ struct AgentActivity: View {
             .frame(width: expanded ? 316 * scale : nil)
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
+            .onChange(of: running) { previous, current in
+                if let detailedMember, previous.contains(detailedMember), !current.contains(detailedMember) {
+                    self.detailedMember = nil
+                }
+            }
             .onChange(of: expanded) { _, open in
                 if !open { detailedMember = nil; hoverOrder = [] }
             }
@@ -1382,15 +1390,12 @@ struct AgentActivity: View {
     @ViewBuilder private func member(_ bot: RitaBotProfile, running: Bool, items: [AgentStep], rows: [ToolLine]) -> some View {
         let detailed = detailedMember == bot.id
         let current = items.first { $0.status == .inProgress } ?? items.first { $0.status == .pending }
-        let hasDetails = !items.isEmpty || rows.count > 1
+        let hasDetails = !items.isEmpty || !rows.isEmpty
         let header = HStack(spacing: 8) {
             EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
             Text(bot.name).font(.system(size: 12 * scale, weight: running ? .semibold : .regular)).lineLimit(1)
             Spacer()
-            if !running && (!rows.isEmpty || !items.isEmpty) {
-                Label(L10n.pick("执行记录", "Activity"), systemImage: "clock.arrow.circlepath")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else { status(bot) }
+            status(bot)
             if hasDetails {
                 Image(systemName: detailed ? "chevron.up" : "chevron.down").font(.caption2).foregroundStyle(.secondary)
             }
@@ -1403,12 +1408,15 @@ struct AgentActivity: View {
             } else { header }
             if detailed && !items.isEmpty {
                 AgentChecklist(items: items, running: running)
-            } else if let current {
+            } else if running, let current {
                 Text(verbatim: current.title).font(.caption).lineLimit(1).padding(.leading, 22)
                     .help(current.title)
             }
-            if !rows.isEmpty {
-                ToolTimeline(rows: rows, running: running, compact: !detailed)
+            if detailed && !rows.isEmpty {
+                ToolTimeline(rows: rows, running: running)
+            } else if running {
+                let pending = rows.filter { $0.end == nil }
+                if !pending.isEmpty { ToolTimeline(rows: pending, running: true, compact: true) }
             }
         }
     }
@@ -1417,7 +1425,8 @@ struct AgentActivity: View {
         let running = store.activeOfficeMembers(in: threadID).contains(bot.id)
         if running, let clock = store.memberClocks[threadID]?[bot.id] {
             let working = store.toolHistory[threadID]?[bot.id]?.contains { $0.end == nil } == true
-            ReplyClock(phase: working ? .tool : store.replyPhases[clock.id] ?? .waiting, started: clock.start)
+            ReplyClock(phase: working ? .tool : store.replyPhases[clock.id] ?? .waiting, started: clock.start,
+                       queued: store.isWaitingForWorkspace(threadID, member: bot.id))
         } else {
             ActivityLabel(running: running)
         }
@@ -1519,9 +1528,12 @@ private struct WorkflowPrediction: View {
                 EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
                 Text(store.roomName(engine, in: threadID)).lineLimit(1)
             }.font(.caption).foregroundStyle(.secondary)
-        } else if route.parallel.count > 1 {
+        } else if !route.parallel.isEmpty && route.parallel.count + store.allMentionBots(text, in: threadID).count > 1 {
+            let extras = store.allMentionBots(text, in: threadID).compactMap { bot in
+                bot.apiBotID.map { RelayParticipant(apiBotID: $0, displayName: bot.name, role: "") }
+            }
             HStack {
-                WorkflowSteps(members: route.parallel.map { RelayParticipant(engineID: $0, role: "") }, mode: .parallel)
+                WorkflowSteps(members: route.parallel.map { RelayParticipant(engineID: $0, role: "") } + extras, mode: .parallel)
                 if let owner = store.assignment(text, workers: route.parallel, in: threadID).owner {
                     Image(systemName: "arrow.right")
                     Text(store.roomName(owner, in: threadID) + L10n.pick(" 汇总", " reports")).lineLimit(1)
@@ -1598,21 +1610,7 @@ struct ReplyDocument: View {
     }
 
     let text: String
-    let quote: (String) -> Void
     @State private var expanded = false
-    @State private var attachment: MessageAttachment?
-
-    nonisolated static func materialize(_ text: String, filename: String, root: URL) throws -> String {
-        let directory = root.appendingPathComponent("app.rita.desktop/replies/\(SHA256.hash(data: Data(text.utf8)).description)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let file = directory.appendingPathComponent(filename)
-        if !FileManager.default.fileExists(atPath: file.path) {
-            try Data(text.utf8).write(to: file, options: .atomic)
-        }
-        return file.path
-    }
-
     @Environment(\.ritaScale) private var scale
 
     private var excerpt: String {
@@ -1635,25 +1633,10 @@ struct ReplyDocument: View {
             } else {
                 SelectableReply(blocks: [.paragraph(id: 0, text: excerpt)], scale: scale, lineLimit: 5)
             }
-            HStack(spacing: 8) {
-                if let attachment {
-                    RitaAttachmentThumbnail(attachment: attachment, onQuoteToComposer: quote)
-                }
-                RitaIconButton(expanded ? "chevron.up" : "chevron.down",
-                               help: expanded ? L10n.pick("收起", "Collapse") : L10n.pick("展开全文", "Show full reply")) {
-                    expanded.toggle()
-                }
+            RitaIconButton(expanded ? "chevron.up" : "chevron.down",
+                           help: expanded ? L10n.pick("收起", "Collapse") : L10n.pick("展开全文", "Show full reply")) {
+                expanded.toggle()
             }
-        }
-        .task(id: text) {
-            let name = L10n.pick("回复全文.md", "Full reply.md")
-            let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            guard let root else { return }
-            let item = await Task.detached(priority: .utility) { () -> MessageAttachment? in
-                guard let path = try? Self.materialize(text, filename: name, root: root) else { return nil }
-                return MessageAttachment.from(path: path)
-            }.value
-            if !Task.isCancelled { attachment = item }
         }
     }
 }
@@ -1661,6 +1644,7 @@ struct ReplyDocument: View {
 struct ReplyClock: View {
     let phase: AgentPhase
     let started: Date
+    var queued = false
 
     var body: some View {
         TimelineView(.periodic(from: started, by: 1)) { tick in
@@ -1674,7 +1658,8 @@ struct ReplyClock: View {
     func label(at now: Date) -> String {
         let state: String
         switch phase {
-        case .waiting: state = L10n.pick("等待中", "Waiting")
+        case _ where queued: state = L10n.pick("等待工作区", "Workspace queued")
+        case .waiting: state = L10n.pick("等待响应", "Awaiting response")
         case .thinking: state = L10n.pick("思考中", "Thinking")
         case .tool: state = L10n.pick("执行中", "Working")
         case .replying: state = L10n.pick("回复中", "Replying")
@@ -1847,7 +1832,7 @@ private struct MessageRowView: View, Equatable {
 
             if !message.content.isEmpty {
                 if !streaming && message.content.utf8.count > 3000 {
-                    ReplyDocument(text: message.content, quote: onQuoteFile)
+                    ReplyDocument(text: message.content)
                 } else if streaming, let tail = ReplyDocument.liveTail(message.content) {
                     SelectableReply(blocks: [], scale: scale, plain: tail)
                 } else {

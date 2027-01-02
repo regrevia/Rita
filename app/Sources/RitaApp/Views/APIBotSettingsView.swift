@@ -33,7 +33,7 @@ struct RitaSettingsView: View {
         VStack(spacing: 0) {
             Form {
                 Button { showingPhone.toggle() } label: {
-                    Label(L10n.pick("连接 iPhone", "Connect iPhone"), systemImage: "qrcode")
+                    Label(L10n.pick("移动设备", "Mobile devices"), systemImage: "qrcode")
                 }
                 .popover(isPresented: $showingPhone) { PhonePairingView(store: store) }
                 Section(L10n.pick("记忆", "Memory")) {

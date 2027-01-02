@@ -118,6 +118,7 @@ struct Chat: View {
                         .disabled(!link.available)
                     }
                     Menu {
+                        if let number = link.state?.deviceNumber { Text("设备 \(number)") }
                         Button("刷新", systemImage:"arrow.clockwise") {
                             link.suspend()
                             link.restore()

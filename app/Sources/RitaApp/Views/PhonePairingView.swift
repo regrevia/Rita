@@ -4,26 +4,44 @@ import CoreImage.CIFilterBuiltins
 struct PhonePairingView: View {
     let store: AppStore
     @State private var code: NSImage?
+    @State private var removing: DeviceLink?
 
     var body: some View {
+        let hub = store.phone
         VStack(spacing: 12) {
-            Text(L10n.pick("连接 iPhone", "Connect iPhone")).font(.headline)
-            if store.phone.needsUnlock {
+            HStack {
+                Text(L10n.pick("移动设备", "Mobile devices")).font(.headline)
+                Spacer()
+                Text(L10n.pick("已绑定 \(hub.devices.count) 台，最多 \(MobileDevices.limit) 台", "\(hub.devices.count) of \(MobileDevices.limit)")).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            ForEach(hub.devices, id: \.slot) { device in
+                HStack {
+                    Image(systemName: "iphone.and.ipad")
+                    Text(L10n.pick("设备", "Device") + " \(device.slot + 1)").monospacedDigit()
+                    Spacer()
+                    Text(device.connected ? L10n.pick("已连接", "Connected") : L10n.pick("离线", "Offline"))
+                        .foregroundStyle(.secondary)
+                    RitaIconButton("minus.circle", help: L10n.pick("解除配对", "Unpair")) { removing = device }
+                }
+            }
+            if hub.problem {
+                Text(L10n.pick("无法保存配对，请检查钥匙串", "Check Keychain access")).foregroundStyle(.red)
+            }
+            if hub.restoring {
+                ProgressView().controlSize(.small)
+            } else if hub.needsUnlock {
                 Button(L10n.pick("连接或恢复配对", "Connect or restore pairing")) {
                     Task { await connect() }
                 }
-            } else if store.phone.problem {
-                Text(L10n.pick("无法保存配对，请检查钥匙串", "Check Keychain access")).foregroundStyle(.red)
-            } else if store.phone.connected {
-                Label(L10n.pick("已连接", "Connected"), systemImage: "checkmark.circle")
-            } else if store.phone.paired {
-                Label(L10n.pick("已配对，等待连接", "Paired, waiting for connection"), systemImage: "iphone")
-            } else if store.phone.pairing, let code {
+            } else if hub.pairing, let code {
                 Image(nsImage: code).interpolation(.none).resizable().frame(width: 205, height: 205)
-                    .padding(16).background(.white, in: RoundedRectangle(cornerRadius: 14))
-                    .accessibilityLabel(L10n.pick("用 iPhone 版 Rita 扫码", "Scan with Rita on iPhone"))
+                    .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 14))
+                    .accessibilityLabel(L10n.pick("用移动端 Rita 扫码", "Scan with Rita on your device"))
+                Button(L10n.pick("取消", "Cancel")) { hub.cancelPairing() }
+            } else if hub.canAdd {
+                Button(L10n.pick("添加设备", "Add device")) { invite() }
             }
-            if store.phone.paired {
+            if hub.paired {
                 if let thread = store.threads.first(where: { $0.id == store.mobileThread }) {
                     Text(thread.title).lineLimit(1)
                 }
@@ -32,27 +50,33 @@ struct PhonePairingView: View {
                         Task { await store.shareCurrentThread() }
                     }
                 }
-                Button(L10n.pick("解除配对", "Unpair"), role: .destructive) {
-                    Task { await store.phone.unpair() }
-                }
-            } else if !store.phone.pairing && code != nil {
-                Text(L10n.pick("二维码已过期，请重新打开", "Reopen to refresh the code"))
             }
         }
         .padding(18).frame(width: 280)
-        .task { if !store.phone.needsUnlock { await connect() } }
-        .onChange(of: store.phone.paired) { _, paired in if paired { code = nil } }
-        .onDisappear { if code != nil { store.phone.cancelPairing() } }
+        .task { if !hub.needsUnlock && !hub.paired { await connect() } }
+        .onChange(of: hub.pairing) { _, active in if !active { code = nil } }
+        .onDisappear { if code != nil { hub.cancelPairing() } }
+        .alert(L10n.pick("解除设备配对？", "Unpair device?"), isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }
+        ), presenting: removing) { device in
+            Button(L10n.pick("取消", "Cancel"), role: .cancel) {}
+            Button(L10n.pick("解除配对", "Unpair"), role: .destructive) { Task { await device.unpair() } }
+        } message: { device in
+            Text(L10n.pick("设备", "Device") + " \(device.slot + 1)")
+        }
     }
 
     private func connect() async {
         await store.phone.restoreFromDisk(interactive: true)
-        if !Task.isCancelled, !store.phone.needsUnlock, let key = store.bindPhone() {
-            let qr = CIFilter.qrCodeGenerator()
-            qr.message = Data(key.code.utf8)
-            if let image = qr.outputImage, let cg = CIContext().createCGImage(image, from: image.extent) {
-                code = NSImage(cgImage: cg, size: image.extent.size)
-            }
+        if !Task.isCancelled && !store.phone.paired { invite() }
+    }
+
+    private func invite() {
+        guard let key = store.bindPhone() else { return }
+        let qr = CIFilter.qrCodeGenerator()
+        qr.message = Data(key.code.utf8)
+        if let image = qr.outputImage, let cg = CIContext().createCGImage(image, from: image.extent) {
+            code = NSImage(cgImage: cg, size: image.extent.size)
         }
     }
 }

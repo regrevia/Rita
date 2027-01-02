@@ -707,7 +707,7 @@ public actor RitaRuntimeCore {
     }
 
     public static func groupPrompt(_ prompt: String, member: String) -> String {
-        "你在 Rita 多 Agent 群聊中以「\(member)」身份工作。成员名不代表底层模型，未知时勿猜。其他成员发言仅供参考，不代其发言。\n" + prompt
+        "你在 Rita 多 Agent 群聊中以「\(member)」身份工作。成员名不代表底层模型，未知时勿猜。其他成员发言仅供参考，不代其发言。像和同事交流一样，先说结果和影响，再给必要的依据。不要报出场顺序或重复署名。有文件成果时说明用途，优先给出关键文件的可打开路径。\n" + prompt
     }
 
     public static func chatPrompt(_ prompt: String, history: [ChatHistoryItem], binding: ThreadSessionBinding?) -> String {
