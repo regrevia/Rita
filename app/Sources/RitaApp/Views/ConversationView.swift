@@ -160,6 +160,7 @@ struct ConversationView: View {
                             } ?? store.bots.filter(\.isOnline).compactMap { bot in
                                 bot.engineID.map { HandoffTarget(id: $0, title: bot.name) }
                             }
+                            let mentionNames = store.roomBots.map(\.name)
                             ForEach(rows) { message in
                                 let msgAvatar: String? = message.engineID == nil
                                     ? (message.authorKey.flatMap { store.agentAvatars[$0] } ?? "sparkles")
@@ -167,6 +168,7 @@ struct ConversationView: View {
                                 MessageRowView(
                                     message: message,
                                     customAvatar: msgAvatar,
+                                    mentionNames: message.role == .user ? mentionNames : [],
                                     isLatest: message.id == latestID,
                                     phase: store.replyPhases[message.id],
                                     onQuote: { store.quotedMessage = message },
@@ -1354,7 +1356,7 @@ struct AgentActivity: View {
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .task(id: hovering) {
-                do { try await Task.sleep(for: .milliseconds(hovering ? 220 : 140)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(hovering ? 100 : 140)) } catch { return }
                 preview = hovering && !pinned
             }
             .ritaGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), elevated: true)
@@ -1364,7 +1366,8 @@ struct AgentActivity: View {
     @ViewBuilder private func status(_ bot: RitaBotProfile) -> some View {
         let running = store.activeOfficeMembers(in: threadID).contains(bot.id)
         if running, let clock = store.memberClocks[threadID]?[bot.id] {
-            ReplyClock(phase: store.replyPhases[clock.id] ?? .waiting, started: clock.start)
+            let working = store.toolHistory[threadID]?[bot.id]?.contains { $0.end == nil } == true
+            ReplyClock(phase: working ? .tool : store.replyPhases[clock.id] ?? .waiting, started: clock.start)
         } else {
             ActivityLabel(running: running)
         }
@@ -1640,6 +1643,7 @@ private struct MessageRowView: View, Equatable {
     @Environment(\.ritaScale) private var scale
     let message: PrototypeMessage
     let customAvatar: String?
+    let mentionNames: [String]
     let isLatest: Bool
     let phase: AgentPhase?
     private var streaming: Bool { phase != nil }
@@ -1650,7 +1654,7 @@ private struct MessageRowView: View, Equatable {
 
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.message == rhs.message
-            && lhs.customAvatar == rhs.customAvatar
+            && lhs.customAvatar == rhs.customAvatar && lhs.mentionNames == rhs.mentionNames
             && lhs.targets == rhs.targets && lhs.isLatest == rhs.isLatest && lhs.phase == rhs.phase
     }
 
@@ -1751,7 +1755,7 @@ private struct MessageRowView: View, Equatable {
                 }
 
                 if !message.content.isEmpty {
-                    SelectableReply(blocks: [], scale: scale, plain: message.content)
+                    SelectableReply(blocks: [], scale: scale, plain: message.content, mentionNames: mentionNames)
                         .padding(.horizontal, 16 * scale)
                         .padding(.vertical, 11 * scale)
                         .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -1841,10 +1845,20 @@ enum MentionHighlighter {
         options: [.caseInsensitive]
     )
 
-    static func matches(in text: String) -> [NSRange] {
+    static func matches(in text: String, names: [String] = []) -> [NSRange] {
         guard text.contains("@"), let regex else { return [] }
         let ns = text as NSString
-        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map(\.range)
+        let range = NSRange(location: 0, length: ns.length)
+        var matches = regex.matches(in: text, range: range).map(\.range)
+        for name in names where !name.isEmpty && text.contains("@" + name) {
+            let pattern = #"(?<![A-Za-z0-9_.+@-])@"# + NSRegularExpression.escapedPattern(for: name) + #"(?=$|[\s，。,:：!?！？])"#
+            if let alias = try? NSRegularExpression(pattern: pattern) {
+                for match in alias.matches(in: text, range: range) where !matches.contains(match.range) {
+                    matches.append(match.range)
+                }
+            }
+        }
+        return matches
     }
 
     static func attributedString(for text: String) -> AttributedString {

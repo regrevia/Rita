@@ -14,7 +14,7 @@ public enum RelayLifecycle {
     ]
 
     public static func requiresSequence(_ text: String) -> Bool {
-        text.range(of: #"然后|接着|再由|再让|依次|交给|接力|基于上一步|根据(?!这些|上述|已有|以下|当前|现有|以上|该|此)[^，。！？,]{0,8}结果|先.{1,100}再|→|->|\b(?:then|afterwards|handoff|followed by)\b"#,
+        text.range(of: #"然后(?!\s*(?:我|用户))|接着|再由|再让|依次|交给|接力|基于上一步|根据(?!这些|上述|已有|以下|当前|现有|以上|该|此)[^，。！？,]{0,8}结果|先.{1,100}再|→|->|\b(?:then|afterwards|handoff|followed by)\b"#,
                    options: [.regularExpression, .caseInsensitive]) != nil
     }
 

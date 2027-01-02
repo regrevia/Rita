@@ -147,6 +147,41 @@ final class ConversationInteractionTests: XCTestCase {
         }
     }
 
+    func testToolCommandPreviewAndGrouping() async throws {
+        func line(_ id: String, _ cmd: String, done: Bool = true, failed: Bool = false) throws -> ToolLine {
+            func signal(_ phase: String) throws -> ToolActivity {
+                let json = #"{"type":"item.\#(phase)","item":{"type":"command_execution","id":"\#(id)","command":"\#(cmd)","exit_code":\#(failed ? 1 : 0)}}"#
+                for case .activity(let event) in CLIRunner.extractStreamEvents(engine: .codex, line: json, alreadyEmittedText: false) { return event }
+                return try XCTUnwrap(nil, "Missing activity")
+            }
+            return ToolLine(start: try signal("started"), end: done ? try signal("completed") : nil)
+        }
+        let rows = try [line("a", "swift test --filter private", done: false),
+                        line("b", "git status", failed: true), line("c", "git status"),
+                        line("d", "/bin/zsh -lc 'git status --short && echo PRIVATE'")]
+        let groups = ToolTimeline.grouped(rows, running: true)
+        XCTAssertEqual(groups.map { $0.row.label }, ["swift test", "git status", "git status"])
+        XCTAssertEqual(groups.map(\.count), [1, 2, 1])
+        XCTAssertTrue(groups.last?.row.failed == true)
+        XCTAssertNil(try line("e", "PRIVATE --secret").start.command)
+        let json = #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"x","name":"Bash","input":{"command":"cd /private && rg PRIVATE"}}]}}"#
+        let events = CLIRunner.extractStreamEvents(engine: .claude, line: json, alreadyEmittedText: false)
+        XCTAssertTrue(events.contains { if case .activity(let signal) = $0 { return signal.command == "rg" }; return false })
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 316, height: 320),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let older = try line("old", "git log")
+        window.contentView = NSHostingView(rootView: ToolTimeline(rows: [older] + rows, running: true)
+            .environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        _ = try await control(.staticText, label: "swift test")
+        try await press(L10n.pick("更早的操作", "Earlier actions"))
+        _ = try await control(.staticText, label: "git log")
+        try await press(L10n.pick("收起", "Collapse"))
+    }
+
     func testPlanActivityAndExplicitAssignments() async throws {
         let store = AppStore()
         let thread = ThreadRecord(projectID: "test", title: "Team")

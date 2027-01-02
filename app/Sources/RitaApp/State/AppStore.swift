@@ -1732,6 +1732,7 @@ final class AppStore {
                     sidebarSelection = nil
                 }
             }
+            await syncPhoneCatalog()
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -1901,6 +1902,7 @@ final class AppStore {
                     sidebarSelection = nil
                 }
             }
+            await syncPhoneCatalog()
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -2367,7 +2369,7 @@ final class AppStore {
         pendingAttachments.removeAll { $0.id == id }
     }
 
-    private func promptWithContext(_ message: PrototypeMessage) -> String {
+    private func promptWithContext(_ message: PrototypeMessage, body: String? = nil) -> String {
         var promptParts: [String] = []
         if let replyPreview = message.replyPreview, !replyPreview.isEmpty {
             promptParts.append("引用上下文：\n\(replyPreview)")
@@ -2376,8 +2378,9 @@ final class AppStore {
             let pathsBlock = message.attachments.map { "@\"\($0.path)\"" }.joined(separator: "\n")
             promptParts.append("附件路径：\n\(pathsBlock)")
         }
-        if !message.content.isEmpty {
-            promptParts.append(message.content)
+        let content = body ?? message.content
+        if !content.isEmpty {
+            promptParts.append(content)
         }
         return promptParts.joined(separator: "\n\n")
     }
@@ -2989,11 +2992,11 @@ final class AppStore {
         let userMsg = PrototypeMessage(
             role: .user,
             authorName: L10n.t("composer.you"),
-            content: trimmed,
+            content: rawTrimmed,
             replyPreview: replyPreview,
             attachments: currentAttachments
         )
-        let basePrompt = promptWithContext(userMsg)
+        let basePrompt = promptWithContext(userMsg, body: trimmed)
         composerText = ""
         quotedMessage = nil
         pendingAttachments = []
@@ -3316,6 +3319,7 @@ final class AppStore {
             self.threadParticipants = state.threadParticipants
             self.projects = state.projects
             self.threads = try await core.listThreads()
+            await syncPhoneCatalog()
             await loadPlugins()
         } catch {
             self.lastErrorMessage = error.localizedDescription
@@ -3341,6 +3345,7 @@ final class AppStore {
 
         let loadedThreads = authoritative.threads
         self.threads = loadedThreads
+        reconcilePhoneSelection()
         self.apiBots = authoritative.bots
         self.engines = authoritative.engines
         if let firstProjectThread = loadedThreads.first(where: { !isDirectBotThread($0) }) {
@@ -4016,12 +4021,24 @@ extension AppStore {
         }
     }
 
+    private func reconcilePhoneSelection() {
+        if let mobileThread, !threads.contains(where: { $0.id == mobileThread }) {
+            self.mobileThread = nil
+        }
+    }
+
+    private func syncPhoneCatalog() async {
+        reconcilePhoneSelection()
+        await pushPhone(browse: true)
+    }
+
     private func receiveMobile(_ command: MobilePacket) async {
         guard let core = runtimeCore else { return }
         if command.action == "sync" {
+            reconcilePhoneSelection()
             let icons = await EngineArtwork.shared.phoneIcons()
             if let id = mobileThread, streams[id] == nil { await reloadThreadMessages(threadID: id) }
-            await pushPhone(icons: icons)
+            await pushPhone(browse: true, icons: icons)
             return
         }
         if command.action == "browse" { await pushPhone(browse: true); return }

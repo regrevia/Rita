@@ -5,7 +5,7 @@ import RitaProtocol
 
 struct OfficeIntervalPicker: View {
     static let seconds = [1, 2, 5, 10, 30, 60]
-    @AppStorage("rita.office.interval") private var interval = 5
+    @AppStorage("rita.office.interval") private var interval = 1
 
     var body: some View {
         Picker(L10n.pick("轮询间隔", "Polling interval"), selection: $interval) {
@@ -31,7 +31,7 @@ struct OfficeMember: Identifiable, Equatable {
 
 struct AgentOffice: View {
     let store: AppStore
-    @AppStorage("rita.office.interval") private var interval = 5
+    @AppStorage("rita.office.interval") private var interval = 1
     @Environment(\.ritaScale) private var scale
     @State private var selectedSeat: String?
 
@@ -120,7 +120,7 @@ struct AgentOffice: View {
         .padding(.horizontal, 6)
         .onDisappear { store.externalMembers = [:] }
         .task(id: interval) {
-            let delay = OfficeIntervalPicker.seconds.contains(interval) ? interval : 5
+            let delay = OfficeIntervalPicker.seconds.contains(interval) ? interval : 1
             while !Task.isCancelled {
                 let next = await store.externalActivity()
                 guard !Task.isCancelled else { return }

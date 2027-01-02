@@ -6,6 +6,15 @@ import XCTest
 
 @MainActor
 final class AppStoreCancellationTests: XCTestCase {
+    func testAllMentionNarrationDoesNotSerializeTheTeam() async throws {
+        let f = try await makeStore()
+        let team: [EngineID] = [.codex, .claude, .dsh]
+        f.store.threadParticipants[f.thread.id] = team.map(\.rawValue)
+        f.store.engines = team.map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
+        XCTAssertEqual(f.store.collaborationRoute("@所有人 保存素材，然后我去剪辑的时候就可以用了，值得做吗", in: f.thread.id).parallel, team)
+        XCTAssertTrue(RelayLifecycle.requiresSequence("先由 Codex 开发，然后由 Claude 审阅"))
+    }
+
     func testMobileStreamingOnlyReplacesTheMatchingLastLine() throws {
         let lines = (0...31).map { MobileLine(id: String($0), author: "agent", text: String(repeating: "x", count: 5000), mine: false) }
         let base = MobilePacket(action: "state", revision: 1, threadID: "t", lines: lines, icons: ["Codex": Data([1])])
@@ -94,6 +103,27 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(runs.map(\.status), [.cancelled])
     }
 
+    func testNicknameMentionSurvivesSendAndReload() async throws {
+        let f = try await makeStore()
+        let id = f.thread.id
+        let store = f.store
+        store.threadParticipants[id] = ["claude", "dsh"]
+        store.engines = [EngineID.claude, .dsh].map { EngineRecord(id: $0, displayName: $0.displayName, status: .ready) }
+        try await store.saveCard(RoomCard(nickname: "大肥鱼"), engine: .dsh, in: id)
+        try "#!/bin/sh\necho ok\n".write(to: f.root.appendingPathComponent("dsh"), atomically: false, encoding: .utf8)
+        let text = "@大肥鱼 你是谁"
+        store.composerText = text
+        await store.sendMessage()
+        XCTAssertEqual(store.currentMessages.first?.content, text)
+        let done = await waitUntil { !store.isStreaming && !store.isSending }
+        XCTAssertTrue(done)
+        let runs = try await f.core.listRuns(threadID: id)
+        XCTAssertEqual(runs.map(\.targetID), [EngineID.dsh.rawValue])
+        await store.reloadThreadMessages(threadID: id)
+        XCTAssertEqual(store.currentMessages.first?.content, text)
+        XCTAssertEqual(MentionHighlighter.matches(in: text, names: ["大肥鱼"]), [NSRange(location: 0, length: 4)])
+    }
+
     func testMobileRoomTargetsOverridePickerAndRespectRoster() async throws {
         let f = try await makeStore()
         let suite = UUID().uuidString
@@ -160,6 +190,13 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(store.selectedThreadID, f.thread.id)
         XCTAssertEqual(store.composerText, "Mac draft")
         XCTAssertEqual(AppStore(runtimeCore: f.core, panelDefaults: defaults).mobileThread, f.thread.id)
+        await store.removeWorkspace(id: second.id)
+        XCTAssertEqual(store.mobileThread, f.thread.id)
+        XCTAssertFalse(store.phoneProjects.contains { $0.id == second.id })
+        await store.deleteThread(id: f.thread.id)
+        XCTAssertNil(store.mobileThread)
+        XCTAssertNil(AppStore(runtimeCore: f.core, panelDefaults: defaults).mobileThread)
+        XCTAssertFalse(store.phoneProjects.flatMap(\.chats).contains { $0.id == f.thread.id })
     }
 
     func testBackgroundPairingRequiresPreviouslyAuthorizedSigner() {

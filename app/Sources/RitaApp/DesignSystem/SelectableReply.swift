@@ -9,8 +9,10 @@ struct SelectableReply: NSViewRepresentable {
     let scale: CGFloat
     var lineLimit = 0
     var plain: String?
+    var mentionNames: [String] = []
 
     final class Reader: NSTextView {
+        var mentionNames: [String] = []
         var rendered: ArraySlice<MarkdownBlock> = []
         var scale: CGFloat = 0
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -112,8 +114,9 @@ struct SelectableReply: NSViewRepresentable {
             view.key = key
             selectionGroup?.readers.add(view)
             view.setSelectedRange(NSRange(location: 0, length: 0))
-        } else if view.scale == scale && view.rendered == blocks && (plain == nil || plain == view.string) { return }
+        } else if view.scale == scale && view.mentionNames == mentionNames && view.rendered == blocks && (plain == nil || plain == view.string) { return }
         view.scale = scale
+        view.mentionNames = mentionNames
         view.rendered = blocks
         let result = NSMutableAttributedString()
         if let plain {
@@ -121,7 +124,7 @@ struct SelectableReply: NSViewRepresentable {
             style.lineSpacing = 5 * scale
             result.append(NSAttributedString(string: plain, attributes: [.font: NSFont.systemFont(ofSize: 14 * scale),
                 .foregroundColor: NSColor.labelColor, .paragraphStyle: style]))
-            for range in MentionHighlighter.matches(in: plain) {
+            for range in MentionHighlighter.matches(in: plain, names: mentionNames) {
                 result.addAttributes([.foregroundColor: NSColor.controlAccentColor,
                     .font: NSFont.boldSystemFont(ofSize: 14 * scale)], range: range)
             }

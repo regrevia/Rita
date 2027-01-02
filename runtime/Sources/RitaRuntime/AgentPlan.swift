@@ -49,18 +49,56 @@ public struct ToolActivity: Sendable, Equatable {
     public let id: String
     public let kind: Kind
     public let file: String?
+    public let command: String?
     public let ended: Bool
     public let failed: Bool
     public let time: ContinuousClock.Instant
 
+    // Keep only known executables and verbs. Never retain the script, arguments or output.
+    private static let verbs: [String: Set<String>] = [
+        "git": ["status", "diff", "show", "log", "branch", "worktree", "add", "commit", "push", "fetch", "pull", "merge", "checkout", "switch", "rev-parse", "ls-files", "grep"],
+        "swift": ["test", "build", "package", "run"],
+        "npm": ["run", "test", "install", "ci", "start"],
+        "pnpm": ["run", "test", "install", "build", "lint"],
+        "go": ["test", "build", "run"], "cargo": ["test", "build", "check", "run"],
+        "gh": ["pr", "issue", "run", "release", "repo"]
+    ]
+    private static let programs: Set<String> = [
+        "rg", "grep", "find", "ls", "pwd", "cat", "head", "tail", "sed", "awk", "wc", "du", "which",
+        "python", "python3", "pytest", "node", "npx", "yarn", "bun", "make", "xcodebuild", "xcrun",
+        "swiftc", "ffprobe", "ffmpeg", "curl", "jq", "envoy", "rita", "echo", "date", "diff", "mkdir", "cp", "mv", "rm"
+    ]
+    private static func preview(_ value: Any?) -> String? {
+        let raw = value as? String ?? (value as? [String])?.prefix(10).map { String($0.prefix(512)) }.joined(separator: " ")
+        guard let raw else { return nil }
+        var words = raw.prefix(512).split(whereSeparator: { $0.isWhitespace || "'\"".contains($0) })[...]
+        while let word = words.popFirst(), let base = word.split(separator: "/").last {
+            let name = String(base)
+            if ["bash", "sh", "zsh", "fish"].contains(name), let flag = words.first, ["-lc", "-c", "-cl"].contains(flag) {
+                words.removeFirst()
+                continue
+            }
+            if name == "cd", words.count >= 2, ["&&", ";"].contains(words[words.startIndex + 1]) {
+                words.removeFirst(2)
+                continue
+            }
+            if programs.contains(name) { return name }
+            guard let allowed = verbs[name] else { return nil }
+            if name == "git", words.first == "-C", words.count >= 2 { words.removeFirst(2) }
+            guard let verb = words.first, allowed.contains(String(verb)) else { return name }
+            return name + " " + verb
+        }
+        return nil
+    }
+
     static func extract(_ engine: EngineID, _ obj: [String: Any]) -> [Self] {
-        func signal(_ id: Any?, _ kind: Kind, path: Any? = nil, ended: Bool = false, failed: Bool = false) -> [Self] {
+        func signal(_ id: Any?, _ kind: Kind, path: Any? = nil, command: Any? = nil, ended: Bool = false, failed: Bool = false) -> [Self] {
             guard let id = id as? String, !id.isEmpty, id.utf8.count < 200 else { return [] }
             var file: String?
             if let path = path as? String, path.utf8.count <= 4096,
                let name = path.split(separator: "/").last, name.count <= 80,
                name.allSatisfy({ $0.isLetter || $0.isNumber || "._- ".contains($0) }) { file = String(name) }
-            return [Self(id: id, kind: kind, file: file, ended: ended, failed: failed, time: .now)]
+            return [Self(id: id, kind: kind, file: file, command: kind == .command ? preview(command) : nil, ended: ended, failed: failed, time: .now)]
         }
         let type = obj["type"] as? String
         if engine == .dsh, type == "tool_call" || type == "tool_result" {
@@ -68,12 +106,12 @@ public struct ToolActivity: Sendable, Equatable {
             let kind: Kind = switch (obj["tool"] as? String)?.lowercased() {
             case "read", "read_file": .read
             case "write", "edit", "write_file": .edit
-            case "bash", "shell": .command
+            case "bash", "shell", "execute_command", "exec_command": .command
             case "grep", "search": .search
             default: .tool
             }
             return signal(obj["callId"], kind, path: input?["path"] ?? input?["file_path"],
-                          ended: type == "tool_result", failed: obj["status"] as? String == "error")
+                          command: input?["command"] ?? input?["cmd"], ended: type == "tool_result", failed: obj["status"] as? String == "error")
         }
         if engine == .codex, let item = obj["item"] as? [String: Any],
            type == "item.started" || type == "item.completed" {
@@ -86,7 +124,7 @@ public struct ToolActivity: Sendable, Equatable {
             default: return []
             }
             return signal(item["id"], kind, path: (item["changes"] as? [[String: Any]])?.first?["path"],
-                          ended: type == "item.completed", failed: item["status"] as? String == "failed" || (item["exit_code"] as? Int ?? 0) != 0)
+                          command: item["command"], ended: type == "item.completed", failed: item["status"] as? String == "failed" || (item["exit_code"] as? Int ?? 0) != 0)
         }
         guard [.claude, .workbuddy, .antigravity].contains(engine),
               type == "assistant" || type == "user",
@@ -100,7 +138,7 @@ public struct ToolActivity: Sendable, Equatable {
             switch block["name"] as? String {
             case "Read": return signal(block["id"], .read, path: input?["file_path"])
             case "Edit", "Write", "MultiEdit": return signal(block["id"], .edit, path: input?["file_path"])
-            case "Bash": return signal(block["id"], .command)
+            case "Bash", "Shell": return signal(block["id"], .command, command: input?["command"] ?? input?["cmd"])
             case "Grep", "Glob", "WebSearch": return signal(block["id"], .search)
             default: return []
             }
