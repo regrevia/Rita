@@ -34,7 +34,7 @@ struct Chat: View {
     @State private var detail = ""
     @State private var draft = ""
     @State private var pendingDraft: String?
-    @State private var selected = ""
+    @State private var selections: [String: String] = [:]
     @State private var attachments: [String: [MobileUpload]] = [:]
     @State private var photos: [PhotosPickerItem] = []
     @State private var pickingPhotos = false
@@ -47,7 +47,7 @@ struct Chat: View {
     @FocusState private var focused: Bool
     private var engine: String {
         let agents = link.state?.agents ?? []
-        if selected.isEmpty { return agents.first ?? "" }
+        guard let id = link.state?.threadID, let selected = selections[id] else { return agents.first ?? "" }
         return agents.contains(selected) ? selected : ""
     }
 
@@ -163,7 +163,7 @@ struct Chat: View {
                 Button("解除配对",role:.destructive) { Task { await link.unpair() } }
             }
             .onChange(of: link.paired) { _, paired in
-                if !paired { attachments = [:]; importID = nil; draft = ""; drafts = [:]; draftID = nil; projects = nil; selected = ""; detail = "" }
+                if !paired { attachments = [:]; importID = nil; draft = ""; drafts = [:]; draftID = nil; projects = nil; selections = [:]; detail = ""; pendingDraft = nil }
             }
             .onChange(of: link.state?.revision) { _, _ in
                 if let state = link.state {
@@ -172,13 +172,13 @@ struct Chat: View {
                         draftID = state.threadID
                         draft = draftID.flatMap { drafts.removeValue(forKey: $0) } ?? ""
                         pendingDraft = nil
-                        selected = ""
                         detail = ""
                     }
                     if let list = state.projects {
                         projects = list
                         let valid = Set(list.flatMap(\.chats).map(\.id))
                         attachments = attachments.filter { valid.contains($0.key) }
+                        selections = selections.filter { valid.contains($0.key) }
                         drafts = drafts.filter { valid.contains($0.key) }
                     }
                     if picking && link.available { picking = false; browser = false }
@@ -344,7 +344,7 @@ struct Chat: View {
                 .disabled(importing || pendingDraft != nil || files.count >= MobileUpload.maxCount)
                 Menu {
                     ForEach(state.agents,id:\.self) { name in
-                        Button { selected = name } label: {
+                        Button { selections[id] = name } label: {
                             if name == engine { Label(name, systemImage: "checkmark") }
                             else { Label { Text(name) } icon: { AgentIcon(data: link.agentIcons[name], name: name) } }
                         }
@@ -361,7 +361,12 @@ struct Chat: View {
                 .accessibilityValue(engine)
                 Spacer()
                 Button {
-                    if state.canStop { Task { await link.request("stop") } }
+                    if state.canStop {
+                        Task {
+                            guard link.state?.acceptsAction(from: state) == true else { return }
+                            await link.request("stop")
+                        }
+                    }
                     else {
                         guard files.isEmpty || state.acceptsUploads == true else {
                             uploadError = "请先更新 Mac 上的 Rita，再发送附件。"
@@ -369,13 +374,20 @@ struct Chat: View {
                         }
                         let target = engine
                         pendingDraft = draft
-                        Task { await link.request("send",engine:target,text:text,uploads:files) }
+                        Task {
+                            guard link.available, link.state?.acceptsAction(from: state) == true else {
+                                pendingDraft = nil
+                                link.problem = true
+                                return
+                            }
+                            await link.request("send", engine: target, text: text, uploads: files)
+                        }
                     }
                 } label: {
                     Image(systemName:state.canStop ? "stop.circle.fill" : "arrow.up.circle.fill")
                         .font(.system(size:34)).frame(width:44,height:44)
                 }.accessibilityLabel(state.canStop ? "停止" : "发送")
-                 .disabled(!link.available || (!state.canStop && (state.busy || importing || pendingDraft != nil || (text.isEmpty && files.isEmpty) || text.count > 8000 || engine.isEmpty)))
+                 .disabled(!link.available || (!state.canStop && (draftID != id || state.busy || importing || pendingDraft != nil || (text.isEmpty && files.isEmpty) || text.count > 8000 || engine.isEmpty)))
             }.padding(.leading, 8)
         }.padding(10).modifier(ComposerMaterial(opaque:opaque)).padding(.horizontal,12).padding(.bottom,6)
     }

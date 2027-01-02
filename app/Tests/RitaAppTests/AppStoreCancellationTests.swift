@@ -59,6 +59,25 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertNil(hub.begin())
     }
 
+    func testMobileClippingKeepsValidUnicode() {
+        let tail = String(repeating: "x", count: 5999)
+        XCTAssertEqual(MobileLine.preview("中" + tail), "…" + tail)
+        XCTAssertEqual(MobileLine.preview("🐟" + tail), "…" + tail)
+        XCTAssertEqual(MobileLine.preview("a" + tail), "a" + tail)
+    }
+
+    func testMobileActionsStayWithDisplayedChatAndStream() {
+        let displayed = MobilePacket(action: "state", revision: 1, threadID: "one")
+        var current = displayed
+        current.revision = 2
+        XCTAssertTrue(current.acceptsAction(from: displayed))
+        current.threadID = "two"
+        XCTAssertFalse(current.acceptsAction(from: displayed))
+        current.threadID = "one"
+        current.ticket = UUID().uuidString
+        XCTAssertFalse(current.acceptsAction(from: displayed))
+    }
+
     func testMobileStreamingOnlyReplacesTheMatchingLastLine() throws {
         let lines = (0...31).map { MobileLine(id: String($0), author: "agent", text: String(repeating: "x", count: 5000), mine: false) }
         let base = MobilePacket(action: "state", revision: 1, threadID: "t", lines: lines, icons: ["Codex": Data([1])])

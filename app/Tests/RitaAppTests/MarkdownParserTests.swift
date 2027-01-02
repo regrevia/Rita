@@ -26,6 +26,22 @@ final class MarkdownParserTests: XCTestCase {
         XCTAssertEqual(blocks.map { $0.listLabel.body }, ["**完成**", "待办", "普通", "继续"])
     }
 
+    func testWindowsLineEndingsAndNumberedSentence() {
+        let input = "1) Run tests. Then review.\n\n| A | B |\n| --- | --- |\n| x | y |\n\n~~~swift\nlet a = 1\n~~~\n尾部"
+        let blocks = MarkdownParser().blocks(for: input)
+        XCTAssertEqual(blocks.first, .numbered(id: 0, index: "1", text: "Run tests. Then review."))
+        let parser = MarkdownParser()
+        let windows = input.replacingOccurrences(of: "\n", with: "\r\n")
+        XCTAssertEqual(parser.blocks(for: windows), blocks)
+        XCTAssertEqual(parser.blocks(for: windows + "\r\n\r\n# 标题"),
+                       MarkdownParser().blocks(for: input + "\n\n# 标题"))
+    }
+
+    func testExtraTableCellsAreNeverSilentlyDropped() {
+        let input = "| A | B |\n| --- | --- |\n| x | y | 不能丢 |"
+        XCTAssertEqual(MarkdownParser().blocks(for: input), [.code(id: 0, language: "markdown", code: input)])
+    }
+
     func testMixedListsPreserveInlineFormatting() {
         let blocks = MarkdownParser().blocks(for: "**进度**\n\n+ 已完成\n2) [结果](https://example.com)\n\n后续")
         XCTAssertEqual(blocks, [.paragraph(id: 0, text: "**进度**"), .bullet(id: 1, text: "已完成"),

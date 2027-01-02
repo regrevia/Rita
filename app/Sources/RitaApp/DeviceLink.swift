@@ -13,6 +13,12 @@ struct MobileLine: Codable, Identifiable, Equatable {
     let text: String
     let mine: Bool
     var agent: String? = nil
+
+    static func preview(_ text: String) -> String {
+        guard text.utf8.count > 6000 else { return text }
+        let tail = text.utf8.suffix(6000).drop(while: { $0 & 0xC0 == 0x80 })
+        return "…" + String(decoding: tail, as: UTF8.self)
+    }
 }
 
 struct PhonePanel: Codable, Equatable, Identifiable {
@@ -90,6 +96,10 @@ struct MobilePacket: Codable, Equatable {
     var chunk: Data?
     var offset: Int?
     var final: Bool?
+
+    func acceptsAction(from displayed: Self) -> Bool {
+        ticket == displayed.ticket && threadID == displayed.threadID
+    }
 
     // Each update carries the current final line, including corrections and clipped previews.
     func compacted(after base: MobilePacket?) -> Self {

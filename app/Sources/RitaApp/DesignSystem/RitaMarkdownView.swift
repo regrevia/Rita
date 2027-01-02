@@ -226,7 +226,8 @@ final class MarkdownParser {
     private var stableCount = 0
     private(set) var stableBytes = 0
 
-    func blocks(for input: String) -> [MarkdownBlock] {
+    func blocks(for source: String) -> [MarkdownBlock] {
+        let input = source.utf8.contains(13) ? source.replacingOccurrences(of: "\r\n", with: "\n") : source
         if input.utf8.elementsEqual(previous.utf8) { return rendered }
         if !input.utf8.starts(with: previous.utf8) {
             stableBytes = 0
@@ -325,7 +326,8 @@ final class MarkdownParser {
                         idx += 1
                     }
                     // A wide header and many sparse rows can multiply into millions of views.
-                    if headers.count > 32 || tableRows.count + 1 > 512 / headers.count {
+                    if headers.count > 32 || tableRows.count + 1 > 512 / headers.count
+                        || tableRows.contains(where: { $0.count > headers.count }) {
                         blocks.append(.code(id: blockID, language: "markdown", code: lines[start..<idx].joined(separator: "\n")))
                     } else {
                         blocks.append(.table(id: blockID, headers: headers, rows: tableRows))
@@ -354,12 +356,12 @@ final class MarkdownParser {
             }
 
             // Numbered list (`1. ...`)
-            if let dotRange = trimmed.range(of: ". ") ?? trimmed.range(of: ") "),
-               dotRange.lowerBound > trimmed.startIndex,
-               trimmed[trimmed.startIndex..<dotRange.lowerBound].allSatisfy(\.isNumber) {
+            let digits = trimmed.prefix(while: \.isNumber)
+            let remainder = trimmed[digits.endIndex...]
+            if !digits.isEmpty, remainder.hasPrefix(". ") || remainder.hasPrefix(") ") {
                 flushParagraph()
-                let num = String(trimmed[trimmed.startIndex..<dotRange.lowerBound])
-                let rest = String(trimmed[dotRange.upperBound...])
+                let num = String(digits)
+                let rest = String(remainder.dropFirst(2))
                 blocks.append(.numbered(id: blockID, index: num, text: rest))
                 blockID += 1
                 idx += 1

@@ -4345,7 +4345,7 @@ extension AppStore {
             let text = message.errorText != nil ? L10n.pick("回复未完成", "Incomplete reply")
                 : ([message.content] + files).filter { !$0.isEmpty }.joined(separator: "\n")
             guard !text.isEmpty else { return nil }
-            let preview = text.utf8.count > 6000 ? "…" + String(decoding: text.utf8.suffix(6000), as: UTF8.self) : text
+            let preview = MobileLine.preview(text)
             return MobileLine(id: message.id, author: message.authorName, text: preview, mine: message.role == .user, agent: message.engineID?.displayName)
         }
         let panels = mobilePanels(id).map { PhonePanel(id: $0.id, title: $0.title) }
