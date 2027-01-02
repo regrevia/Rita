@@ -522,6 +522,8 @@ final class ConversationInteractionTests: XCTestCase {
         let files = ["回复全文.md", "main.swift", "data.zip", "cover.tiff", "guide.MARKDOWN", "x.ritaundefined"]
             .map { MessageAttachment.from(path: root.appendingPathComponent($0).path) }
         XCTAssertEqual(files.map(\.kind), [.markdown, .code, .archive, .image, .markdown, .unknown])
+        let docs = ["README.md", "docs/README.md"].map { MessageAttachment.from(path: root.appendingPathComponent($0).path) }
+        XCTAssertEqual(MarkdownFiles.distinguishNames(docs, root: root.path).map(\.displayName), ["README.md", "docs/README.md"])
         XCTAssertEqual(AttachmentStrip.columns(files).map(\.count), [3, 1, 2])
         XCTAssertEqual(MessageAttachment.from(path: root.path).kind, .folder)
         for ext in ["pdf", "pptx", "docx", "xlsx", "webp", "mov"] {
@@ -626,12 +628,39 @@ final class ConversationInteractionTests: XCTestCase {
         defer { window.close() }
         window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store).environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)
+        let mention = L10n.t("composer.mention_help")
+        for label in [mention, L10n.pick("模型", "Model")] {
+            let button = try await control(.button, label: label)
+            let frame = try XCTUnwrap(button.accessibilityFrame?())
+            XCTAssertGreaterThanOrEqual(frame.width, 28)
+            XCTAssertGreaterThanOrEqual(frame.height, 28)
+        }
+        try await press(mention)
+        XCTAssertEqual(store.mentionQuery, "")
+        _ = try await control(.button, label: L10n.pick("所有人", "All Agents"))
+        try await press(mention)
+        XCTAssertNil(store.mentionQuery)
         try await press(L10n.pick("移除 Claude Code", "Remove Claude Code"))
-        XCTAssertEqual(store.composerText, "@Codex draft")
+        XCTAssertEqual(store.composerText, "@Codex draft ")
         store.composerBody = "你是啥模型"
         XCTAssertEqual(store.composerText, "@Codex 你是啥模型")
         try await press(L10n.pick("移除 Codex", "Remove Codex"))
         XCTAssertEqual(store.composerText, "你是啥模型")
+        let topic = "@所有人 讨论下本项目 出一份 spec 唯一基准 引导后续 3 天的开发"
+        let workers = store.collaborationRoute(topic, in: thread.id).parallel
+        XCTAssertEqual(Set(workers), [.claude, .codex])
+        let job = store.assignment(topic, workers: workers, in: thread.id)
+        XCTAssertTrue(job.reportOnly)
+        XCTAssertFalse(job.edits)
+        XCTAssertTrue(RelayLifecycle.explicitlyRequestsDiscussion("@所有人 讨论方案"))
+        var run = RelayRunRecord(threadID: thread.id, projectID: "p", goal: topic,
+            participants: [RelayParticipant(engineID: .codex, role: "圆桌讨论", mode: .discussion), RelayParticipant(engineID: .claude, role: "圆桌讨论", mode: .discussion)],
+            status: .running, currentRound: 1, maxRounds: 3, activeParticipantKey: "engine:codex")
+        let opening = RelayLifecycle.buildRelayPromptHarness(run: run, participant: run.participants[0], deltaContext: "", gitDiffStat: nil)
+        XCTAssertTrue(opening.contains("协调者"))
+        XCTAssertFalse(AppStore.relayFailureMessage(run, member: "engine:codex").contains("暂停"))
+        run.status = .waitingUser
+        XCTAssertTrue(AppStore.relayFailureMessage(run, member: "engine:codex").contains("暂停"))
         let all = store.collaborationRoute("@所有人 你们各自是什么模型", in: thread.id)
         XCTAssertEqual(Set(all.parallel), [.claude, .codex])
         let floor = try XCTUnwrap(store.collaborationRoute("你们所有人轮流发个言", in: thread.id).plan)
@@ -787,6 +816,42 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(continued.suffix(2).map(\.targetID), ["workbuddy", "codex"])
         XCTAssertTrue(store.composerText.isEmpty)
         XCTAssertTrue(store.nextSpeakers.isEmpty)
+    }
+
+    func testSidebarDisclosureTargets() async throws {
+        _ = NSApplication.shared
+        let store = AppStore()
+        let project = ProjectRecord(name: "Fixture", rootPath: "/tmp")
+        store.projects = [project]
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 244, height: 740),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: SidebarView(store: store)
+            .environment(store).environment(\.accessibilityEnabled, true))
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(300))
+        func outline(in view: NSView) -> NSOutlineView? {
+            if let list = view as? NSOutlineView { return list }
+            return view.subviews.compactMap { outline(in: $0) }.first
+        }
+        let list = try XCTUnwrap(outline(in: try XCTUnwrap(window.contentView)))
+        let count = list.numberOfRows
+        XCTAssertGreaterThanOrEqual(count, 4)
+        // The empty project contributes a folder row and a new-chat row.
+        let heading = list.rect(ofRow: count - 3)
+        let point = list.convert(NSPoint(x: heading.midX, y: heading.midY), to: nil)
+        for expected in [count - 2, count] {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let click = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                window.sendEvent(click)
+            }
+            try await Task.sleep(for: .milliseconds(250))
+            XCTAssertEqual(list.numberOfRows, expected)
+        }
+        XCTAssertNil(store.sidebarSelection)
     }
 
     func testSidebarStaysInsideWindowWithPendingDecision() async throws {

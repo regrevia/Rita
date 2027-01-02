@@ -51,6 +51,16 @@ enum MarkdownFiles {
         }
         return files
     }
+
+    static func distinguishNames(_ files: [MessageAttachment], root: String?) -> [MessageAttachment] {
+        let groups = Dictionary(grouping: files, by: \.displayName)
+        let prefix = root.map { URL(fileURLWithPath: $0).standardizedFileURL.path + "/" }
+        return files.map { file in
+            guard (groups[file.displayName]?.count ?? 0) > 1 else { return file }
+            let label = prefix.flatMap { file.path.hasPrefix($0) ? String(file.path.dropFirst($0.count)) : nil }
+            return MessageAttachment(id: file.id, path: file.path, displayName: label ?? file.path, kind: file.kind)
+        }
+    }
 }
 
 struct MarkdownAttachments: View {
@@ -74,7 +84,7 @@ struct MarkdownAttachments: View {
         let paths = Set(attached.map(\.path))
         let files = attached + links.filter { !paths.contains($0.path) }
         VStack(spacing: 0) {
-            if !files.isEmpty { AttachmentStrip(items: files, quote: quote) }
+            if !files.isEmpty { AttachmentStrip(items: MarkdownFiles.distinguishNames(files, root: request.worktree ?? request.root), quote: quote) }
         }
         .task(id: request) {
             links = []

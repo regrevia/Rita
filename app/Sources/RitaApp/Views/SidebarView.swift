@@ -21,6 +21,7 @@ struct SidebarView: View {
     @State private var hoveredProjectID: String?
     @State private var hoveredBotID: String?
     @State private var isAgentsCollapsed: Bool = true
+    @State private var isWorkspaceCollapsed = false
     @State private var isPinnedCollapsed: Bool = false
     @State private var showAllPluginTopItems: Bool = false
     @AppStorage("rita.builtin.marketplace") private var pluginMarketEnabled: Bool = false
@@ -64,23 +65,43 @@ struct SidebarView: View {
             }
 
             // MARK: - Agents (Folded by Default, Collapsible Multi-Chat Standalone Sessions)
-            Section {
-                if !isAgentsCollapsed {
-                    ForEach(store.bots) { bot in
-                        agentHeaderRow(bot)
+            sidebarHeading("Agents", collapsed: $isAgentsCollapsed, add: L10n.t("sidebar.add_custom_agent")) {
+                store.showAPIBotSheet = true
+            }
+            if !isAgentsCollapsed {
+                ForEach(store.bots) { bot in
+                    agentHeaderRow(bot)
 
-                        if store.expandedAgentIDs.contains(bot.id) {
-                            let allDirect = store.directThreads(for: bot)
-                            let isListExpanded = store.expandedAgentThreadListIDs.contains(bot.id)
-                            let visibleDirect = isListExpanded
-                                ? allDirect
-                                : Array(allDirect.prefix(maxVisibleThreadsPerWorkspace))
+                    if store.expandedAgentIDs.contains(bot.id) {
+                        let allDirect = store.directThreads(for: bot)
+                        let isListExpanded = store.expandedAgentThreadListIDs.contains(bot.id)
+                        let visibleDirect = isListExpanded
+                            ? allDirect
+                            : Array(allDirect.prefix(maxVisibleThreadsPerWorkspace))
 
-                            if visibleDirect.isEmpty {
+                        if visibleDirect.isEmpty {
+                            Button {
+                                Task { await store.createDirectThread(for: bot) }
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.leading, 22)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(L10n.t("sidebar.new_chat"))
+                        } else {
+                            ForEach(visibleDirect) { thread in
+                                directThreadRow(thread, bot: bot)
+                            }
+
+                            if allDirect.count > maxVisibleThreadsPerWorkspace {
                                 Button {
-                                    Task { await store.createDirectThread(for: bot) }
+                                    store.toggleAgentThreadsListExpanded(id: bot.id)
                                 } label: {
-                                    Image(systemName: "plus")
+                                    Image(systemName: isListExpanded ? "chevron.up" : "ellipsis")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .padding(.leading, 22)
@@ -88,81 +109,25 @@ struct SidebarView: View {
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .help(L10n.t("sidebar.new_chat"))
-                            } else {
-                                ForEach(visibleDirect) { thread in
-                                    directThreadRow(thread, bot: bot)
-                                }
-
-                                if allDirect.count > maxVisibleThreadsPerWorkspace {
-                                    Button {
-                                        store.toggleAgentThreadsListExpanded(id: bot.id)
-                                    } label: {
-                                        Image(systemName: isListExpanded ? "chevron.up" : "ellipsis")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .padding(.leading, 22)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(isListExpanded ? L10n.t("sidebar.collapse") : L10n.t("sidebar.expand"))
-                                }
+                                .help(isListExpanded ? L10n.t("sidebar.collapse") : L10n.t("sidebar.expand"))
                             }
                         }
                     }
                 }
-            } header: {
-                HStack(spacing: 4) {
-                    Button {
-                        isAgentsCollapsed.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: isAgentsCollapsed ? "chevron.right" : "chevron.down")
-                                .font(.caption2)
-                            Text("Agents")
-                                .font(.caption.weight(.medium))
-                        }
-                        .foregroundStyle(.secondary)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    Spacer()
-                    RitaIconButton("plus", help: L10n.t("sidebar.add_custom_agent")) {
-                        store.showAPIBotSheet = true
-                    }
-                    .padding(.trailing, 4)
-                }
             }
 
-            // MARK: - Pinned Threads (shown when any thread is pinned)
             if !store.pinnedThreads.isEmpty {
-                Section {
-                    if !isPinnedCollapsed {
-                        ForEach(store.pinnedThreads) { thread in
-                            threadRow(thread, indented: false)
-                        }
+                sidebarHeading(L10n.t("sidebar.pinned"), collapsed: $isPinnedCollapsed)
+                if !isPinnedCollapsed {
+                    ForEach(store.pinnedThreads) { thread in
+                        threadRow(thread, indented: false)
                     }
-                } header: {
-                    Button {
-                        isPinnedCollapsed.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(L10n.t("sidebar.pinned"))
-                                .font(.caption.weight(.medium))
-                            Image(systemName: isPinnedCollapsed ? "chevron.right" : "chevron.down")
-                                .font(.caption2)
-                            Spacer()
-                        }
-                        .foregroundStyle(.secondary)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
                 }
             }
 
-            // MARK: - Workspaces (ChatGPT / Codex Desktop Folder Groups)
-            Section {
+            sidebarHeading(L10n.t("sidebar.workspaces"), collapsed: $isWorkspaceCollapsed,
+                           add: L10n.t("sidebar.add_workspace"), action: chooseAndAddWorkspace)
+            if !isWorkspaceCollapsed {
                 ForEach(store.projects) { project in
                     workspaceFolderHeader(project)
 
@@ -207,17 +172,6 @@ struct SidebarView: View {
                             }
                         }
                     }
-                }
-            } header: {
-                HStack(spacing: 4) {
-                    Text(L10n.t("sidebar.workspaces"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    RitaIconButton("plus", help: L10n.t("sidebar.add_workspace")) {
-                        chooseAndAddWorkspace()
-                    }
-                    .padding(.trailing, 4)
                 }
             }
         }
@@ -343,6 +297,32 @@ struct SidebarView: View {
             ideal: RitaTokens.Layout.sidebarIdeal,
             max: RitaTokens.Layout.sidebarMax
         )
+    }
+
+    // Native sidebar section headers insert a second disclosure control on hover.
+    private func sidebarHeading(_ title: String, collapsed: Binding<Bool>, add: String? = nil,
+                                action: (() -> Void)? = nil) -> some View {
+        HStack(spacing: 0) {
+            Button { collapsed.wrappedValue.toggle() } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: collapsed.wrappedValue ? "chevron.right" : "chevron.down")
+                        .font(.caption2).frame(width: 12)
+                    Text(title).font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(L10n.t(collapsed.wrappedValue ? "sidebar.expand" : "sidebar.collapse"))
+            if let add, let action {
+                RitaIconButton("plus", help: add, action: action)
+            }
+        }
+        .padding(.top, 6)
+        .accessibilityElement(children: .contain)
+        .selectionDisabled()
     }
 
     // MARK: - Workspace Folder Header Row
@@ -622,6 +602,7 @@ struct SidebarView: View {
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
+            isWorkspaceCollapsed = false
             Task { await store.addWorkspace(url: url) }
         }
     }

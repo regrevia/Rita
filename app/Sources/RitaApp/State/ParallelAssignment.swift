@@ -11,13 +11,19 @@ struct ParallelAssignment {
     let gitAction: Bool
     let reportOnly: Bool
 
+    static func requestsDiscussionReport(_ text: String) -> Bool {
+        RelayLifecycle.explicitlyRequestsDiscussion(text) &&
+            text.range(of: #"(?:写|撰写|生成|整理|输出|出一份).{0,24}(?:spec|报告|文档|分析书|方案|\.md)"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     init(text: String, workers: [EngineID], roster: [EngineID], hasAdditionalMembers: Bool = false, name: (EngineID) -> String) {
         func matches(_ pattern: String) -> Bool {
             text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
         }
         readOnly = BotPermissionMode.requiresReadOnly(text)
-        edits = !readOnly && !matches("建议|风险|只看|如何|怎么|审阅方案|审查方案") && matches(#"修复|修改|实现|开发|写代码|重构|优化|编写|补测|新增|改代码|\b(fix|implement|refactor|edit)\b"#)
-        gitAction = !readOnly && !matches("不要|不用|禁止|不得|不许|无需|暂不|如何|怎么|方案|建议|风险|流程") &&
+        let discussionReport = Self.requestsDiscussionReport(text)
+        edits = !discussionReport && !readOnly && !matches("建议|风险|只看|如何|怎么|审阅方案|审查方案") && matches(#"修复|修改|实现|开发|写代码|重构|优化|编写|补测|新增|改代码|\b(fix|implement|refactor|edit)\b"#)
+        gitAction = !discussionReport && !readOnly && !matches("不要|不用|禁止|不得|不许|无需|暂不|如何|怎么|方案|建议|风险|流程") &&
             matches(#"发版|部署|发布版本|合并|推送|提交代码|git\s+(commit|push|merge|tag)|\b(deploy|release)\b"#)
         // Reviewers inspect the live checkout concurrently. Only the reporter writes the requested document.
         reportOnly = !readOnly && !gitAction && !edits &&

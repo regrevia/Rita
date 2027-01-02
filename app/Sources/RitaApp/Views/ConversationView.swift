@@ -546,6 +546,7 @@ struct ConversationView: View {
                             }
                         }
                     )
+                    .accessibilityLabel(L10n.pick("所有人", "All Agents"))
                     if !matches.isEmpty {
                         Divider().padding(.vertical, 2)
                     }
@@ -565,7 +566,6 @@ struct ConversationView: View {
             }
             .frame(width: 232)
             .frame(maxHeight: 240, alignment: .bottom)
-            .fixedSize(horizontal: false, vertical: true)
             .ritaGlass(in: RoundedRectangle(cornerRadius: 14), interactive: false, elevated: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -848,7 +848,8 @@ struct ConversationView: View {
                     Button { showAdd.toggle() } label: {
                         Image(systemName: "plus")
                             .font(.body.weight(.medium))
-                            .frame(width: 26, height: 24)
+                            .frame(width: 30, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .ritaGlassCapsule(interactive: true)
@@ -884,7 +885,9 @@ struct ConversationView: View {
                     }
                     // Quick @Mention button (replaces legacy single-chat Agent dropdown)
                     Button {
-                        if store.mentionQuery == nil {
+                        if store.mentionQuery == "" {
+                            store.composerText.removeLast()
+                        } else if store.mentionQuery == nil {
                             let prefix = store.composerText.last.map { $0.isWhitespace ? "" : " " } ?? ""
                             store.composerText += prefix + "@"
                         }
@@ -893,7 +896,8 @@ struct ConversationView: View {
                         Image(systemName: "at")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 24)
+                            .frame(width: 30, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .ritaGlassCapsule(interactive: true)
@@ -905,12 +909,12 @@ struct ConversationView: View {
                             : store.activeBot
                         let label = L10n.pick("模型", "Model")
                         Button {
-                            showModels = true
+                            showModels.toggle()
                         } label: {
                             Image(systemName: "chevron.up")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 26, height: 24)
+                                .frame(width: 30, height: 28)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)

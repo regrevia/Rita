@@ -38,7 +38,7 @@ public enum RelayLifecycle {
         let request = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !request.contains("先确认"), !request.contains("confirm first") else { return false }
         if requestsOpenFloor(request) { return true }
-        return request.range(of: #"^(?:请)?(?:大家|你们|各位|全员)?(?:一起)?(?:讨论|圆桌|自由发言|头脑风暴|辩论)|^(?:please )?(?:discuss|brainstorm|open floor|roundtable)\b"#,
+        return request.range(of: #"^(?:@(?:所有人|全体|全部|all)[，,、\s]*)?(?:请)?(?:大家|你们|各位|全员)?(?:一起)?(?:讨论|圆桌|自由发言|头脑风暴|辩论)|^(?:please )?(?:discuss|brainstorm|open floor|roundtable)\b"#,
                              options: .regularExpression) != nil
     }
 
@@ -507,14 +507,18 @@ public enum RelayLifecycle {
             if run.isOpenFloor {
                 instruction = "直接回应原话或前面的观点。只发言一次，不主持、不派单。"
             } else if run.currentRound >= run.synthesisRound {
-                instruction = "综合建议、异议、缺席和验收条件。按消息 ID 引用依据，不可核实的标为主持人建议。"
+                instruction = "你负责收尾。根据实际发言直接回答用户，简要说明共识、分歧和下一步。缺席不算同意，不展示内部编号。只读讨论只能给出草案，不声称已写文件。"
             } else if run.currentRound > run.participants.count {
                 instruction = "回应针对你的争议，补充证据。"
+            } else if run.currentRound == 1 {
+                instruction = "你先开场。提出具体建议和一个值得大家讨论的问题，不必说明还没看到其他发言，也不要提前总结。"
             } else {
-                instruction = "提出一项决定和依据，回应已有观点。如有争议可在末行写 [HANDOFF: @成员 问题]。"
+                instruction = "结合已有发言，说说你赞同或不同意的地方，补充新依据。有必要时在末行写 [HANDOFF: @成员 问题]。"
             }
             let names = run.participants.compactMap { $0.engineID?.rawValue }.joined(separator: "、")
-            return "\(language)成员：\(names)\n议题：\(run.goal)\n只读讨论，不代他人发言。\(instruction)\n\(run.discussionContext)"
+            let moderator = run.participants.first?.moderatorKey ?? run.participants.first?.participantKey
+            let role = !run.isOpenFloor && participant.participantKey == moderator ? "你是本场协调者，大家发言后由你汇总。" : ""
+            return "\(language)你是 Rita 群聊中的\(participant.displayName)。\(role)成员：\(names)\n议题：\(run.goal)\n只读讨论，不代他人发言。\(instruction)\n\(run.discussionContext)"
         }
 
         var lines = ["目标：\(run.goal)", "职责：\(participant.role)。\(language)"]
