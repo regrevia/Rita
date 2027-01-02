@@ -155,6 +155,8 @@ struct ConversationView: View {
                             }
                         } else {
                             let latestID = rows.last?.id
+                            let targets = groupThreadID.map { store.orderedOnlineEngines(in: $0) }
+                                ?? store.bots.filter(\.isOnline).compactMap(\.engineID)
                             ForEach(rows) { message in
                                 let msgAvatar: String? = message.engineID == nil
                                     ? (message.authorKey.flatMap { store.agentAvatars[$0] } ?? "sparkles")
@@ -166,7 +168,11 @@ struct ConversationView: View {
                                     phase: store.replyPhases[message.id],
                                     onQuote: { store.quotedMessage = message },
                                     onQuoteFile: { path in store.attachFile(path: path) },
-                                    onHandoff: { target in store.handoffMessage(message, to: target) }
+                                    targets: targets,
+                                    onHandoff: { target in
+                                        store.handoffMessage(message, to: target)
+                                        composerFocused = true
+                                    }
                                 )
                                 .equatable()
                                 .environment(\.transcriptMessageID, message.id)
@@ -1635,12 +1641,13 @@ private struct MessageRowView: View, Equatable {
     private var streaming: Bool { phase != nil }
     let onQuote: () -> Void
     let onQuoteFile: (String) -> Void
+    let targets: [EngineID]
     let onHandoff: (EngineID) -> Void
 
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.message == rhs.message
             && lhs.customAvatar == rhs.customAvatar
-            && lhs.isLatest == rhs.isLatest && lhs.phase == rhs.phase
+            && lhs.targets == rhs.targets && lhs.isLatest == rhs.isLatest && lhs.phase == rhs.phase
     }
 
     @State private var isHovered = false
@@ -1662,7 +1669,11 @@ private struct MessageRowView: View, Equatable {
             }
         }
         .contentShape(Rectangle())
-        .contextMenu { messageActions }
+        .contextMenu {
+            messageActions
+            Menu("🤝 " + L10n.t("composer.handoff")) { handoffTargets }
+                .disabled(targets.isEmpty || message.quoteText == nil)
+        }
         .onHover { hovering in
             if reduceMotion {
                 isHovered = hovering
@@ -1688,12 +1699,39 @@ private struct MessageRowView: View, Equatable {
         .disabled(message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         Button(L10n.t("composer.reply"), systemImage: "quote.bubble", action: onQuote)
             .disabled(message.quoteText == nil)
-        Menu(L10n.t("composer.handoff")) {
-            ForEach(EngineID.allCases) { engine in
-                Button(engine.displayName) { onHandoff(engine) }
-            }
+    }
+
+    private var handoffTargets: some View {
+        ForEach(targets) { engine in
+            Button(engine.displayName) { onHandoff(engine) }
         }
-        .disabled(message.quoteText == nil)
+    }
+
+    private var replyActions: some View {
+        let handoff = L10n.t("composer.handoff")
+        let more = L10n.pick("更多操作", "More Actions")
+        return HStack(spacing: 8) {
+            Menu {
+                handoffTargets
+            } label: {
+                Text("🤝").font(.body).frame(width: 24, height: 22).contentShape(Rectangle())
+            }
+            .disabled(targets.isEmpty || message.quoteText == nil)
+            .accessibilityLabel(handoff)
+            .help(handoff)
+            Menu {
+                messageActions
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 24, height: 22).contentShape(Rectangle())
+            }
+            .accessibilityLabel(more)
+            .help(more)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .opacity(isLatest || isHovered ? 1 : 0)
+        .allowsHitTesting(isLatest || isHovered)
     }
 
     private var userBubbleRow: some View {
@@ -1750,22 +1788,6 @@ private struct MessageRowView: View, Equatable {
                     .foregroundStyle(.secondary)
                 }
 
-                let more = L10n.pick("更多操作", "More Actions")
-                Menu {
-                    messageActions
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .frame(width: 24, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel(more)
-                .help(more)
-                .opacity(isHovered ? 1 : 0)
-                .allowsHitTesting(isHovered)
-
                 Spacer()
             }
             .accessibilityElement(children: .contain)
@@ -1797,6 +1819,7 @@ private struct MessageRowView: View, Equatable {
                 )
             }
 
+            if !streaming, !message.content.isEmpty { replyActions }
         }
     }
 

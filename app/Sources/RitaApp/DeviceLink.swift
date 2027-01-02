@@ -281,6 +281,7 @@ final class DeviceLink {
         challenge = ""
         revision = 0
         lastSnapshot = nil
+        publishedStream = nil
         supportsTail = false
         pendingKey = nil
         sentTicket = nil
@@ -399,10 +400,14 @@ final class DeviceLink {
     private var supportsTail = false
     private var lastSnapshot: MobilePacket?
 
-    func publish(_ snapshot: MobilePacket, skipUnchanged: Bool = false) async {
+    private(set) var publishedStream: UUID?
+
+    func publish(_ snapshot: MobilePacket, skipUnchanged: Bool = false, streamID: UUID? = nil) async {
         guard connected, side == "mac" else { return }
         var packet = snapshot
-        if ticket.isEmpty { ticket = UUID().uuidString }
+        // Bind even older phones' stop requests to the stream they actually saw.
+        if ticket.isEmpty || streamID != publishedStream { ticket = UUID().uuidString }
+        publishedStream = streamID
         packet.ticket = ticket
         packet.prompt = challenge
         packet.revision = revision

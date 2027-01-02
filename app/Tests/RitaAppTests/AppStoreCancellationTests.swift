@@ -50,6 +50,38 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(Set(history.map(\.content)), ["PRIVATE_QUESTION", "PRIVATE_ANSWER"])
     }
 
+    func testMobileStopsOnlyDisplayedDesktopHandoff() async throws {
+        let f = try await makeStore()
+        let store = f.store
+        let id = f.thread.id
+        store.threadParticipants[id] = ["codex", "claude"]
+        store.engines = [EngineID.codex, .claude].map {
+            EngineRecord(id: $0, displayName: $0.displayName, status: .ready)
+        }
+        let message = MessageRecord(threadID: id, role: .assistant, content: "Review the spec")
+        _ = try await f.core.insertMessage(message)
+        let quote = PrototypeMessage(id: message.id, role: .assistant, authorName: "Codex", content: message.content)
+        store.composerText = "更新文档"
+        store.handoffMessage(quote, to: .claude)
+        XCTAssertEqual(store.composerBody, "更新文档")
+        XCTAssertEqual(store.recipients.compactMap(\.engineID), [.claude])
+        XCTAssertEqual(store.quotedMessage?.id, message.id)
+        await store.sendMessage()
+        defer { store.stopStreaming() }
+        let partial = await waitUntil { store.currentMessages.last?.content.contains("CLAUDE_PARTIAL") == true }
+        XCTAssertTrue(partial)
+        let stream = try XCTUnwrap(store.speakerStreamID)
+        await store.stopFromPhone(in: id, streamID: UUID())
+        await store.stopFromPhone(in: "other", streamID: stream)
+        XCTAssertTrue(store.isRunning(id))
+        await store.stopFromPhone(in: id, streamID: stream)
+        let stopped = await waitUntil { !store.isRunning(id) }
+        XCTAssertTrue(stopped)
+        let runs = try await f.core.listRuns(threadID: id)
+        XCTAssertEqual(runs.map(\.targetID), ["claude"])
+        XCTAssertEqual(runs.map(\.status), [.cancelled])
+    }
+
     func testMobileRoomTargetsOverridePickerAndRespectRoster() async throws {
         let f = try await makeStore()
         let suite = UUID().uuidString

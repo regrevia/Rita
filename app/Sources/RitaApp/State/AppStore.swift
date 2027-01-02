@@ -406,7 +406,6 @@ final class AppStore {
     var activeAPIBotID: String?
 
     let phone = DeviceLink()
-    private var phoneStreams: [String: UUID] = [:]
     private var phoneUpdate: Task<Void, Never>?
     private var phoneDirty = false
     private(set) var mobileThread: String? {
@@ -2273,7 +2272,6 @@ final class AppStore {
             let speaker = takeSpeaker(in: threadID, stream: id)
             let tail = speakerChoices.removeValue(forKey: threadID)?.botIDs ?? []
             streams[threadID] = nil
-            phoneStreams[threadID] = nil
             schedulePhoneUpdate(threadID)
             if let speaker, !Task.isCancelled, nextTurns[threadID] == nil,
                activeRelayByThread[threadID]?.status != .waitingUser,
@@ -2289,6 +2287,7 @@ final class AppStore {
             }
         }
         streams[threadID] = (id, task, singleMember)
+        schedulePhoneUpdate(threadID)
         return task
     }
 
@@ -2297,7 +2296,10 @@ final class AppStore {
         activeAPIBotID = nil
         activeEngineID = engine
         quotedMessage = message
-        composerText = "请接手继续处理上述结论："
+        let name = selectedThreadID.map { roomName(engine, in: $0) } ?? engine.displayName
+        let body = composerBody
+        let prompt = body.isEmpty ? L10n.pick("请接手继续处理上述结论：", "Please take over from here: ") : body
+        composerText = "@\(name) " + prompt
     }
 
     static let pasteImageTypes: [NSPasteboard.PasteboardType] = [
@@ -3338,7 +3340,12 @@ final class AppStore {
     // MARK: - Lightweight Multi-Agent Relay Workflow (Desktop Integration)
 
     func pauseCurrentRelay() async {
-        guard let threadID = selectedThreadID, let core = runtimeCore else { return }
+        guard let threadID = selectedThreadID else { return }
+        await pauseRelay(in: threadID)
+    }
+
+    private func pauseRelay(in threadID: String) async {
+        guard let core = runtimeCore else { return }
         let interrupted = streams[threadID]?.task
         if let paused = try? await core.interruptRelay(threadID: threadID) {
             interrupted?.cancel()
@@ -3909,7 +3916,6 @@ extension AppStore {
     private func configurePhone() {
         phone.onUnpair = { [weak self] in
             self?.mobileThread = nil
-            self?.phoneStreams.removeAll()
         }
         phone.handler = { [weak self] command in
             await self?.receiveMobile(command)
@@ -3983,6 +3989,15 @@ extension AppStore {
         return online.filter { $0.displayName == command.engine }
     }
 
+    func stopFromPhone(in id: String, streamID: UUID?) async {
+        guard let streamID, streams[id]?.id == streamID else { return }
+        if activeRelayByThread[id]?.status == .running {
+            await pauseRelay(in: id)
+        } else {
+            streams[id]?.task.cancel()
+        }
+    }
+
     private func receiveMobile(_ command: MobilePacket) async {
         guard let core = runtimeCore else { return }
         if command.action == "sync" {
@@ -4006,7 +4021,7 @@ extension AppStore {
         case "refresh":
             if streams[id] == nil { await reloadThreadMessages(threadID: id) }
         case "stop":
-            if let owner = phoneStreams[id], streams[id]?.id == owner { streams[id]?.task.cancel() }
+            await stopFromPhone(in: id, streamID: phone.publishedStream)
         case "panel":
             guard let panel = mobilePanels(id).first(where: { $0.id == command.engine }),
                   let plugin = panel.pluginID,
@@ -4026,7 +4041,6 @@ extension AppStore {
                 preparingTurns.insert(id)
                 await runNaturalLanguageRelay(plan: plan, rawPrompt: text, threadID: id, core: core, external: true)
                 preparingTurns.remove(id)
-                phoneStreams[id] = streams[id]?.id
                 await pushPhone(error: streams[id] == nil)
                 return
             }
@@ -4053,7 +4067,6 @@ extension AppStore {
             preparingTurns.remove(id)
             guard mobileThread == id else { return }
             guard sent else { await pushPhone(error: true); return }
-            phoneStreams[id] = streams[id]?.id
         default: return
         }
         await pushPhone()
@@ -4077,7 +4090,8 @@ extension AppStore {
         let panels = mobilePanels(id).map { PhonePanel(id: $0.id, title: $0.title) }
         await phone.publish(MobilePacket(action: "state", threadID: id, projects: catalog, title: thread.title, agents: phoneAgents(id).map(\.displayName),
                                          lines: lines, panels: panels, detail: detail, busy: mobileBusy(id),
-                                         canStop: phoneStreams[id] != nil && streams[id]?.id == phoneStreams[id], error: error, icons: icons), skipUnchanged: skipUnchanged)
+                                         canStop: isRunning(id), error: error, icons: icons),
+                            skipUnchanged: skipUnchanged, streamID: streams[id]?.id)
     }
 
     private func schedulePhoneUpdate(_ id: String) {
