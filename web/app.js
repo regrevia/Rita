@@ -379,13 +379,66 @@ async function refreshSessionInfo() {
   }
 }
 
+// Coalesce completion bursts, keeping one trailing refresh for events during a request.
+let refreshPending = false;
+let refreshing = false;
+async function refreshAfterEvents() {
+  refreshPending = true;
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    while (refreshPending) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      refreshPending = false;
+      const ws = await apiFetch('/v1/state');
+      if (ws.revision < state.workspace?.revision) continue;
+      if (!state.workspace || ws.revision !== state.workspace.revision) {
+        state.workspace = ws;
+        renderAll();
+      }
+      if (state.activeThreadId && !state.isStreaming) await loadMessages(state.activeThreadId);
+    }
+  } catch {
+    // A subsequent event or reconnect will retry the snapshot.
+  } finally {
+    refreshing = false;
+    if (refreshPending) refreshAfterEvents();
+  }
+}
+
+function handleRuntimeFrame(frame) {
+  const topic = /^event: (.+)$/m.exec(frame)?.[1];
+  if (topic === 'state.updated' || topic === 'run.completed') {
+    refreshAfterEvents();
+  } else if (topic === 'quota.updated') {
+    // /v1/quotas itself publishes this event. Never fetch again from its handler.
+    const data = /^data: (.+)$/m.exec(frame)?.[1];
+    if (!data) return;
+    let update;
+    try { update = JSON.parse(data)?.payload; } catch { return; }
+    if (!update?.engine_id || !Number.isFinite(update.remaining_ratio)) return;
+    let item = state.quotas.find(q => (q.engine_id ?? q.engineID) === update.engine_id);
+    if (!item) {
+      item = { engine_id: update.engine_id };
+      state.quotas.push(item);
+    }
+    item.remainingRatio = item.remaining_ratio = update.remaining_ratio;
+    item.isExhausted = item.is_exhausted = update.is_exhausted;
+    renderQuotaPill();
+  }
+}
+
 async function connectEventsSSE() {
+  let delay = 1000;
+  let reconnecting = false;
   while (true) {
+    const started = Date.now();
     try {
-      const res = await fetch('/v1/events', {
+      const res = await fetch('/v1/events?topics=state.updated,run.completed,quota.updated', {
         headers: { 'Authorization': `Bearer ${TOKEN}` },
       });
       if (!res.ok || !res.body) throw new Error('SSE failed');
+      if (reconnecting) refreshAfterEvents();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
@@ -395,22 +448,15 @@ async function connectEventsSSE() {
         buf += decoder.decode(value, { stream: true });
         const frames = buf.split('\n\n');
         buf = frames.pop() || '';
-        for (const frame of frames) {
-          if (frame.includes('event: state.updated') || frame.includes('event: run.completed')) {
-            const ws = await apiFetch('/v1/state');
-            state.workspace = ws;
-            renderAll();
-            if (state.activeThreadId && !state.isStreaming) {
-              await loadMessages(state.activeThreadId);
-            }
-          } else if (frame.includes('event: quota.updated')) {
-            loadQuotas();
-          }
-        }
+        for (const frame of frames) handleRuntimeFrame(frame);
       }
     } catch {
-      await new Promise((r) => setTimeout(r, 2500));
+      // Treat clean EOF and transport failures alike.
     }
+    reconnecting = true;
+    if (Date.now() - started > 30000) delay = 1000;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    delay = Math.min(delay * 2, 30000);
   }
 }
 

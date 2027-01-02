@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Synchronization
 import RitaProtocol
 
 public struct WorktreeInfo: Codable, Sendable, Equatable, Identifiable {
@@ -385,9 +386,17 @@ public struct WorktreeManager: Sendable {
         } catch {
             return (1, "", error.localizedDescription)
         }
+        // Git can fill either pipe while the other stays open.
+        let errors = Mutex(Data())
+        let drained = DispatchGroup()
+        DispatchQueue.global(qos: .utility).async(group: drained) {
+            let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errors.withLock { $0 = data }
+        }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
+        drained.wait()
+        let errData = errors.withLock { $0 }
         return (
             proc.terminationStatus,
             String(data: outData, encoding: .utf8) ?? "",
@@ -405,28 +414,11 @@ public struct WorktreeManager: Sendable {
     }
 
     private func runGit(args: [String], in directory: String) throws -> String {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = args
-        proc.currentDirectoryURL = URL(fileURLWithPath: directory)
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        do {
-            try proc.run()
-        } catch {
-            throw WorktreeError.gitFailed(error.localizedDescription)
+        let result = runGitRaw(args: args, in: directory)
+        guard result.status == 0 else {
+            let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw WorktreeError.gitFailed(detail.isEmpty ? "exit \(result.status)" : detail)
         }
-        proc.waitUntilExit()
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        if proc.terminationStatus != 0 {
-            let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw WorktreeError.gitFailed(errStr.isEmpty ? "exit \(proc.terminationStatus)" : errStr)
-        }
-        return String(data: outData, encoding: .utf8) ?? ""
+        return result.stdout
     }
 }

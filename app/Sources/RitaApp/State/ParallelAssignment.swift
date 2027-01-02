@@ -38,6 +38,10 @@ struct ParallelAssignment {
             var aliases = [engine.rawValue, engine.displayName, name(engine)]
             if engine == .codex { aliases += ["gpt", "chatgpt"] }
             if engine == .dsh { aliases.append("deepseek") }
+            if RelayLifecycle.namesModerator(text, aliases: aliases) {
+                specified = engine
+                break
+            }
             let names = aliases.filter { !$0.isEmpty }.map(NSRegularExpression.escapedPattern).joined(separator: "|")
             let member = #"(?<![a-z0-9])@?(?:"# + names + #")(?![a-z0-9])"#
             let action = #"(?:汇总|总结|汇报|收尾|发版|发布版本|部署|推送|合并|提交代码|git\s+(?:push|merge|commit)|summarize|release)"#

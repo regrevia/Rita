@@ -876,6 +876,17 @@ final class PipelineCLITests: XCTestCase {
         }
     }
 
+    func testRoundTableModeratorAndComplementaryScopes() throws {
+        let plan = try XCTUnwrap(RelayLifecycle.parseIntent(from: "@所有人 讨论性能，由 Claude Code 主持", availableEngines: [.codex, .claude, .dsh]))
+        XCTAssertEqual(plan.participants.first?.moderatorKey, "engine:claude")
+        XCTAssertEqual(plan.participants.count, 3)
+        XCTAssertEqual(Set((0..<5).map { RelayLifecycle.focus(for: "评估方案", index: $0) }).count, 5)
+        XCTAssertEqual(RelayLifecycle.focus(for: "各自独立复核", index: 1), "")
+        XCTAssertEqual(RelayLifecycle.focus(for: "Claude 负责测试", index: 0), "")
+        let brief = DiscussionTurn.brief("结论" + String(repeating: "x", count: 4000) + "待决定")
+        XCTAssertTrue(brief.hasPrefix("结论") && brief.hasSuffix("待决定"))
+    }
+
     func testRoundTableDiscussionIntentAutoSelectsReadyEnginesAndPingPongsCleanly() {
         // Unnamed discussion prompt picks first 2 ready engines in order (coordinator first).
         let plan = RelayLifecycle.parseIntent(

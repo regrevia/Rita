@@ -128,7 +128,10 @@ private final class ToolProvider: URLProtocol {
         }
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
             headerFields: ["Content-Type":"text/event-stream"])!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("data: \(event)\n\ndata: [DONE]\n\n".utf8))
+        let late = chat ? #"{"choices":[{"delta":{"content":"late"}}]}"#
+                        : #"{"type":"response.output_text.delta","delta":"late"}"#
+        let terminal = chat ? "[DONE]" : #"{"type":"response.completed"}"#
+        client?.urlProtocol(self, didLoad: Data("data: \(event)\n\ndata: \(terminal)\n\ndata: \(late)\n\n".utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 }

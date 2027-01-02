@@ -43,11 +43,15 @@ public struct DiscussionTurn: Codable, Sendable, Equatable {
     public let failure: String?
     public let question: String?
 
+    public static func brief(_ text: String) -> String {
+        text.dropFirst(1500).isEmpty ? text : String(text.prefix(1100)) + "…[截断]…" + text.suffix(400)
+    }
+
     public init(round: Int, messageID: String?, model: String?, text: String, followUp: String?, failure: String?, question: String? = nil) {
         self.round = round
         self.messageID = messageID
         self.model = model
-        self.excerpt = text.count > 1500 ? String(text.prefix(1100)) + "…[截断]…" + text.suffix(400) : text
+        self.excerpt = Self.brief(text)
         self.followUp = followUp
         self.failure = failure
         self.question = question.map { String($0.prefix(300)) }

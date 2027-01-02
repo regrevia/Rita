@@ -1192,8 +1192,18 @@ public actor SQLiteStore {
         }
     }
 
-    // Read a bounded snapshot before inserting the next user message. Never load attachment paths or UI notices.
     public func chatHistory(threadID: String, participant: String? = nil) throws -> [ChatHistoryItem] {
+        try historySnapshot(threadID: threadID, participants: [participant])[0]
+    }
+
+    // One SQLite snapshot and prepared query per send. Keep recipient filters and byte budgets separate.
+    public func chatHistories(threadID: String, participants: [String]) throws -> [String: [ChatHistoryItem]] {
+        let keys = Array(Set(participants))
+        let pages = try historySnapshot(threadID: threadID, participants: keys)
+        return Dictionary(uniqueKeysWithValues: zip(keys, pages))
+    }
+
+    private func historySnapshot(threadID: String, participants: [String?]) throws -> [[ChatHistoryItem]] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """
         SELECT m.id, m.role, r.target_kind, r.target_id,
@@ -1212,7 +1222,16 @@ public actor SQLiteStore {
             throw SQLiteStoreError.prepareFailed(lastError(db))
         }
         bindText(stmt, 1, threadID)
-        bindOptionalText(stmt, 2, participant)
+        try Self.exec(db, sql: "SAVEPOINT room_history")
+        defer { try? Self.exec(db, sql: "RELEASE room_history") }
+        return try participants.map { participant in
+            defer { sqlite3_reset(stmt) }
+            bindOptionalText(stmt, 2, participant)
+            return try historyPage(stmt, db: db)
+        }
+    }
+
+    private func historyPage(_ stmt: OpaquePointer?, db: OpaquePointer) throws -> [ChatHistoryItem] {
         var items: [ChatHistoryItem] = []
         var remaining = 16384
         while remaining > 0 {

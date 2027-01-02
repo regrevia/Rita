@@ -39,8 +39,7 @@ enum RitaFileActionHelper {
     }
 
     static func copyPath(_ path: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(path, forType: .string)
+        ClipboardFeedback.copy(path)
     }
 
     static func openWithDefaultApp(path: String) {
@@ -361,8 +360,7 @@ struct FileActionsMenu: View {
         }
         Divider()
         Button(L10n.pick("复制文件", "Copy File"), systemImage: "doc.on.doc") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([url as NSURL])
+            ClipboardFeedback.copyFile(url)
         }
         Button(L10n.pick("复制文件路径", "Copy File Path"), systemImage: "link") { RitaFileActionHelper.copyPath(url.path) }
         Button(L10n.t("inspector.send_to"), systemImage: "square.and.arrow.up") {
@@ -783,7 +781,6 @@ private struct CodeBlockCard: View, Equatable {
     @Environment(\.ritaScale) private var scale
     let language: String?
     let code: String
-    @State private var copied = false
     @State private var isHovered = false
 
     var body: some View {
@@ -794,21 +791,15 @@ private struct CodeBlockCard: View, Equatable {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    copied = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.2))
-                        copied = false
-                    }
+                    ClipboardFeedback.copy(code)
                 } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    Image(systemName: "doc.on.doc")
                         .font(.caption2)
-                        .foregroundStyle(copied ? RitaPalette.statusReady : .secondary)
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderless)
-                .help(copied ? L10n.t("composer.copied") : L10n.t("composer.copy"))
-                .opacity(isHovered || copied ? 1 : 0.45)
+                .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
+                .help(L10n.t("composer.copy"))
+                .opacity(isHovered ? 1 : 0.45)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)

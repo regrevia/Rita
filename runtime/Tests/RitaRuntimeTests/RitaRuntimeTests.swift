@@ -455,6 +455,20 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(next, [thread.id: ["api:local"]])
     }
 
+    func testParallelHistoryKeepsRecipientBoundaries() async throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))
+        let room = try await store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        let keys = ["engine:codex", "engine:claude", "api:demo"]
+        for key in keys {
+            _ = try await store.insertMessage(MessageRecord(threadID: room.id, role: .user, content: key), recipients: [key])
+        }
+        let batch = try await store.chatHistories(threadID: room.id, participants: keys + [keys[0]])
+        for key in keys {
+            XCTAssertEqual(batch[key]?.map(\.content), [key])
+        }
+    }
+
     func testChatHistoryIsBoundedAndDoesNotReplayOperationalMessages() async throws {
         let store = try SQLiteStore(path: ":memory:")
         let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))

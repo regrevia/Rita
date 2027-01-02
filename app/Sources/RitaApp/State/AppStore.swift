@@ -2605,14 +2605,10 @@ final class AppStore {
         } + apiWorkers.map { bot in
             ParallelMentionWorkItem(target: .api(bot), model: nil, runID: UUID().uuidString, messageID: UUID().uuidString)
         }
-        var scoped: [String: [ChatHistoryItem]] = [:]
+        let histories: [String: [ChatHistoryItem]]
         do {
-            for item in placeholders {
-                scoped[item.key] = try await core.store.chatHistory(threadID: threadID, participant: item.key)
-            }
-        }
-        catch { errorByThread[threadID] = error.localizedDescription; return false }
-        let histories = scoped
+            histories = try await core.store.chatHistories(threadID: threadID, participants: placeholders.map(\.key))
+        } catch { errorByThread[threadID] = error.localizedDescription; return false }
         let prompt = promptWithContext(userMsg)
         let runs = placeholders.map {
             RunRecord(id: $0.runID, threadID: threadID, targetKind: $0.runTarget.kind, targetID: $0.runTarget.id, status: .running)
@@ -2633,11 +2629,11 @@ final class AppStore {
         startStream(threadID, id: streamID) {
             let memory = await self.memoryContext(userMsg.content, thread: threadID)
             await withTaskGroup(of: (String, Bool).self) { group in
-                for item in placeholders {
+                for (index, item) in placeholders.enumerated() {
                     let coordinating = job.owner.map { item.key == "engine:" + $0.rawValue } ?? false
                     let instruction = """
                     \(coordinating ? "你是本轮协调者，先提出自己的观点。其他成员正在同时发言，稍后 Rita 会把他们的回复交给你汇总。无需说明暂未看到其他发言。" : "")
-                    群内点名，你和同事并行工作。按用户分工执行，未指定时从自己的专业角度切入。不要报序号、人数或复述分工。直接告诉用户你发现或完成了什么，有什么影响。用自然短句，必要时附关键证据或说明阻碍，不套用固定栏目，不重复署名。
+                    群内点名，你和同事并行工作。按用户分工执行。\(RelayLifecycle.focus(for: userMsg.content, index: index, editing: isolated))不要报序号、人数或复述分工。直接告诉用户你发现或完成了什么，有什么影响。用自然短句，必要时附关键证据或说明阻碍，不套用固定栏目，不重复署名。
                     \(writeReport ? "本阶段只读分析，给出发现和依据，由收尾负责人统一写一份文档。" : "")
                     \(isolated ? "只在当前独立工作树完成自己的改动，回报路径和验证结果。" : "")
                     只汇报自己的结果，有不同意见就说清依据。不做团队汇总，不合并、不推送、不发版。
@@ -2667,7 +2663,7 @@ final class AppStore {
                         case .engine(let engine): name = self.roomName(engine, in: threadID)
                         case .api(let bot): name = bot.name
                         }
-                        return "\(name)（\(status)）\n" + String((message?.content ?? "").suffix(3000))
+                        return "\(name)（\(status)）\n" + DiscussionTurn.brief(message?.content ?? "")
                     }.joined(separator: "\n\n")
                     let canAct = !workerReadOnly && (writeReport || (complete && (isolated || job.gitAction)))
                     let closing = """
@@ -2676,7 +2672,7 @@ final class AppStore {
                     原始任务：\(prompt)
                     成员报告：
                     \(reports)
-                    给用户一份简短总结。先用一两句大白话回答原问题，说明实际影响和完成情况。有交付物就说清哪份是成果、打开它能看到什么，把参考资料和成果分开。仅在必要时补充验证依据、分歧、阻碍和下一步。不要堆砌文件行号、内部术语、署名或固定栏目。
+                    \(RelayLifecycle.synthesisGuide) 用一两句大白话说明实际影响和完成情况。有交付物就说清哪份是成果、打开它能看到什么，把参考资料和成果分开。仅在必要时补充验证依据、分歧、阻碍和下一步。不要堆砌文件行号、内部术语、署名或固定栏目。
                     只发一次结论，遵守原任务的格式和字数限制（“各限”也适用于汇总）。不加标题，不复述报告，省略空项。仅在实际执行时简述验证结果，如有失败或待办须说明。建议不能算作已执行。
                     """
                     let item = ParallelMentionWorkItem(target: .engine(owner), model: self.model(threadID: threadID, botID: "engine:" + owner.rawValue),
@@ -3078,6 +3074,10 @@ final class AppStore {
             if relayPlan.mode == .discussion {
                 let eligible = discussionMembers(relayPlan)
                 let excluded = relayPlan.participants.filter { !eligible.contains($0) }.map(\.displayName).joined(separator: ", ")
+                if let host = relayPlan.participants.first?.moderatorKey, !eligible.contains(where: { $0.participantKey == host }) {
+                    lastErrorMessage = L10n.pick("指定的主持人不可用", "The requested moderator is unavailable")
+                    return
+                }
                 if eligible.count < 2 {
                     lastErrorMessage = L10n.pick("至少需要两位只读成员。不可用：\(excluded)", "Two read-only agents required. Unavailable: \(excluded)")
                     return
@@ -3663,6 +3663,13 @@ final class AppStore {
                 continue
             }
             var members = selected.map { eligible[$0] }
+            if let host = eligible.first?.moderatorKey {
+                guard members.contains(where: { $0.participantKey == host }) else {
+                    alert.informativeText = L10n.pick("请保留指定的主持人", "Include the requested moderator")
+                    continue
+                }
+                members[0].moderatorKey = host
+            }
             if openFloor { members[0].openFloor = true }
             return RelayIntentPlan(goal: goal, participants: members, maxRounds: members.count + (openFloor ? 0 : 3))
         }

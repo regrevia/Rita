@@ -56,6 +56,28 @@ public enum RelayLifecycle {
         "实现", "开发", "编写", "写代码", "写功能", "修复", "重构", "implement", "build", "code", "fix"
     ]
 
+    public static let synthesisGuide = "先回答原问题，合并重复意见。只写有依据的共识，分歧说明取舍和推荐理由，待决策事项只问需要用户拍板的问题。缺席不算同意，不逐人复述，不列空项。"
+
+    public static func focus(for goal: String, index: Int, editing: Bool = false) -> String {
+        guard index >= 0, goal.range(of: #"独立|交叉复核|同一(?:份|个|段)|相同任务|报到|签到|报数|自我介绍|什么模型|啥模型|负责(?!\s*(?:汇总|总结|主持))|independently|compare|side by side"#,
+                                      options: [.regularExpression, .caseInsensitive]) == nil else { return "" }
+        let scopes = editing
+            ? ["核心实现", "回归测试", "边界条件审查", "兼容性核查", "性能验证", "使用体验核查"]
+            : ["最可行的方案和关键依据", "最可能推翻方案的反例和规避办法", "如何验证结果及验收标准", "用户实际使用的影响", "成本和性能取舍", "兼容性和迁移风险"]
+        let additional = ["可替代的做法", "上线和回退条件", "长期维护成本", "关键假设和依赖", "隐私和数据边界", "可观测性"]
+        let scope = scopes.indices.contains(index) ? scopes[index] : additional[(index - scopes.count) % additional.count]
+        let boundary = editing && index > 0 ? (index == 1 ? "仅改相关测试。" : "只核查，不改文件。") : ""
+        return "用户已分工时以原话为准。未分工时只聚焦\(scope)。\(boundary)不重复完整方案，不为凑数制造问题。"
+    }
+
+    public static func namesModerator(_ text: String, aliases: [String]) -> Bool {
+        let names = aliases.filter { !$0.isEmpty }.map(NSRegularExpression.escapedPattern).joined(separator: "|")
+        guard !names.isEmpty else { return false }
+        let member = #"(?<![a-z0-9])@?(?:"# + names + #")(?![a-z0-9_-])"#
+        let pattern = member + #"\s*(?:来|负责|担任|作为)?\s*主持|主持人\s*(?:为|是|由|[:：])?\s*"# + member
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// Deterministic local intent parser (0ms, 0 extra tokens).
     /// Returns `nil` for ordinary single-agent chat or parallel comparison queries.
     public static func parseIntent(
@@ -179,6 +201,10 @@ public enum RelayLifecycle {
             if openFloor {
                 participants[0].openFloor = true
                 return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds ?? participants.count, participants.count))
+            }
+            if let host = engineAliases.first(where: { namesModerator(trimmed, aliases: $0.1.filter { $0.modelHint == nil }.map(\.alias)) }),
+               let key = participants.first(where: { $0.engineID == host.0 })?.participantKey {
+                participants[0].moderatorKey = key
             }
             return RelayIntentPlan(goal: trimmed, participants: participants, maxRounds: min(maxRounds ?? 12, participants.count + 3))
         }
@@ -507,7 +533,7 @@ public enum RelayLifecycle {
             if run.isOpenFloor {
                 instruction = "直接回应原话或前面的观点。只发言一次，不主持、不派单。"
             } else if run.currentRound >= run.synthesisRound {
-                instruction = "你负责收尾。根据实际发言直接回答用户，简要说明共识、分歧和下一步。缺席不算同意，不展示内部编号。只读讨论只能给出草案，不声称已写文件。"
+                instruction = "你负责收尾。根据实际发言，\(synthesisGuide)不展示内部编号。只读讨论只能给出草案，不声称已写文件。"
             } else if run.currentRound > run.participants.count {
                 instruction = "回应针对你的争议，补充证据。"
             } else if run.currentRound == 1 {
@@ -515,10 +541,12 @@ public enum RelayLifecycle {
             } else {
                 instruction = "结合已有发言，说说你赞同或不同意的地方，补充新依据。有必要时在末行写 [HANDOFF: @成员 问题]。"
             }
+            let angle = !run.isOpenFloor && run.currentRound <= run.participants.count
+                ? focus(for: run.goal, index: run.currentRound - 1) : ""
             let names = run.participants.compactMap { $0.engineID?.rawValue }.joined(separator: "、")
             let moderator = run.participants.first?.moderatorKey ?? run.participants.first?.participantKey
             let role = !run.isOpenFloor && participant.participantKey == moderator ? "你是本场协调者，大家发言后由你汇总。" : ""
-            return "\(language)你是 Rita 群聊中的\(participant.displayName)。\(role)成员：\(names)\n议题：\(run.goal)\n只读讨论，不代他人发言。\(instruction)\n\(run.discussionContext)"
+            return "\(language)你是 Rita 群聊中的\(participant.displayName)。\(role)成员：\(names)\n议题：\(run.goal)\n只读讨论，不代他人发言。\(angle)\(instruction)\n\(run.discussionContext)"
         }
 
         var lines = ["目标：\(run.goal)", "职责：\(participant.role)。\(language)"]

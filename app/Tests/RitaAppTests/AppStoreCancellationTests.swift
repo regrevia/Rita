@@ -629,8 +629,10 @@ final class AppStoreCancellationTests: XCTestCase {
               *) exit 9;;
             esac
             case "$*" in
-              *"本轮收尾负责人"*) echo '{"type":"result","result":"summary"}';;
-              *) echo '{"type":"result","result":"report"}';;
+              *"本轮收尾负责人"*"待决策事项"*) echo '{"type":"result","result":"summary"}';;
+              *"只聚焦最可行"*) printf proposal;;
+              *"只聚焦最可能"*) echo '{"type":"result","result":"risk"}';;
+              *) exit 10;;
             esac
             """#
             try script.write(to: f.root.appendingPathComponent(name), atomically: false, encoding: .utf8)
@@ -653,6 +655,7 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(end?.active, [])
         let runs = try await f.core.listRuns(threadID: id)
         XCTAssertEqual(runs.count, 3)
+        XCTAssertTrue(Set(["proposal", "risk"]).isSubset(of: Set(f.store.currentMessages.map(\.content))))
         XCTAssertEqual(f.store.currentMessages.first?.content, "earlier")
         XCTAssertEqual(f.store.currentMessages.last?.engineID, .claude)
         XCTAssertEqual(f.store.currentMessages.last?.content, "summary")
@@ -710,6 +713,7 @@ final class AppStoreCancellationTests: XCTestCase {
         }
         XCTAssertEqual(assignment("@DSH @Claude 各给一条建议").owner, .claude)
         XCTAssertEqual(assignment("前两个修复，最后由 DeepSeek Harness 负责发版").owner, .dsh)
+        XCTAssertEqual(assignment("主持人是 DeepSeek Harness").owner, .dsh)
         XCTAssertFalse(assignment("只读审查发版方案").gitAction)
         XCTAssertNil(assignment("@所有人 报数").owner)
         let git = Process()

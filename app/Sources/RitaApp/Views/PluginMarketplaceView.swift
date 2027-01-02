@@ -415,8 +415,7 @@ struct PluginMarketplaceView: View {
                     Menu {
                         Button(L10n.pick("在访达中显示", "Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
                         Button(L10n.pick("复制插件 ID", "Copy Plugin ID")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(plugin.id, forType: .string)
+                            ClipboardFeedback.copy(plugin.id)
                         }
                         if userCopy {
                             Divider()

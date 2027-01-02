@@ -37,7 +37,13 @@ public struct ChatTurn: Sendable {
 /// and dual-protocol SSE streaming (`chat/completions` and `responses`).
 public struct APIBotRunner: Sendable {
     private let session: URLSession
-    public init() { session = .shared }
+    // Keepalive comments reset the idle timeout even if a provider stops producing events.
+    private static let streamingSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForResource = 300
+        return URLSession(configuration: config)
+    }()
+    public init() { session = Self.streamingSession }
     init(session: URLSession) { self.session = session }
 
     // Only model discovery waits for connectivity. Never replay a submitted generation.
@@ -125,11 +131,7 @@ public struct APIBotRunner: Sendable {
                         var round = APIToolRound(chat: chat)
                         for try await line in bytes.lines {
                             try Task.checkCancellation()
-                            if enabled.isEmpty {
-                                let delta = chat ? Self.parseChatCompletionsSSELine(line) : Self.parseResponsesSSELine(line)
-                                if let delta { continuation.yield(delta) }
-                                continue
-                            }
+                            // A terminal SSE frame can arrive well before HTTP EOF, even in chat-only mode.
                             if let delta = try round.consume(line), !delta.isEmpty { continuation.yield(delta) }
                             if round.done { break }
                         }
@@ -248,7 +250,7 @@ struct APIToolRound {
             if payload.isEmpty { return nil }
             throw APIToolError.invalidResponse
         }
-        guard json["error"] == nil else { throw APIToolError.invalidResponse }
+        guard json["error"] == nil || json["error"] is NSNull else { throw APIToolError.invalidResponse }
         if chat {
             guard let choice = (json["choices"] as? [[String: Any]])?.first else { return nil }
             let delta = choice["delta"] as? [String: Any] ?? [:]

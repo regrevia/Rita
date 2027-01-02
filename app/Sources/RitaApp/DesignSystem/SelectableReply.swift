@@ -28,8 +28,7 @@ struct SelectableReply: NSViewRepresentable {
 
         override func copy(_ sender: Any?) {
             guard let group, group.active, case let text = group.text, !text.isEmpty else { super.copy(sender); return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            ClipboardFeedback.copy(text)
         }
 
         override func resignFirstResponder() -> Bool {

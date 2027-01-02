@@ -22,6 +22,7 @@ struct RitaDesktopApp: App {
     var body: some Scene {
         WindowGroup("Rita") {
             MainWorkspaceView(store: store)
+                .overlay(alignment: .top) { ClipboardNotice() }
                 .frame(minWidth: 960, minHeight: 640)
                 .environment(\.ritaScale, store.uiScale)
                 .environment(store)
@@ -116,6 +117,50 @@ struct RitaDesktopApp: App {
             }
             return event
         }
+    }
+}
+
+@MainActor @Observable
+final class ClipboardFeedback {
+    static let shared = ClipboardFeedback()
+    private(set) var receipt = 0
+
+    static func copy(_ value: String) {
+        let board = NSPasteboard.general
+        board.clearContents()
+        if board.setString(value, forType: .string) { shared.receipt += 1 }
+    }
+
+    static func copyFile(_ url: URL) {
+        let board = NSPasteboard.general
+        board.clearContents()
+        if board.writeObjects([url as NSURL]) { shared.receipt += 1 }
+    }
+}
+
+private struct ClipboardNotice: View {
+    @State private var visible = false
+    @Environment(\.controlActiveState) private var activity
+
+    var body: some View {
+        Color.clear.frame(height: 0)
+            .overlay(alignment: .top) {
+                if visible {
+                    Label(L10n.pick("已复制到剪贴板", "Copied to clipboard"), systemImage: "checkmark")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.top, 52)
+                }
+            }
+            .allowsHitTesting(false)
+            .onChange(of: ClipboardFeedback.shared.receipt) { _, _ in
+                visible = activity != .inactive
+            }
+            .task(id: ClipboardFeedback.shared.receipt) {
+                do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                visible = false
+            }
     }
 }
 

@@ -373,8 +373,7 @@ struct SidebarView: View {
                 NSWorkspace.shared.open(URL(fileURLWithPath: project.rootPath))
             }
             Button(L10n.t("sidebar.copy_path")) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(project.rootPath, forType: .string)
+                ClipboardFeedback.copy(project.rootPath)
             }
             if store.projects.count > 1 {
                 Divider()
@@ -424,8 +423,7 @@ struct SidebarView: View {
                 renameDraft = thread.title
             }
             Button(L10n.t("sidebar.copy_title")) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(thread.title, forType: .string)
+                ClipboardFeedback.copy(thread.title)
             }
             Divider()
             Button(L10n.t("sidebar.browse_files")) {

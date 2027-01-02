@@ -628,7 +628,7 @@ struct ConversationView: View {
                 .frame(width: 30 * scale, height: 30 * scale)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
         .ritaGlass(in: Circle(), interactive: true)
         .accessibilityLabel(label)
         .help(label)
@@ -787,7 +787,7 @@ struct ConversationView: View {
                                 .foregroundStyle(runningRelay ? Color.primary : RitaPalette.statusError)
                                 .frame(width: 30, height: 30)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
                         .ritaGlass(in: Circle(), interactive: true)
                         .accessibilityLabel(action)
                         .help(action)
@@ -799,7 +799,7 @@ struct ConversationView: View {
                             Button { store.composerText = assignment } label: {
                                 Image(systemName: "pencil").frame(width: 30, height: 30)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
                             .ritaGlass(in: Circle(), interactive: true)
                             .help(L10n.pick("重新编辑上条任务", "Edit last task"))
                             .accessibilityLabel(L10n.pick("重新编辑上条任务", "Edit last task"))
@@ -816,7 +816,7 @@ struct ConversationView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .frame(width: 30, height: 30)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
                             .ritaGlass(in: Circle(), interactive: true)
                             .help([action, name, detail].filter { !$0.isEmpty }.joined(separator: " "))
                             .accessibilityLabel(action)
@@ -835,7 +835,7 @@ struct ConversationView: View {
                                     )
                                     .frame(width: 30, height: 30)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
                             .ritaGlass(in: Circle(), interactive: true)
                             .help(action)
                             .accessibilityLabel(action)
@@ -851,7 +851,7 @@ struct ConversationView: View {
                             .frame(width: 30, height: 28)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
                     .ritaGlassCapsule(interactive: true)
                     .accessibilityLabel("添加")
                     .help("添加")
@@ -899,7 +899,7 @@ struct ConversationView: View {
                             .frame(width: 30, height: 28)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
                     .ritaGlassCapsule(interactive: true)
                     .accessibilityLabel(L10n.t("composer.mention_help"))
                     .help(L10n.t("composer.mention_help"))
@@ -917,7 +917,7 @@ struct ConversationView: View {
                                 .frame(width: 30, height: 28)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
                         .ritaGlassCapsule(interactive: true)
                         .help(label)
                         .accessibilityLabel(label)
@@ -1730,7 +1730,6 @@ private struct MessageRowView: View, Equatable {
     }
 
     @State private var isHovered = false
-    @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1766,13 +1765,7 @@ private struct MessageRowView: View, Equatable {
     @ViewBuilder
     private var messageActions: some View {
         Button(L10n.t("composer.copy"), systemImage: "doc.on.doc") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(message.content, forType: .string)
-            copied = true
-            Task {
-                try? await Task.sleep(for: .seconds(1.2))
-                copied = false
-            }
+            ClipboardFeedback.copy(message.content)
         }
         .disabled(message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .help(L10n.t("composer.copy"))
@@ -1799,7 +1792,7 @@ private struct MessageRowView: View, Equatable {
             messageActions
         }
         .labelStyle(.iconOnly)
-        .buttonStyle(.plain)
+        .buttonStyle(RitaTactileIconButtonStyle(isHovered: false))
         .symbolRenderingMode(.monochrome)
         .foregroundStyle(.secondary)
         .frame(height: 22)
@@ -1849,13 +1842,13 @@ private struct MessageRowView: View, Equatable {
                         ProgressView().controlSize(.mini)
                     }
                     ReplyClock(phase: phase, started: message.timestamp)
-                } else if message.engineID == .workbuddy, let cost = message.workBuddyCredits, !copied {
+                } else if message.engineID == .workbuddy, let cost = message.workBuddyCredits {
                     let amount = cost.formatted(.number.precision(.fractionLength(0...6)))
                     Text(L10n.pick("消耗 \(amount) 积分", "Used \(amount) credits"))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                } else if copied || message.latencyText != nil || isLatest || isHovered {
-                    Text(copied ? L10n.pick("已复制", "Copied") : message.latencyText.map {
+                } else if message.latencyText != nil || isLatest || isHovered {
+                    Text(message.latencyText.map {
                         L10n.pick("用时 \($0)", "Took \($0)")
                     } ?? relativeTimeString(from: message.timestamp))
                     .font(.caption.monospacedDigit())
@@ -2196,8 +2189,7 @@ private struct DiscussionActions: View {
                         Button(L10n.pick("关闭", "Close")) { editing = false }.keyboardShortcut(.cancelAction)
                         Spacer()
                         Button(L10n.pick("复制", "Copy")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(draft, forType: .string)
+                            ClipboardFeedback.copy(draft)
                         }
                         Button(L10n.pick("保存 Markdown", "Save Markdown")) {
                             let panel = NSSavePanel()

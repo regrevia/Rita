@@ -65,6 +65,7 @@ jobs:
         run: |
           node --check web/app.js
           node scripts/check-room-mentions.js
+          node scripts/check-web-events.js
 
       - name: Stateless & Hygiene Scan (Zero Hardcoded Personal Paths)
         working-directory: source-${{ github.run_id }}-${{ github.run_attempt }}
