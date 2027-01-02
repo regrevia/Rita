@@ -525,6 +525,8 @@ public struct CLIRunner: Sendable {
                 try process.run()
                 state.lock.withLock {
                     guard !state.finished else { return }
+                    // Process launch can block on cold startup. Count idle time only once running.
+                    state.lastProgress = .now
                     state.watchdog = Task {
                         var deadline = SuspendingClock.now + idleTimeout
                         while !Task.isCancelled {
