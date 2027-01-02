@@ -58,6 +58,19 @@ final class AppStoreCancellationTests: XCTestCase {
         await hub.publish(snapshot, skipUnchanged: true)
         let received = await waitUntil { clients.allSatisfy { $0.state?.lines == snapshot.lines } }
         XCTAssertTrue(received)
+        snapshot.projects = [PhoneProject(id: "p", title: "Project", chats: [PhonePanel(id: "chat", title: "Room")])]
+        await hub.publish(snapshot, skipUnchanged: true)
+        snapshot.threadID = nil
+        snapshot.lines = []
+        snapshot.projects = []
+        await hub.publish(snapshot, skipUnchanged: true)
+        snapshot.projects = nil
+        snapshot.title = "Choose a chat"
+        await hub.publish(snapshot, skipUnchanged: true)
+        let cleared = await waitUntil {
+            clients.allSatisfy { $0.state?.title == "Choose a chat" && $0.state?.projects == [] && $0.state?.threadID == nil && $0.state?.lines == [] }
+        }
+        XCTAssertTrue(cleared)
         await hub.links[1].unpair()
         let removed = await waitUntil { !clients[1].paired }
         XCTAssertTrue(removed)
@@ -326,6 +339,38 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertThrowsError(try AppStore.saveUploads([MobileUpload(name: "../escape", data: Data([1]))], in: f.root))
         XCTAssertThrowsError(try AppStore.saveUploads(Array(repeating: files[1], count: 6), in: f.root))
         XCTAssertThrowsError(try AppStore.saveUploads([MobileUpload(name: "big", data: Data(count: MobileUpload.limit + 1))], in: f.root))
+    }
+
+    func testMobileCatalogDropsWebDeletesAndSeparatesDirectChatsByID() async throws {
+        let f = try await makeStore()
+        let project = f.thread.projectID
+        let direct = try await f.core.store.createThread(ThreadRecord(projectID: project, title: "Same", botID: "engine:codex"))
+        let room = try await f.core.store.createThread(ThreadRecord(projectID: project, title: "Same"), members: [.codex])
+        let web = try await f.core.dumpWorkspaceState()
+        XCTAssertEqual(web.threads.filter { $0.direct == true }.map(\.id), [direct.id])
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(f.thread.id, forKey: "rita.mobile.thread")
+        let store = AppStore(runtimeCore: f.core, panelDefaults: defaults)
+        try await store.refreshWorkspaceCatalog(f.core)
+        store.selectedThreadID = f.thread.id
+        store.sidebarSelection = .thread(f.thread.id)
+        XCTAssertEqual(Set(store.phoneProjects.flatMap(\.chats).map(\.id)), [room.id, f.thread.id])
+        let selected = await store.selectPhoneChat(MobilePacket(action: "select", threadID: f.thread.id, prompt: direct.id, engine: project))
+        XCTAssertFalse(selected)
+        _ = try await f.core.deleteWorkspaceEntity(kind: "thread", id: f.thread.id, confirmed: true, actor: "human")
+        try await store.refreshWorkspaceCatalog(f.core)
+        XCTAssertNil(store.mobileThread)
+        XCTAssertNil(store.selectedThreadID)
+        XCTAssertNil(store.sidebarSelection)
+        XCTAssertNil(defaults.string(forKey: "rita.mobile.thread"))
+        XCTAssertEqual(store.phoneProjects.flatMap(\.chats).map(\.id), [room.id])
+        let stale = await store.selectPhoneChat(MobilePacket(action: "select", prompt: f.thread.id, engine: project))
+        XCTAssertFalse(stale)
+        _ = try await f.core.deleteWorkspaceEntity(kind: "project", id: project, confirmed: true, actor: "human")
+        await store.syncFromAuthoritativeState()
+        XCTAssertTrue(store.phoneProjects.isEmpty)
     }
 
     func testMobileSwitchValidatesProjectAndPreservesDesktopSelection() async throws {

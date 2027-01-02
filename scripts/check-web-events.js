@@ -2,12 +2,13 @@ const assert = require('node:assert/strict');
 const source = require('node:fs').readFileSync('web/app.js', 'utf8');
 const state = { quotas: [{ engineID: 'codex', remainingRatio: 1, accountLabel: 'test' }], activeThreadId: 'a' };
 const requests = [], timers = [];
+let snapshot = { revision: 2 };
 let messages = 0, renders = 0;
 const frame = require('node:vm').runInNewContext(
   source.slice(source.indexOf('let refreshPending'), source.indexOf('async function connectEventsSSE')) + '\nhandleRuntimeFrame',
   { state, renderQuotaPill() {}, renderAll() { renders++; }, loadMessages() { messages++; },
     setTimeout(fn) { timers.push(fn); },
-    apiFetch(path) { requests.push(path); return { revision: 2 }; } });
+    apiFetch(path) { requests.push(path); return snapshot; } });
 
 async function check() {
   for (const engine_id of ['codex', 'antigravity']) {
@@ -25,6 +26,16 @@ async function check() {
   assert.deepEqual(requests, ['/v1/state']);
   assert.equal(messages, 1);
   assert.equal(renders, 1);
+  state.messages = ['deleted'];
+  state.activeProjectId = 'gone';
+  snapshot = { revision: 3, threads: [], projects: [] };
+  frame('event: state.updated');
+  timers.shift()();
+  await new Promise(setImmediate);
+  assert.equal(state.activeThreadId, null);
+  assert.equal(state.activeProjectId, null);
+  assert.equal(state.messages.length, 0);
+  assert.equal(messages, 1);
   assert.equal(timers.length, 0);
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });

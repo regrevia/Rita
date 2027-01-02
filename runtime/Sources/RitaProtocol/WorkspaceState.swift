@@ -57,6 +57,7 @@ public struct WorkspaceThreadSummary: Codable, Sendable, Equatable, Identifiable
     public let engineID: EngineID?
     public let apiBotID: String?
     public let pinned: Bool
+    public let direct: Bool?
 
     public init(
         id: String,
@@ -64,7 +65,8 @@ public struct WorkspaceThreadSummary: Codable, Sendable, Equatable, Identifiable
         title: String,
         engineID: EngineID?,
         apiBotID: String?,
-        pinned: Bool
+        pinned: Bool,
+        direct: Bool? = nil
     ) {
         self.id = id
         self.projectID = projectID
@@ -72,10 +74,11 @@ public struct WorkspaceThreadSummary: Codable, Sendable, Equatable, Identifiable
         self.engineID = engineID
         self.apiBotID = apiBotID
         self.pinned = pinned
+        self.direct = direct
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, pinned
+        case id, title, pinned, direct
         case projectID = "project_id"
         case engineID = "engine_id"
         case apiBotID = "api_bot_id"

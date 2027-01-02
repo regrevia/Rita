@@ -7,6 +7,36 @@ enum MarkdownFiles {
         #"!?\[[^\]\n]*\]\(([^)\n]+)\)|`([^`\n]+)`|(?:^|[\s（(，：])((?:file:///|/|\./|\.\./)?[\p{L}\p{N}_./-]+\.[a-zA-Z0-9]{1,12}(?::\d+(?::\d+)?)?)"#)
     private static let lineNumber = try! NSRegularExpression(pattern: #":\d+(?::\d+)?$"#)
 
+    // GitHub READMEs often prefix Markdown with a centered HTML title, logo and links.
+    // Translate presentation tags only. Code examples must remain literal.
+    static func previewText(_ source: String) -> String {
+        guard source.contains("<") else { return source }
+        var fence: Substring?
+        return source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n").map { line in
+            let text = line.drop(while: \.isWhitespace)
+            if let marker = fence {
+                if text.hasPrefix(marker), text.drop(while: { $0 == marker.first }).allSatisfy(\.isWhitespace) { fence = nil }
+                return line
+            }
+            if text.hasPrefix("```") || text.hasPrefix("~~~") {
+                fence = text.prefix { $0 == text.first }
+                return line
+            }
+            guard text.first == "<" else { return line }
+            var result = line
+            for (pattern, replacement) in [
+                (#"(?i)<h([1-6])\b[^>]*>"#, "## "),
+                (#"(?i)<a\b[^>]*\bhref=["']((?:https?://|#)[^"']+)["'][^>]*>(.*?)</a>"#, "[$2]($1)"),
+                (#"(?i)<img\b[^>]*\balt=["']([^"']*)["'][^>]*>"#, "$1"),
+                (#"(?i)</?(?:strong|b)>"#, "**"),
+                (#"(?i)</?(?:a|p|picture|source|h[1-6]|br|div|img)\b[^>]*>"#, "")
+            ] {
+                result = result.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+            }
+            return result
+        }.joined(separator: "\n")
+    }
+
     static func resolve(_ text: String, root: URL, source: URL? = nil) -> [MessageAttachment] {
         let base = root.standardizedFileURL.resolvingSymlinksInPath()
         let document = source?.resolvingSymlinksInPath()

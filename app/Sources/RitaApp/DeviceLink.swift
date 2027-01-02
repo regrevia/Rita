@@ -506,6 +506,8 @@ final class DeviceLink {
                                     } else if !outgoing.isEmpty, packet.ticket != sentTicket, packet.acknowledgedUpload != sentTicket {
                                         update.error = true
                                     }
+                                    // A stream frame can supersede a catalog frame before SwiftUI redraws.
+                                    if update.projects == nil { update.projects = state?.projects }
                                     state = update
                                     if packet.ticket != sentTicket {
                                         outgoing = Data()

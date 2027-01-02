@@ -19,6 +19,8 @@ struct InspectorView: View {
 
     @State private var workspaceFiles: [URL] = []
     @State private var filePreviewContent: String = ""
+    @State private var rendering = false
+    @State private var markdownPreview = ""
 
     @State private var loadingGitStatus = false
     @State private var gitStatusFailed = false
@@ -73,7 +75,7 @@ struct InspectorView: View {
             browserController.allowed = false
             refreshCurrentPanel()
         }
-        .onChange(of: store.previewFileURL) { _, url in loadPreview(for: url) }
+        .onChange(of: store.previewFileURL) { _, url in rendering = false; loadPreview(for: url) }
         .onChange(of: selectedDiffPath) { _, path in loadGitDiff(path: path) }
         .onChange(of: store.selectedProject?.rootPath) { _, _ in
             workspaceFilesGeneration += 1
@@ -304,6 +306,8 @@ struct InspectorView: View {
     private var filesTab: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let url = store.previewFileURL {
+                let markdown = AttachmentKind.detect(url) == .markdown
+                let html = ["htm", "html"].contains(url.pathExtension.lowercased())
                 HStack {
                     let title = Label(url.lastPathComponent, systemImage: iconName(for: url))
                         .lineLimit(1).truncationMode(.middle)
@@ -325,6 +329,12 @@ struct InspectorView: View {
                         FileActionsMenu(url: url, quote: { store.attachFile(path: $0) })
                     }
                     Spacer()
+                    if markdown || html {
+                        let hint = markdown ? L10n.pick("预览 Markdown", "Preview Markdown") : L10n.pick("预览 HTML", "Preview HTML")
+                        RitaIconButton(rendering ? "eye.slash" : "eye", help: rendering ? L10n.pick("查看源码", "View Source") : hint) {
+                            rendering.toggle()
+                        }
+                    }
                     RitaIconButton("quote.bubble", help: L10n.t("inspector.quote_to_chat")) {
                         store.attachFile(path: url.path)
                     }
@@ -334,11 +344,13 @@ struct InspectorView: View {
                 Divider()
                 if usesQuickLook(url) {
                     FileQuickLook(url: url).id(url)
-                } else if AttachmentKind.detect(url) == .markdown {
+                } else if rendering && html {
+                    StaticHTMLPreview(source: filePreviewContent).id(url)
+                } else if rendering && markdown {
                     GeometryReader { viewport in
                         ScrollView {
                             VStack(alignment: .leading, spacing: 12) {
-                                RitaMarkdownView(markdown: filePreviewContent)
+                                RitaMarkdownView(markdown: markdownPreview)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 MarkdownAttachments(text: filePreviewContent, quote: { store.attachFile(path: $0) }, source: url)
                             }
@@ -652,14 +664,17 @@ struct InspectorView: View {
     private func loadPreview(for url: URL?) {
         selectedFileGeneration += 1
         filePreviewContent = ""
+        markdownPreview = ""
         guard let url, !usesQuickLook(url) else { return }
         let generation = selectedFileGeneration
         Task {
-            let content = await Task.detached(priority: .utility) {
-                InspectorWorkspaceIO.readFilePreview(url: url)
+            let (content, preview) = await Task.detached(priority: .utility) {
+                let text = InspectorWorkspaceIO.readFilePreview(url: url)
+                return (text, AttachmentKind.detect(url) == .markdown ? MarkdownFiles.previewText(text) : "")
             }.value
             guard generation == selectedFileGeneration, !Task.isCancelled else { return }
             filePreviewContent = content
+            markdownPreview = preview
         }
     }
 
@@ -803,6 +818,40 @@ struct InspectorView: View {
 
     private func copyToPasteboard(_ text: String) {
         ClipboardFeedback.copy(text)
+    }
+}
+
+private struct StaticHTMLPreview: NSViewRepresentable {
+    let source: String
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var previous: String?
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+            decisionHandler(action.request.url?.absoluteString == "about:blank" && action.navigationType == .other ? .allow : .cancel)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ view: WKWebView, context: Context) {
+        guard context.coordinator.previous != source else { return }
+        context.coordinator.previous = source
+        let policy = """
+        <!doctype html><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+        <style>body{overflow-wrap:anywhere}img{max-width:100%}</style>
+        """
+        view.loadHTMLString(policy + source, baseURL: nil)
     }
 }
 

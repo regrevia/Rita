@@ -97,6 +97,17 @@ final class MarkdownParserTests: XCTestCase {
 }
 
 extension MarkdownParserTests {
+    func testMixedReadmePreviewPreservesFencedHTML() {
+        let source = """
+        <p align="center"><strong>简介</strong></p>
+        <a href="https://example.org">下载</a>
+        ~~~html
+        <h1>示例</h1>
+        ~~~
+        """
+        XCTAssertEqual(MarkdownFiles.previewText(source), "**简介**\n[下载](https://example.org)\n~~~html\n<h1>示例</h1>\n~~~")
+    }
+
     func testLocalAttachmentsRespectDocumentRootAndFences() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

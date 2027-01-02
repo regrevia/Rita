@@ -382,6 +382,20 @@ async function refreshSessionInfo() {
 // Coalesce completion bursts, keeping one trailing refresh for events during a request.
 let refreshPending = false;
 let refreshing = false;
+function applyWorkspace(ws) {
+  if (ws.revision < state.workspace?.revision) return;
+  state.workspace = ws;
+  if (ws.projects && !ws.projects.some(p => p.id === state.activeProjectId)) {
+    state.activeProjectId = ws.projects[0]?.id ?? null;
+  }
+  if (state.activeThreadId && ws.threads && !ws.threads.some(t => t.id === state.activeThreadId)) {
+    state.activeThreadId = null;
+    state.activeApiBotId = null;
+    state.messages = [];
+    state.olderCursor = null;
+    state.loadingOlder = false;
+  }
+}
 async function refreshAfterEvents() {
   refreshPending = true;
   if (refreshing) return;
@@ -393,7 +407,7 @@ async function refreshAfterEvents() {
       const ws = await apiFetch('/v1/state');
       if (ws.revision < state.workspace?.revision) continue;
       if (!state.workspace || ws.revision !== state.workspace.revision) {
-        state.workspace = ws;
+        applyWorkspace(ws);
         renderAll();
       }
       if (state.activeThreadId && !state.isStreaming) await loadMessages(state.activeThreadId);
@@ -470,11 +484,11 @@ async function patchState(patchFields) {
   };
   try {
     await apiFetch('/v1/state/patch?actor=human', { method: 'POST', body });
-    state.workspace = await apiFetch('/v1/state');
+    applyWorkspace(await apiFetch('/v1/state'));
     renderAll();
   } catch (err) {
     if (err.status === 409) {
-      state.workspace = await apiFetch('/v1/state');
+      applyWorkspace(await apiFetch('/v1/state'));
       renderAll();
     }
     showToast(err.message, true);
@@ -484,7 +498,7 @@ async function patchState(patchFields) {
 async function undoLastStateChange() {
   try {
     const res = await apiFetch('/v1/state/undo?actor=human', { method: 'POST' });
-    state.workspace = await apiFetch('/v1/state');
+    applyWorkspace(await apiFetch('/v1/state'));
     renderAll();
     showToast(res.summary || '已撤回最近一次工作台变更');
   } catch (err) {
@@ -509,17 +523,13 @@ async function executeConfirmedDelete() {
       method: 'POST',
       body: { kind, id, confirmed: true, actor: 'human' },
     });
-    if (kind === 'thread' && state.activeThreadId === id) {
-      state.activeThreadId = null;
-      state.messages = [];
-    }
-    state.workspace = await apiFetch('/v1/state');
+    applyWorkspace(await apiFetch('/v1/state'));
     renderAll();
     showToast('已确认删除');
   } catch (err) {
     // Re-sync authoritative state even on 404 so stale rows disappear immediately
     try {
-      state.workspace = await apiFetch('/v1/state');
+      applyWorkspace(await apiFetch('/v1/state'));
       renderAll();
     } catch { /* ignore */ }
     showToast(err.message, true);
@@ -713,7 +723,7 @@ function renderPinned() {
 }
 
 function isDirectBotThread(t) {
-  if (t.bot_id || t.worktree_path === '__direct_bot__') return true;
+  if (t.direct || t.bot_id || t.worktree_path === '__direct_bot__') return true;
   if (state.workspace?.thread_participants?.[t.id]) return false;
   const engineNames = new Set(state.engines.map((e) => e.display_name));
   const botNames = new Set(state.apiBots.map((b) => b.name));
@@ -1141,7 +1151,7 @@ async function createNewThread(projectId = state.activeProjectId) {
     },
   });
   selectThread(thread);
-  state.workspace = await apiFetch('/v1/state');
+  applyWorkspace(await apiFetch('/v1/state'));
   switchView('chat');
   renderAll();
   $('composer-input').focus();
@@ -1501,7 +1511,7 @@ function wireEvents() {
   $('btn-takeover-lease')?.addEventListener('click', async () => {
     try {
       await apiFetch('/v1/state/lease?holder=human', { method: 'DELETE' });
-      state.workspace = await apiFetch('/v1/state');
+      applyWorkspace(await apiFetch('/v1/state'));
       renderAll();
       showToast('已接管工作台');
     } catch (err) {
@@ -1736,7 +1746,7 @@ function wireEvents() {
       $('project-overlay').classList.add('hidden');
       $('input-project-name').value = '';
       $('input-project-path').value = '';
-      state.workspace = await apiFetch('/v1/state');
+      applyWorkspace(await apiFetch('/v1/state'));
       renderAll();
       showToast(`已添加工作区 ${name}`);
     } catch (err) {

@@ -3491,47 +3491,48 @@ final class AppStore {
     func syncFromAuthoritativeState() async {
         guard let core = runtimeCore else { return }
         do {
-            let state = try await core.dumpWorkspaceState()
-            self.localRevision = state.revision
-            self.activeStateLease = state.activeLease
-            self.botAliases = state.botAliases
-            self.projectModels = state.projectModels
-            self.agentAvatars = state.agentAvatars
-            self.pinnedThreadIDs = Set(state.pinnedThreadIDs)
-            self.collapsedProjectIDs = Set(state.collapsedProjectIDs)
-            self.threadParticipants = state.threadParticipants
-            self.projects = state.projects
-            self.threads = try await core.listThreads()
-            await syncPhoneCatalog()
+            try await refreshWorkspaceCatalog(core)
+            await pushPhone(browse: true)
             await loadPlugins()
         } catch {
             self.lastErrorMessage = error.localizedDescription
         }
     }
 
+    func refreshWorkspaceCatalog(_ core: RitaRuntimeCore, initial: Bool = false) async throws {
+        let state = try await core.store.desktopWorkspace()
+        guard state.revision >= localRevision else { return }
+        localRevision = state.revision
+        activeStateLease = state.activeLease
+        botAliases = state.payload.botAliases
+        projectModels = state.payload.projectModels
+        agentAvatars = state.payload.agentAvatars
+        pinnedThreadIDs = Set(state.payload.pinnedThreadIDs)
+        collapsedProjectIDs = Set(state.payload.collapsedProjectIDs)
+        threadParticipants = state.payload.threadParticipants
+        if projects != state.projects { projects = state.projects }
+        if threads != state.threads { threads = state.threads }
+        reconcilePhoneSelection()
+        if let id = selectedThreadID, !threads.contains(where: { $0.id == id }) {
+            selectedThreadID = nil
+            if sidebarSelection == .thread(id) { sidebarSelection = nil }
+            historyRequests[id] = nil
+            messagesByThread[id] = nil
+        }
+        if initial || !projects.contains(where: { $0.id == selectedProjectID }) {
+            selectedProjectID = projects.first?.id
+        }
+        if initial {
+            apiBots = state.bots
+            engines = state.engines
+        }
+    }
+
     // MARK: - Private Seeding
 
     private func loadWorkspaceData(core: RitaRuntimeCore) async throws {
-        let authoritative = try await core.store.desktopWorkspace()
-        self.localRevision = authoritative.revision
-        self.activeStateLease = authoritative.activeLease
-        self.botAliases = authoritative.payload.botAliases
-        self.projectModels = authoritative.payload.projectModels
-        self.agentAvatars = authoritative.payload.agentAvatars
-        self.pinnedThreadIDs = Set(authoritative.payload.pinnedThreadIDs)
-        self.collapsedProjectIDs = Set(authoritative.payload.collapsedProjectIDs)
-        self.threadParticipants = authoritative.payload.threadParticipants
-
-        let loadedProjects = authoritative.projects
-        self.projects = loadedProjects
-        self.selectedProjectID = loadedProjects.first?.id
-
-        let loadedThreads = authoritative.threads
-        self.threads = loadedThreads
-        reconcilePhoneSelection()
-        self.apiBots = authoritative.bots
-        self.engines = authoritative.engines
-        if let firstProjectThread = loadedThreads.first(where: { !isDirectBotThread($0) }) {
+        try await refreshWorkspaceCatalog(core, initial: true)
+        if let firstProjectThread = threads.first(where: { !isDirectBotThread($0) }) {
             self.selectedProjectID = firstProjectThread.projectID
             self.selectedThreadID = firstProjectThread.id
             self.sidebarSelection = .thread(firstProjectThread.id)
@@ -4159,7 +4160,7 @@ extension AppStore {
     }
 
     var phoneProjects: [PhoneProject] {
-        let grouped = Dictionary(grouping: threads, by: \.projectID)
+        let grouped = Dictionary(grouping: threads.filter { !isDirectBotThread($0) }, by: \.projectID)
         return projects.map { project in
             PhoneProject(id: project.id, title: project.name, chats: (grouped[project.id] ?? []).map {
                 PhonePanel(id: $0.id, title: String(phoneTitle($0).prefix(100)))
@@ -4181,7 +4182,7 @@ extension AppStore {
             messagesByThread[id] = []
         } else {
             id = command.prompt
-            guard command.action == "select", threads.contains(where: { $0.id == id && $0.projectID == command.engine }) else { return false }
+            guard command.action == "select", threads.contains(where: { $0.id == id && $0.projectID == command.engine && !isDirectBotThread($0) }) else { return false }
             if streams[id] == nil { await reloadThreadMessages(threadID: id) }
         }
         guard mobileThread == command.threadID, messagesByThread[id] != nil,
@@ -4248,8 +4249,12 @@ extension AppStore {
 
     private func receiveMobile(_ command: MobilePacket, from source: DeviceLink, streamID: UUID?) async {
         guard let core = runtimeCore else { return }
+        if ["sync", "browse", "select"].contains(command.action) {
+            // Web/CLI writes may have occurred while the phone was offline or an event was missed.
+            do { try await refreshWorkspaceCatalog(core) }
+            catch { await pushPhone(source: source, broadcast: false, error: true); return }
+        }
         if command.action == "sync" {
-            reconcilePhoneSelection()
             let icons = await EngineArtwork.shared.phoneIcons()
             if let id = mobileThread, streams[id] == nil { await reloadThreadMessages(threadID: id) }
             await pushPhone(source: source, broadcast: false, browse: true, icons: icons)

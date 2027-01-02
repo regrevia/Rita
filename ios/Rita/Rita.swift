@@ -175,9 +175,10 @@ struct Chat: View {
                         detail = ""
                         preview = nil
                     }
-                    if let list = state.projects {
+                    if let list = state.projects, projects != list {
                         projects = list
-                        let valid = Set(list.flatMap(\.chats).map(\.id))
+                        var valid = Set(list.flatMap(\.chats).map(\.id))
+                        if let id = state.threadID { valid.insert(id) }
                         if let importID, !valid.contains(importID) { self.importID = nil }
                         attachments = attachments.filter { valid.contains($0.key) }
                         selections = selections.filter { valid.contains($0.key) }
@@ -188,6 +189,7 @@ struct Chat: View {
                         if !state.error { browser = false }
                     }
                 } else {
+                    projects = nil
                     picking = false
                     browser = false
                     detail = ""

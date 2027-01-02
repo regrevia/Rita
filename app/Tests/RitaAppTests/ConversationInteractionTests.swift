@@ -594,11 +594,30 @@ final class ConversationInteractionTests: XCTestCase {
             }
             return view.subviews.contains(where: checkWidth)
         }
+        try await press(L10n.pick("预览 Markdown", "Preview Markdown"))
+        try await Task.sleep(for: .milliseconds(250))
         XCTAssertTrue(checkWidth(try XCTUnwrap(window.contentView)))
+        try await press(L10n.pick("查看源码", "View Source"))
         try await press(L10n.t("inspector.quote_to_chat"))
         XCTAssertEqual(store.pendingAttachments.first?.path, url.path)
         try await press(L10n.pick("展开全文", "Show full reply"))
         try await press(L10n.pick("收起", "Collapse"))
+        let html = root.appendingPathComponent("test.HTML")
+        try "<h1>Preview</h1><script>document.body.innerHTML='bad'</script>".write(to: html, atomically: true, encoding: .utf8)
+        store.previewFile(html)
+        try await press(L10n.pick("预览 HTML", "Preview HTML"))
+        func webView(_ view: NSView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { webView($0) }.first
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let web = try XCTUnwrap(webView(try XCTUnwrap(window.contentView)))
+        for _ in 0..<50 where web.isLoading { try await Task.sleep(for: .milliseconds(100)) }
+        let heading = try await web.evaluateJavaScript("document.querySelector('h1')?.textContent")
+        XCTAssertEqual(heading as? String, "Preview")
+        try await press(L10n.pick("查看源码", "View Source"))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNil(webView(try XCTUnwrap(window.contentView)))
     }
 
     func testGroupIconDropAndMention() async throws {

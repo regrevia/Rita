@@ -1867,7 +1867,8 @@ public actor SQLiteStore {
                 title: t.title,
                 engineID: t.engineID,
                 apiBotID: t.apiBotID,
-                pinned: pinnedSet.contains(t.id)
+                pinned: pinnedSet.contains(t.id),
+                direct: t.botID?.isEmpty == false || t.worktreePath == "__direct_bot__" ? true : nil
             )
         }
         let bots = try listAPIBots().map { b in
