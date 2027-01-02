@@ -9,6 +9,7 @@ struct MobileLine: Codable, Identifiable, Equatable {
     let author: String
     let text: String
     let mine: Bool
+    var agent: String? = nil
 }
 
 struct PhonePanel: Codable, Equatable, Identifiable {
@@ -38,6 +39,7 @@ struct MobilePacket: Codable, Equatable {
     var prompt = ""
     var engine = ""
     var error = false
+    var icons: [String: Data]?
     var tailUpdates: Bool?
     var baseRevision: Int?
 
@@ -131,6 +133,7 @@ final class DeviceLink {
     private(set) var connected = false
     private(set) var available = false
     private(set) var state: MobilePacket?
+    private(set) var agentIcons: [String: Data] = [:]
     var problem = false
     var handler: ((MobilePacket) async -> Void)?
     private var key: Pairing?
@@ -273,6 +276,7 @@ final class DeviceLink {
         connected = false
         available = false
         state = nil
+        agentIcons = [:]
         ticket = ""
         challenge = ""
         revision = 0
@@ -344,6 +348,7 @@ final class DeviceLink {
                                 } else if packet.action == "state", !challenge.isEmpty, packet.prompt == challenge, let next = packet.revision, next > revision {
                                     revision = next
                                     connected = true
+                                    if let icons = packet.icons { agentIcons = icons }
                                     state = try packet.expanded(after: state)
                                     if packet.ticket != sentTicket {
                                         sentTicket = nil

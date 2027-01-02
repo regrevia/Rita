@@ -199,7 +199,7 @@ struct Chat: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
                 ForEach(lines) { line in
-                    TranscriptLine(line: line).equatable()
+                    TranscriptLine(line: line, icon: link.agentIcons[line.agent ?? line.author]).equatable()
                 }
                 if link.state?.busy == true { ProgressView().controlSize(.small) }
             }.padding(18)
@@ -214,10 +214,17 @@ struct Chat: View {
                 Menu {
                     ForEach(state.agents,id:\.self) { name in
                         Button { selected = name } label: {
-                            if name == engine { Label(name,systemImage:"checkmark") } else { Text(name) }
+                            if name == engine { Label(name, systemImage: "checkmark") }
+                            else { Label { Text(name) } icon: { AgentIcon(data: link.agentIcons[name], name: name) } }
                         }
                     }
-                } label: { Label(engine.isEmpty ? "无在线成员" : engine,systemImage:"chevron.up.chevron.down").font(.subheadline) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if !engine.isEmpty { AgentIcon(data: link.agentIcons[engine], name: engine) }
+                        Text(engine.isEmpty ? "无在线成员" : engine)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                    }.font(.subheadline)
+                }
                 Spacer()
                 Button {
                     if state.canStop { Task { await link.request("stop") } }
@@ -284,8 +291,32 @@ struct ConnectStyle: ViewModifier {
 }
 
 
+private struct AgentIcon: View {
+    let data: Data?
+    let name: String
+    @ScaledMetric(relativeTo: .subheadline) private var side: CGFloat = 19
+
+    var body: some View {
+        Group {
+            if let data, let image = UIImage(data: data) {
+                Image(uiImage: image).renderingMode(.original).resizable().scaledToFit()
+            } else if name == "Rita" {
+                Image("Brand").resizable().scaledToFit()
+            } else {
+                Text(String(name.prefix(1))).font(.caption.bold()).foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(name == "Claude Code" ? Color.orange : Color.indigo)
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(RoundedRectangle(cornerRadius: side * 0.24))
+        .accessibilityHidden(true)
+    }
+}
+
 private struct TranscriptLine: View, Equatable {
     let line: MobileLine
+    let icon: Data?
     var body: some View {
         if line.mine {
             Text(line.text).textSelection(.enabled).padding(13)
@@ -293,7 +324,10 @@ private struct TranscriptLine: View, Equatable {
                 .padding(.leading, 44).frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment:.leading, spacing:7) {
-                Text(line.author).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                HStack(spacing: 7) {
+                    AgentIcon(data: icon, name: line.agent ?? line.author)
+                    Text(line.author).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                }
                 Text((try? AttributedString(markdown: line.text, options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))) ?? AttributedString(line.text))
                     .lineSpacing(4).textSelection(.enabled)
             }

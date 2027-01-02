@@ -3985,6 +3985,12 @@ extension AppStore {
 
     private func receiveMobile(_ command: MobilePacket) async {
         guard let core = runtimeCore else { return }
+        if command.action == "sync" {
+            let icons = await EngineArtwork.shared.phoneIcons()
+            if let id = mobileThread, streams[id] == nil { await reloadThreadMessages(threadID: id) }
+            await pushPhone(icons: icons)
+            return
+        }
         if command.action == "browse" { await pushPhone(browse: true); return }
         if command.action == "select" || command.action == "create" {
             let success = await selectPhoneChat(command)
@@ -3992,12 +3998,12 @@ extension AppStore {
             return
         }
         guard let id = mobileThread else { await pushPhone(); return }
-        guard command.action == "sync" || command.action == "refresh" || command.threadID == id else {
+        guard command.action == "refresh" || command.threadID == id else {
             await pushPhone(error: true)
             return
         }
         switch command.action {
-        case "sync", "refresh":
+        case "refresh":
             if streams[id] == nil { await reloadThreadMessages(threadID: id) }
         case "stop":
             if let owner = phoneStreams[id], streams[id]?.id == owner { streams[id]?.task.cancel() }
@@ -4053,12 +4059,12 @@ extension AppStore {
         await pushPhone()
     }
 
-    private func pushPhone(error: Bool = false, detail: String = "", browse: Bool = false, skipUnchanged: Bool = false) async {
+    private func pushPhone(error: Bool = false, detail: String = "", browse: Bool = false, skipUnchanged: Bool = false, icons: [String: Data]? = nil) async {
         guard phone.connected else { return }
         let catalog = browse ? phoneProjects : nil
         guard let id = mobileThread, let thread = threads.first(where: { $0.id == id }) else {
             await phone.publish(MobilePacket(action: "state", threadID: mobileThread, projects: catalog,
-                                             title: L10n.pick("选择会话", "Choose a chat"), error: error), skipUnchanged: skipUnchanged)
+                                             title: L10n.pick("选择会话", "Choose a chat"), error: error, icons: icons), skipUnchanged: skipUnchanged)
             return
         }
         let lines = (messagesByThread[id] ?? []).suffix(32).compactMap { message -> MobileLine? in
@@ -4066,12 +4072,12 @@ extension AppStore {
             let text = message.errorText != nil ? L10n.pick("回复未完成", "Incomplete reply") : message.content
             guard !text.isEmpty else { return nil }
             let preview = text.utf8.count > 6000 ? "…" + String(decoding: text.utf8.suffix(6000), as: UTF8.self) : text
-            return MobileLine(id: message.id, author: message.authorName, text: preview, mine: message.role == .user)
+            return MobileLine(id: message.id, author: message.authorName, text: preview, mine: message.role == .user, agent: message.engineID?.displayName)
         }
         let panels = mobilePanels(id).map { PhonePanel(id: $0.id, title: $0.title) }
         await phone.publish(MobilePacket(action: "state", threadID: id, projects: catalog, title: thread.title, agents: phoneAgents(id).map(\.displayName),
                                          lines: lines, panels: panels, detail: detail, busy: mobileBusy(id),
-                                         canStop: phoneStreams[id] != nil && streams[id]?.id == phoneStreams[id], error: error), skipUnchanged: skipUnchanged)
+                                         canStop: phoneStreams[id] != nil && streams[id]?.id == phoneStreams[id], error: error, icons: icons), skipUnchanged: skipUnchanged)
     }
 
     private func schedulePhoneUpdate(_ id: String) {

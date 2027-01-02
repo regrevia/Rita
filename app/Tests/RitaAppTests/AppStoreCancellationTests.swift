@@ -8,12 +8,15 @@ import XCTest
 final class AppStoreCancellationTests: XCTestCase {
     func testMobileStreamingOnlyReplacesTheMatchingLastLine() throws {
         let lines = (0...31).map { MobileLine(id: String($0), author: "agent", text: String(repeating: "x", count: 5000), mine: false) }
-        let base = MobilePacket(action: "state", revision: 1, threadID: "t", lines: lines)
+        let base = MobilePacket(action: "state", revision: 1, threadID: "t", lines: lines, icons: ["Codex": Data([1])])
+        XCTAssertEqual(try JSONDecoder().decode(MobilePacket.self, from: JSONEncoder().encode(base)).icons, base.icons)
         var next = base
         next.revision = 2
+        next.icons = nil
         next.lines[31] = MobileLine(id: "31", author: "agent", text: "new", mine: false)
         let tail = next.compacted(after: base)
         XCTAssertEqual(tail.lines.count, 1)
+        XCTAssertNil(tail.icons)
         XCTAssertEqual(try tail.expanded(after: base), next)
         XCTAssertThrowsError(try tail.expanded(after: next))
         next.threadID = "other"

@@ -6,7 +6,7 @@ import ImageIO
 
 // LaunchServices can block for minutes resolving an installed app. Read
 // bundled artwork directly off the UI thread and share it across all sizes.
-private actor EngineArtwork {
+actor EngineArtwork {
     static let shared = EngineArtwork()
     private var catalog: [URL]?
     private var resolved: Set<EngineID> = []
@@ -62,6 +62,21 @@ private actor EngineArtwork {
             }
         }
         return nil
+    }
+
+    func phoneIcons() -> [String: Data] {
+        var result: [String: Data] = [:]
+        for engine in EngineID.allCases {
+            guard let icon = image(engine: engine, path: nil),
+                  let context = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+            context.interpolationQuality = .high
+            context.draw(icon, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+            if let small = context.makeImage() {
+                result[engine.displayName] = NSBitmapImageRep(cgImage: small).representation(using: .png, properties: [:])
+            }
+        }
+        return result
     }
 
     private func thumbnail(_ url: URL) -> CGImage? {
