@@ -1,3 +1,4 @@
+import SQLite3
 import Foundation
 import CryptoKit
 import XCTest
@@ -154,10 +155,10 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(mode.lowercased(), "wal")
 
         let tables = try await store.tableNames()
-        XCTAssertEqual(tables.count, 17)
+        XCTAssertEqual(tables.count, 18)
         XCTAssertEqual(
             Set(tables),
-            Set(["projects", "threads", "messages", "message_recipients", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules", "relay_runs", "pipeline_runs"])
+            Set(["projects", "threads", "messages", "member_history", "message_recipients", "agents", "api_bots", "runs", "attachments", "plugin_state", "workspace_state", "state_audit", "thread_sessions", "bots", "bot_items", "bot_schedules", "relay_runs", "pipeline_runs"])
         )
 
         let project = try await store.createProject(ProjectRecord(name: "Rita", rootPath: "/tmp/rita-demo"))
@@ -366,7 +367,7 @@ final class RitaRuntimeTests: XCTestCase {
         let health = try RitaJSON.makeDecoder().decode(HealthResponse.self, from: data)
         XCTAssertEqual(health.status, "ok")
         XCTAssertEqual(health.dbJournalMode.lowercased(), "wal")
-        XCTAssertEqual(health.dbTableCount, 17)
+        XCTAssertEqual(health.dbTableCount, 18)
     }
 
     func testCLIAndAPISSEParmers() {
@@ -483,6 +484,63 @@ final class RitaRuntimeTests: XCTestCase {
         try await store.finishRun(id: first.id, status: .completed, exitCode: 0, errorMessage: nil)
         let next = try await store.runningMembers(since: cutoff)
         XCTAssertEqual(next, [thread.id: ["api:local"]])
+    }
+
+    func testMemberHistoryMigrationAndRoomIsolation() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("history.db").path
+        let store = try SQLiteStore(path: path)
+        let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: dir.path))
+        let room = try await store.createThread(ThreadRecord(projectID: project.id, title: "First"))
+        let other = try await store.createThread(ThreadRecord(projectID: project.id, title: "Second"))
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER history_answer; DROP TRIGGER history_recipient; DROP TABLE member_history", nil, nil, nil), SQLITE_OK)
+        let key = "api:demo"
+        let time = Date()
+        for i in 0..<10 {
+            _ = try await store.insertMessage(MessageRecord(id: "u\(i)", threadID: room.id, role: .user,
+                content: "text", createdAt: time), recipients: [key])
+        }
+        let run = try await store.insertRun(RunRecord(threadID: room.id, targetKind: "api_bot", targetID: "demo", status: .running))
+        _ = try await store.insertMessage(MessageRecord(id: "z", threadID: room.id, role: .assistant,
+                                                       content: "partial", runID: run.id, createdAt: time))
+        let migrated = try SQLiteStore(path: path)
+        let before = try await migrated.chatHistory(threadID: room.id, participant: key)
+        XCTAssertEqual(before.map(\.id), (2...9).map { "u\($0)" })
+        try await store.finishRun(id: run.id, status: .cancelled, exitCode: 130, errorMessage: nil)
+        _ = try await store.insertMessage(MessageRecord(threadID: other.id, role: .user, content: "private"), recipients: [key])
+        let pages = try await migrated.chatHistories(threadID: room.id, participants: [key, "engine:demo"])
+        XCTAssertEqual(pages[key]?.map(\.id), (3...9).map { "u\($0)" } + ["z"])
+        XCTAssertEqual(pages[key]?.last?.content, "")
+        XCTAssertTrue(pages["engine:demo"]?.isEmpty == true)
+        try await migrated.clearMessages(threadID: room.id)
+        let reopened = try SQLiteStore(path: path)
+        let cleared = try await reopened.chatHistory(threadID: room.id, participant: key)
+        let kept = try await reopened.chatHistory(threadID: other.id, participant: key)
+        XCTAssertTrue(cleared.isEmpty)
+        XCTAssertEqual(kept.map(\.content), ["private"])
+    }
+
+    func testFailedTurnRollsBackAllRecipientsAndCanRetry() async throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let project = try await store.createProject(ProjectRecord(name: "Test", rootPath: "/tmp"))
+        let room = try await store.createThread(ThreadRecord(projectID: project.id, title: "Test"))
+        let prompt = MessageRecord(threadID: room.id, role: .user, content: "hello")
+        let run = RunRecord(threadID: room.id, targetKind: "engine", targetID: "codex", status: .running)
+        let duplicate = RunRecord(id: run.id, threadID: room.id, targetKind: "api_bot", targetID: "demo", status: .running)
+        do {
+            try await store.startTurn(message: prompt, runs: [run, duplicate])
+            XCTFail("Duplicate run must fail")
+        } catch SQLiteStoreError.stepFailed {}
+        let all = try await store.chatHistory(threadID: room.id)
+        XCTAssertTrue(all.isEmpty)
+        try await store.startTurn(message: prompt, run: run)
+        let pages = try await store.chatHistories(threadID: room.id, participants: ["engine:codex", "api:demo"])
+        XCTAssertEqual(pages["engine:codex"]?.map(\.content), ["hello"])
+        XCTAssertTrue(pages["api:demo"]?.isEmpty == true)
     }
 
     func testParallelHistoryKeepsRecipientBoundaries() async throws {

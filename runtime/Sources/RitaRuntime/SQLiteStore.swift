@@ -295,6 +295,45 @@ public actor SQLiteStore {
         """
         try exec(db, sql: schemaSQL)
 
+        // Build once for existing databases. The triggers also cover writes from older clients.
+        var check: OpaquePointer?
+        defer { sqlite3_finalize(check) }
+        let lookup = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_history'"
+        guard sqlite3_prepare_v2(db, lookup, -1, &check, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        let step = sqlite3_step(check)
+        sqlite3_reset(check)
+        guard step == SQLITE_ROW || step == SQLITE_DONE else {
+            throw SQLiteStoreError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        if step == SQLITE_DONE {
+            try exec(db, sql: """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS member_history (
+                thread_id TEXT NOT NULL, participant_key TEXT NOT NULL, created_at TEXT NOT NULL,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                PRIMARY KEY(thread_id, participant_key, created_at, message_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_member_history_message ON member_history(message_id);
+            CREATE TRIGGER IF NOT EXISTS history_recipient AFTER INSERT ON message_recipients BEGIN
+                INSERT OR IGNORE INTO member_history
+                SELECT thread_id,NEW.participant_key,created_at,id FROM messages WHERE id=NEW.message_id AND role='user';
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_answer AFTER INSERT ON messages WHEN NEW.role='assistant' BEGIN
+                INSERT OR IGNORE INTO member_history
+                SELECT NEW.thread_id,CASE target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || target_id,NEW.created_at,NEW.id
+                FROM runs WHERE id=NEW.run_id AND thread_id=NEW.thread_id;
+            END;
+            INSERT OR IGNORE INTO member_history
+                SELECT m.thread_id,mr.participant_key,m.created_at,m.id FROM message_recipients mr
+                JOIN messages m ON m.id=mr.message_id WHERE m.role='user';
+            INSERT OR IGNORE INTO member_history
+                SELECT m.thread_id,CASE r.target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || r.target_id,m.created_at,m.id
+                FROM messages m JOIN runs r ON r.id=m.run_id AND m.thread_id=r.thread_id WHERE m.role='assistant';
+            COMMIT;
+            """)
+        }
         // Idempotent column migrations for existing databases
         for alterSQL in [
             "ALTER TABLE threads ADD COLUMN session_bindings_json TEXT NOT NULL DEFAULT '{}';",
@@ -1055,18 +1094,22 @@ public actor SQLiteStore {
         }
         try withDirectWriteTransaction { _, _ in
             let keys = runs.map { ($0.targetKind == "api_bot" ? "api:" : "engine:") + $0.targetID }
-            _ = try insertMessage(message, recipients: keys)
+            // This transaction rolls back the message, recipients and every run together.
+            _ = try insertMessage(message, recipients: keys, needsSavepoint: false)
             for run in runs { _ = try insertRun(run) }
         }
     }
 
     public func insertMessage(_ message: MessageRecord, recipients: [String] = []) throws -> MessageRecord {
+        try insertMessage(message, recipients: recipients, needsSavepoint: !message.attachmentPaths.isEmpty || !recipients.isEmpty)
+    }
+
+    private func insertMessage(_ message: MessageRecord, recipients: [String], needsSavepoint: Bool) throws -> MessageRecord {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
-        let attached = !message.attachmentPaths.isEmpty || !recipients.isEmpty
-        if attached { try Self.exec(db, sql: "SAVEPOINT message_files") }
+        if needsSavepoint { try Self.exec(db, sql: "SAVEPOINT message_files") }
         var committed = false
         defer {
-            if attached && !committed {
+            if needsSavepoint && !committed {
                 try? Self.exec(db, sql: "ROLLBACK TO message_files; RELEASE message_files")
             }
         }
@@ -1090,17 +1133,20 @@ public actor SQLiteStore {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw SQLiteStoreError.stepFailed(lastError(db))
         }
-        if attached {
+        if !recipients.isEmpty {
+            var recipient: OpaquePointer?
+            defer { sqlite3_finalize(recipient) }
+            guard sqlite3_prepare_v2(db, "INSERT INTO message_recipients VALUES (?, ?)", -1, &recipient, nil) == SQLITE_OK else {
+                throw SQLiteStoreError.prepareFailed(lastError(db))
+            }
+            bindText(recipient, 1, message.id)
             for key in Set(recipients) {
-                var recipient: OpaquePointer?
-                defer { sqlite3_finalize(recipient) }
-                guard sqlite3_prepare_v2(db, "INSERT INTO message_recipients VALUES (?, ?)", -1, &recipient, nil) == SQLITE_OK else {
-                    throw SQLiteStoreError.prepareFailed(lastError(db))
-                }
-                bindText(recipient, 1, message.id)
+                sqlite3_reset(recipient)
                 bindText(recipient, 2, key)
                 guard sqlite3_step(recipient) == SQLITE_DONE else { throw SQLiteStoreError.stepFailed(lastError(db)) }
             }
+        }
+        if !message.attachmentPaths.isEmpty {
             let insert = """
             INSERT INTO attachments (id,message_id,file_name,file_path,mime_type,byte_size,created_at)
             VALUES (?,?,?,?,'application/octet-stream',?,?)
@@ -1121,6 +1167,8 @@ public actor SQLiteStore {
                 bindText(file, 6, formatDate(message.createdAt))
                 guard sqlite3_step(file) == SQLITE_DONE else { throw SQLiteStoreError.stepFailed(lastError(db)) }
             }
+        }
+        if needsSavepoint {
             try Self.exec(db, sql: "RELEASE message_files")
             committed = true
         }
@@ -1205,16 +1253,23 @@ public actor SQLiteStore {
 
     private func historySnapshot(threadID: String, participants: [String?]) throws -> [[ChatHistoryItem]] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        guard !participants.isEmpty else { return [] }
+        // A participant lookup visits only its own entries, newest first. Keep the
+        // source predicates below authoritative for cancelled runs and visibility.
+        let scoped = participants[0] != nil
+        let source = scoped ? "member_history h CROSS JOIN messages m ON m.id = h.message_id" : "messages m"
+        let scope = scoped ? "h.thread_id = ?1 AND h.participant_key = ?2 AND" : ""
+        let order = scoped ? "h.created_at DESC, h.message_id DESC" : "m.created_at DESC, m.id DESC"
         let sql = """
         SELECT m.id, m.role, r.target_kind, r.target_id,
                CASE WHEN r.status = 'cancelled' THEN NULL ELSE substr(CAST(m.content AS BLOB), 1, 16385) END
-        FROM messages m LEFT JOIN runs r ON r.id = m.run_id AND r.thread_id = m.thread_id
-        WHERE m.thread_id = ? AND m.role IN ('user','assistant') AND m.content != ''
+        FROM \(source) LEFT JOIN runs r ON r.id = m.run_id AND r.thread_id = m.thread_id
+        WHERE \(scope) m.thread_id = ?1 AND m.role IN ('user','assistant') AND m.content != ''
           AND (m.run_id IS NULL OR r.status IN ('completed','cancelled'))
           AND (?2 IS NULL OR
               (m.role = 'user' AND EXISTS (SELECT 1 FROM message_recipients mr WHERE mr.message_id = m.id AND mr.participant_key = ?2))
               OR (m.role = 'assistant' AND CASE r.target_kind WHEN 'engine' THEN 'engine:' WHEN 'api_bot' THEN 'api:' END || r.target_id = ?2))
-        ORDER BY m.created_at DESC, m.id DESC LIMIT 8
+        ORDER BY \(order) LIMIT 8
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
