@@ -50,6 +50,18 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(Set(history.map(\.content)), ["PRIVATE_QUESTION", "PRIVATE_ANSWER"])
     }
 
+    func testMobileTitleUsesProjectAndChatInsteadOfRecipients() async throws {
+        let f = try await makeStore()
+        let text = "@DeepSeek Harness @Claude 并行介绍 Rita 手机端"
+        let thread = ThreadRecord(projectID: f.thread.projectID, title: String(text.prefix(26)) + "…")
+        f.store.threads = [thread]
+        f.store.messagesByThread[thread.id] = [PrototypeMessage(role: .user, authorName: "", content: text)]
+        XCTAssertEqual(f.store.phoneProjects.first?.title, "Offline")
+        XCTAssertEqual(f.store.phoneProjects.first?.chats.first?.title, "并行介绍 Rita 手机端")
+        let custom = ThreadRecord(id: thread.id, projectID: thread.projectID, title: "@Claude 周报")
+        XCTAssertEqual(f.store.phoneTitle(custom), custom.title)
+    }
+
     func testMobileStopsOnlyDisplayedDesktopHandoff() async throws {
         let f = try await makeStore()
         let store = f.store

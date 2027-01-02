@@ -75,6 +75,16 @@ struct Chat: View {
             .navigationTitle(demo ? "示例会话" : link.state?.title ?? "Rita")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    if !demo, let state = link.state, let project = state.projectName, !project.isEmpty {
+                        VStack(spacing: 1) {
+                            Text(project).font(.headline)
+                            Text(state.title).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     if !demo && link.state != nil {
                         Button("项目与会话", systemImage: "sidebar.left") {

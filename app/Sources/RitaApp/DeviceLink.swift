@@ -29,6 +29,7 @@ struct MobilePacket: Codable, Equatable {
     var ticket = UUID().uuidString
     var threadID: String?
     var projects: [PhoneProject]?
+    var projectName: String?
     var title = ""
     var agents: [String] = []
     var lines: [MobileLine] = []

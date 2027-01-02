@@ -1851,6 +1851,7 @@ final class AppStore {
                     createdAt: old.createdAt,
                     updatedAt: Date()
                 )
+                schedulePhoneUpdate(id)
             }
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -2412,20 +2413,26 @@ final class AppStore {
         text.range(of: #"^(?:请|麻烦|告诉我)?(?:你们|大家|全体|所有人|各位)?(?:请|都|各自|分别|每人|依次|来)*(?:报(?:个)?数|报到|签到|报一下(?:模型|名字)|(?:是|用的(?:是)?)(?:啥|什么)模型)"#, options: .regularExpression) != nil
     }
 
-    private func nameNewThread(_ threadID: String, from trimmed: String) {
-        guard let thread = threads.first(where: { $0.id == threadID }) else { return }
-        if !trimmed.isEmpty,
-           (thread.title == "新会话" || thread.title == "New Chat") {
-            let firstLine = trimmed
-                .components(separatedBy: .newlines)
-                .first?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !firstLine.isEmpty {
-                let autoTitle = firstLine.count > 26 ? String(firstLine.prefix(26)) + "…" : firstLine
-                Task { await self.renameThread(id: threadID, newTitle: autoTitle) }
-            }
-        }
+    private func chatTitle(_ text: String) -> String {
+        let line = text.prefix { !$0.isNewline }.trimmingCharacters(in: .whitespaces)
+        return line.count > 26 ? String(line.prefix(26)) + "…" : line
+    }
 
+    private func nameNewThread(_ threadID: String, from trimmed: String) {
+        guard let thread = threads.first(where: { $0.id == threadID }),
+              thread.title == "新会话" || thread.title == "New Chat" else { return }
+        let title = chatTitle(String(leadingMentions(trimmed).body))
+        guard !title.isEmpty else { return }
+        Task { await self.renameThread(id: threadID, newTitle: title) }
+    }
+
+    func phoneTitle(_ thread: ThreadRecord) -> String {
+        // Recover truncated legacy auto-titles without rewriting user names.
+        guard thread.title.hasPrefix("@"),
+              let first = messagesByThread[thread.id]?.first(where: { $0.role == .user }),
+              chatTitle(first.content) == thread.title else { return thread.title }
+        let title = chatTitle(String(leadingMentions(first.content).body))
+        return title.isEmpty ? L10n.t("composer.new_session") : title
     }
 
     private func startParallel(_ userMsg: PrototypeMessage, targets: [(EngineID, String?)], readOnly: Bool,
@@ -3946,7 +3953,7 @@ extension AppStore {
         let grouped = Dictionary(grouping: threads, by: \.projectID)
         return projects.map { project in
             PhoneProject(id: project.id, title: project.name, chats: (grouped[project.id] ?? []).map {
-                PhonePanel(id: $0.id, title: String($0.title.prefix(100)))
+                PhonePanel(id: $0.id, title: String(phoneTitle($0).prefix(100)))
             })
         }
     }
@@ -4088,7 +4095,9 @@ extension AppStore {
             return MobileLine(id: message.id, author: message.authorName, text: preview, mine: message.role == .user, agent: message.engineID?.displayName)
         }
         let panels = mobilePanels(id).map { PhonePanel(id: $0.id, title: $0.title) }
-        await phone.publish(MobilePacket(action: "state", threadID: id, projects: catalog, title: thread.title, agents: phoneAgents(id).map(\.displayName),
+        await phone.publish(MobilePacket(action: "state", threadID: id, projects: catalog,
+                                         projectName: projects.first(where: { $0.id == thread.projectID })?.name,
+                                         title: phoneTitle(thread), agents: phoneAgents(id).map(\.displayName),
                                          lines: lines, panels: panels, detail: detail, busy: mobileBusy(id),
                                          canStop: isRunning(id), error: error, icons: icons),
                             skipUnchanged: skipUnchanged, streamID: streams[id]?.id)
