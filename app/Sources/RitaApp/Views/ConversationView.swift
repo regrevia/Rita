@@ -183,11 +183,6 @@ struct ConversationView: View {
                                 .environment(\.transcriptMessageID, message.id)
                                 .background(store.searchTargetID == message.id ? Color.yellow.opacity(0.15) : Color.clear)
                                 .id(message.id)
-                                if let relay = store.currentThreadRelay, relay.isDiscussion, !relay.isOpenFloor, relay.status == .done,
-                                   relay.activeParticipant?.turns?.last?.messageID == message.id {
-                                    DiscussionActions(conclusion: message.content)
-                                        .id(relay.id)
-                                }
                             }
                         }
 
@@ -2140,47 +2135,6 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
                 }
             }
             textView.enclosingScrollView?.hasVerticalScroller = used > 124 * parent.scale
-        }
-    }
-}
-
-
-private struct DiscussionActions: View {
-    let conclusion: String
-    @State private var draft = ""
-    @State private var editing = false
-    @State private var saveError: String?
-
-    var body: some View {
-        RitaIconButton("square.and.pencil", help: L10n.pick("编辑并导出结论", "Edit and export summary")) {
-            draft = conclusion
-            saveError = nil
-            editing = true
-        }
-        .sheet(isPresented: $editing) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(L10n.pick("主持人建议", "Moderator proposal")).font(.headline)
-                TextEditor(text: $draft).font(.body)
-                if let saveError { Text(saveError).foregroundStyle(RitaPalette.statusError) }
-                HStack {
-                    Button(L10n.pick("关闭", "Close")) { editing = false }.keyboardShortcut(.cancelAction)
-                    Spacer()
-                    Button(L10n.pick("复制", "Copy")) {
-                        ClipboardFeedback.copy(draft)
-                    }
-                    Button(L10n.pick("保存 Markdown", "Save Markdown")) {
-                        let panel = NSSavePanel()
-                        panel.nameFieldStringValue = "Rita.md"
-                        guard panel.runModal() == .OK, let url = panel.url else { return }
-                        do {
-                            try draft.write(to: url, atomically: true, encoding: .utf8)
-                            editing = false
-                        } catch { saveError = error.localizedDescription }
-                    }
-                }
-            }
-            .padding(20)
-            .frame(width: 540, height: 380)
         }
     }
 }
