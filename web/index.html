@@ -11,7 +11,7 @@
 <body>
   <div id="app" class="app-shell">
     <!-- Left Full-Height Sidebar (262px) -->
-    <aside class="sidebar" aria-label="工作台导航">
+    <aside id="workspace-sidebar" class="sidebar" aria-label="工作台导航">
       <div class="sidebar-brand">
         <img src="/brand/rita-icon.png" alt="Rita" class="brand-icon" width="24" height="24">
         <span class="brand-name">Rita</span>
@@ -116,6 +116,9 @@
       <!-- Native-Style Unified Top Toolbar -->
       <header class="toolbar">
         <div class="toolbar-left">
+          <button id="btn-navigation" class="icon-btn-28" type="button" aria-controls="workspace-sidebar" aria-expanded="false" aria-label="工作台导航" title="工作台导航">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
+          </button>
           <h1 id="toolbar-title" class="toolbar-title">Rita 工作台</h1>
           <span id="toolbar-subtitle" class="toolbar-subtitle"></span>
           <!-- Collaborative Room Participants Strip -->

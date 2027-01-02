@@ -1284,6 +1284,33 @@ private struct ActivityLabel: View {
     }
 }
 
+private struct ActivityOutsideClick: NSViewRepresentable {
+    let dismiss: () -> Void
+
+    final class Monitor: NSView {
+        var token: Any?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> Monitor {
+        let view = Monitor()
+        view.token = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak view] event in
+            if let view, let window = view.window, event.window === window,
+               !view.bounds.contains(view.convert(event.locationInWindow, from: nil)) {
+                dismiss()
+            }
+            return event
+        }
+        return view
+    }
+
+    func updateNSView(_ view: Monitor, context: Context) {}
+
+    static func dismantleNSView(_ view: Monitor, coordinator: ()) {
+        if let token = view.token { NSEvent.removeMonitor(token) }
+    }
+}
+
 struct AgentActivity: View {
     let store: AppStore
     let threadID: String
@@ -1374,6 +1401,11 @@ struct AgentActivity: View {
             .onChange(of: running) { previous, current in
                 if let detailedMember, previous.contains(detailedMember), !current.contains(detailedMember) {
                     self.detailedMember = nil
+                }
+            }
+            .background {
+                if expanded {
+                    ActivityOutsideClick { pinned = false; preview = false }
                 }
             }
             .onChange(of: expanded) { _, open in

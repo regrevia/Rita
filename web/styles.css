@@ -352,6 +352,7 @@ html, body {
 .agent-badge.dsh { background: #1f2937; }
 .agent-badge.codex { background: #111827; }
 .agent-badge.workbuddy { background: #10b981; }
+.agent-badge.pi { background: #4f46e5; }
 .agent-badge.api { background: #6366f1; }
 
 .agent-row.offline .agent-badge { opacity: 0.45; }
@@ -1545,4 +1546,26 @@ html, body {
 
 .icon-btn-danger:hover {
   color: var(--color-error);
+}
+
+#btn-navigation { display: none; }
+@media (max-width: 1120px) {
+  .inspector { position: fixed; inset: 0 0 0 auto; max-width: 94vw; z-index: 40; }
+  .toolbar-subtitle { display: none; }
+  .room-participants, .room-member-chips, .composer-controls, .picker-anchor { min-width: 0; }
+  .room-member-chips { overflow-x: auto; }
+  .room-member-chip { flex-shrink: 0; }
+  #btn-pick-model { max-width: 100%; }
+}
+@media (max-width: 760px) {
+  #btn-navigation { display: inline-flex; flex-shrink: 0; }
+  .sidebar { display: none; }
+  .sidebar.open { display: flex; position: fixed; inset: 0 auto 0 0; max-width: 86vw; z-index: 50; }
+  .toolbar { padding: 0 10px; gap: 6px; }
+  .toolbar-left { align-items: center; gap: 6px; }
+  .toolbar-title { min-width: 0; flex: 1 0 48px; }
+  .composer-outer { padding: 0 10px 12px; }
+  .composer-right { flex-shrink: 0; }
+  .composer-status { max-width: 16vw; overflow-wrap: anywhere; }
+  #active-model-name { max-width: 11ch; }
 }

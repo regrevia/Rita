@@ -238,11 +238,11 @@ final class ConversationInteractionTests: XCTestCase {
         guard case .plan(let steps) = CLIRunner.extractStreamEvents(engine: .codex, line: codex, alreadyEmittedText: false).first else { return XCTFail() }
         XCTAssertEqual(steps.first?.status, .completed)
         _ = NSApplication.shared
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 480),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 680),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.contentView = NSHostingView(rootView: AgentActivity(store: store, threadID: thread.id, group: true)
+        window.contentView = NSHostingView(rootView: ConversationView(store: store).environment(store)
             .environment(\.accessibilityEnabled, true))
         window.makeKeyAndOrderFront(nil)
         let activity = L10n.pick("Agent 活动", "Agent activity")
@@ -258,7 +258,15 @@ final class ConversationInteractionTests: XCTestCase {
         _ = try await control(.staticText, label: "test.swift")
         try await press(L10n.pick("收起 Claude Code", "Collapse Claude Code"))
         _ = try await control(.button, label: L10n.pick("查看过程 Claude Code", "Show activity Claude Code"))
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let click = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 50, y: 360),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            NSApp.sendEvent(click)
+        }
+        try await Task.sleep(for: .milliseconds(200))
         try await press(activity)
+        _ = try await control(.button, label: L10n.pick("查看过程 Claude Code", "Show activity Claude Code"))
     }
 
     func testSelectionAcrossScrollingReplies() async throws {

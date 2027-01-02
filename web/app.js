@@ -1699,6 +1699,18 @@ function wireEvents() {
   };
   $('btn-add-bot').onclick = () => showToast('请在 macOS 桌面端或使用 rita secret bind 安全绑定 API 凭据');
 
+  const navigation = $('btn-navigation');
+  const sidebar = $('workspace-sidebar');
+  function showNavigation(open) {
+    navigation.setAttribute('aria-expanded', String(open));
+    sidebar.classList.toggle('open', open);
+  }
+  navigation.onclick = () => showNavigation(!sidebar.classList.contains('open'));
+  document.addEventListener('click', event => {
+    if (!sidebar.classList.contains('open') || navigation.contains(event.target)) return;
+    if (!sidebar.contains(event.target) || event.target.closest('.thread-row, #btn-new-chat, .agent-row')) showNavigation(false);
+  }, true);
+  window.matchMedia('(max-width: 760px)').addEventListener('change', () => showNavigation(false));
   // Browsers reserve Ctrl+N and Ctrl+K on Windows.
   document.querySelector('.nav-kbd').textContent = shortcut('N');
   for (const id of ['btn-unlag-refresh', 'btn-cmd-palette', 'btn-toggle-inspector']) {
@@ -1721,6 +1733,7 @@ function wireEvents() {
     else if (mod && e.key === '-') { e.preventDefault(); adjustZoom(-0.1); }
     else if (mod && e.key === '0') { e.preventDefault(); state.uiScale = 1; adjustZoom(0); }
     else if (e.key === 'Escape') {
+      showNavigation(false);
       $('cmd-palette-overlay').classList.add('hidden');
       $('confirm-overlay').classList.add('hidden');
       $('project-overlay').classList.add('hidden');
