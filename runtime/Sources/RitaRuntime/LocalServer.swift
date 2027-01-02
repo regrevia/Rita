@@ -1446,12 +1446,8 @@ public final class LocalServer: @unchecked Sendable {
         let maxBytes = 131_072
         let data = try file.read(upToCount: maxBytes + 1) ?? Data()
         let truncated = data.count > maxBytes
-        var end = min(data.count, maxBytes)
-        // The first excluded byte tells us whether the cap splits a UTF-8 scalar.
-        if truncated {
-            while end > maxBytes - 3 && data[end] & 0xc0 == 0x80 { end -= 1 }
-        }
-        let content = String(data: data.prefix(end), encoding: .utf8) ?? "(二进制文件，暂不支持文本预览)"
+        let prefix = WorktreeManager.previewPrefix(data, limit: maxBytes)
+        let content = String(data: prefix, encoding: .utf8) ?? "(二进制文件，暂不支持文本预览)"
         return WebFileContentResponse(path: relPath, content: content, truncated: truncated)
     }
 

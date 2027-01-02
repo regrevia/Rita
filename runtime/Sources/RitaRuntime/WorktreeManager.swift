@@ -164,6 +164,7 @@ public struct WorktreeManager: Sendable {
     static func turnGit(_ args: [String], in directory: String, deadline: ContinuousClock.Instant,
                         previewLimit: Int? = nil) -> String? {
         guard !Task.isCancelled, ContinuousClock.now < deadline, (previewLimit ?? 4096) > 0 else { return nil }
+        let capacity = previewLimit.map { min($0, Int.max - 1) + 1 } ?? 4096
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.currentDirectoryURL = URL(fileURLWithPath: directory)
@@ -198,13 +199,21 @@ public struct WorktreeManager: Sendable {
                 guard !process.isRunning, process.terminationStatus == 0 else { return nil }
                 return String(decoding: data, as: UTF8.self)
             }
-            data.append(contentsOf: buffer.prefix(min(count, (previewLimit ?? 4096) - data.count)))
+            data.append(contentsOf: buffer.prefix(min(count, capacity - data.count)))
             // Only read-only previews may stop early. Checkpoints must wait for a successful exit.
-            if let previewLimit, data.count >= previewLimit {
-                return String(decoding: data, as: UTF8.self)
+            if let previewLimit, data.count > previewLimit {
+                return String(decoding: previewPrefix(data, limit: previewLimit), as: UTF8.self)
             }
         }
         return nil
+    }
+
+    // Look one byte past the limit and exclude any split UTF-8 scalar.
+    static func previewPrefix(_ data: Data, limit: Int) -> Data {
+        guard data.count > limit else { return data }
+        var end = data.startIndex + limit
+        while end > data.startIndex + max(0, limit - 3) && data[end] & 0xc0 == 0x80 { end -= 1 }
+        return data.prefix(upTo: end)
     }
 
     // A linked worktree may be readable while its parent repository is protected

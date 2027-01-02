@@ -1051,6 +1051,9 @@ final class RitaRuntimeTests: XCTestCase {
         let preview = WorktreeManager.turnGit(["-c", "alias.large=!head -c 262144 /dev/zero", "large"],
                                               in: root.path, deadline: .now + .seconds(2), previewLimit: 131_072)
         XCTAssertEqual(preview?.utf8.count, 131_072)
+        let split = WorktreeManager.turnGit(["-c", "alias.split=!printf 'a文档'", "split"],
+                                           in: root.path, deadline: .now + .seconds(2), previewLimit: 3)
+        XCTAssertEqual(split, "a")
         let failure = CLIRunner.formatCLIError(structuredErrors: [], rawStderr: "provider token variable is not set", engine: .dsh)
         XCTAssertTrue(failure.contains("DSH headless"))
     }
