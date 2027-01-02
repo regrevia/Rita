@@ -19,3 +19,7 @@ Mac 需保持运行并联网。手机退到后台时暂停连接，回到前台�
 - 价格 免费
 - 简介 用 iPhone 扫码连接你的 Mac，随时查看对话、指定 AI 助手继续工作，或停止从手机发起的任务。完整远程功能需要 Mac 版 Rita 保持在线。
 - [支持](https://rita.regrevia.com/) 和 [隐私说明](https://rita.regrevia.com/#privacy)
+
+在已连接的会话中点输入框旁的「＋」，可从照片或文件中添加附件，发送前可预览图片或移除附件。每条消息最多 5 个非空文件，合计不超过 10 MiB。附件通过配对连接分块加密传输，接收后保存在 Mac 的 Rita 数据目录下的 Attachments 中。请同时更新 Mac 和移动端。
+
+GitHub Release 提供 macOS 应用和 CLI。移动端真机开发安装需通过 Xcode 签名。

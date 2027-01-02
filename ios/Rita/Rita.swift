@@ -1,4 +1,7 @@
 import SwiftUI
+import PhotosUI
+import ImageIO
+import UniformTypeIdentifiers
 import VisionKit
 import AVFoundation
 
@@ -32,6 +35,14 @@ struct Chat: View {
     @State private var draft = ""
     @State private var pendingDraft: String?
     @State private var selected = ""
+    @State private var attachments: [String: [MobileUpload]] = [:]
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var pickingPhotos = false
+    @State private var pickingFiles = false
+    @State private var importID: String?
+    @State private var importing = false
+    @State private var uploadError: String?
+    @State private var preview: UIImage?
     @Environment(\.accessibilityReduceTransparency) var opaque
     @FocusState private var focused: Bool
     private var engine: String {
@@ -150,7 +161,7 @@ struct Chat: View {
                 Button("解除配对",role:.destructive) { Task { await link.unpair() } }
             }
             .onChange(of: link.paired) { _, paired in
-                if !paired { draft = ""; drafts = [:]; draftID = nil; projects = nil; selected = ""; detail = "" }
+                if !paired { attachments = [:]; importID = nil; draft = ""; drafts = [:]; draftID = nil; projects = nil; selected = ""; detail = "" }
             }
             .onChange(of: link.state?.revision) { _, _ in
                 if let state = link.state {
@@ -162,11 +173,19 @@ struct Chat: View {
                         selected = ""
                         detail = ""
                     }
-                    if let list = state.projects { projects = list }
+                    if let list = state.projects {
+                        projects = list
+                        let valid = Set(list.flatMap(\.chats).map(\.id))
+                        attachments = attachments.filter { valid.contains($0.key) }
+                        drafts = drafts.filter { valid.contains($0.key) }
+                    }
                     if picking && link.available { picking = false; browser = false }
                 } else { picking = false; browser = false }
                 if let pendingDraft, link.available, let state = link.state {
-                    if !state.error && draft == pendingDraft { draft = "" }
+                    if !state.error {
+                        if draft == pendingDraft { draft = "" }
+                        if let id = state.threadID { attachments[id] = nil }
+                    }
                     self.pendingDraft = nil
                 } else if link.state == nil { pendingDraft = nil }
                 if let text = link.state?.detail, !text.isEmpty { detail = text }
@@ -186,6 +205,53 @@ struct Chat: View {
                     .toolbar { Button("取消") { scan = false } }
                 }
             }
+            .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: MobileUpload.maxCount, matching: .images)
+            .onChange(of: photos) { _, items in
+                guard !items.isEmpty else { return }
+                photos = []
+                loadAttachments {
+                    var files: [MobileUpload] = []
+                    for photo in items {
+                        guard let bytes = try await photo.loadTransferable(type: Data.self) else { throw CocoaError(.fileReadUnknown) }
+                        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+                              let type = CGImageSourceGetType(source),
+                              let ext = UTType(type as String)?.preferredFilenameExtension else { throw CocoaError(.fileReadUnknown) }
+                        files.append(MobileUpload(name: "照片-\(UUID().uuidString.prefix(6)).\(ext)", data: bytes))
+                        guard files.reduce(0, { $0 + $1.data.count }) <= MobileUpload.limit else { throw CocoaError(.fileReadTooLarge) }
+                    }
+                    return files
+                }
+            }
+            .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+                guard case .success(let urls) = result else {
+                    if case .failure = result { uploadError = "无法打开所选文件" }
+                    return
+                }
+                loadAttachments {
+                    try await Task.detached {
+                        guard urls.count <= MobileUpload.maxCount else { throw CocoaError(.fileReadTooLarge) }
+                        var remaining = MobileUpload.limit
+                        return try urls.map { url in
+                            let access = url.startAccessingSecurityScopedResource()
+                            defer { if access { url.stopAccessingSecurityScopedResource() } }
+                            let file = try FileHandle(forReadingFrom: url)
+                            defer { try? file.close() }
+                            let size = try file.seekToEnd()
+                            guard size > 0, size <= remaining else { throw CocoaError(.fileReadTooLarge) }
+                            try file.seek(toOffset: 0)
+                            guard let data = try file.read(upToCount: remaining + 1), data.count == size else { throw CocoaError(.fileReadUnknown) }
+                            remaining -= data.count
+                            return MobileUpload(name: url.lastPathComponent, data: data)
+                        }
+                    }.value
+                }
+            }
+            .sheet(isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } })) {
+                if let preview { Image(uiImage: preview).resizable().scaledToFit().presentationDragIndicator(.visible) }
+            }
+            .alert("无法添加附件", isPresented: Binding(get: { uploadError != nil }, set: { if !$0 { uploadError = nil } })) {
+                Button("好") {}
+            } message: { Text(uploadError ?? "") }
             .alert("相机不可用",isPresented:$alert) { Button("好") {} }
             .alert("请求未完成，请检查 Mac 上的 Rita",isPresented:Binding(get:{link.problem},set:{_ in link.problem = false})) { Button("好") {} }
         }
@@ -216,11 +282,64 @@ struct Chat: View {
         }.defaultScrollAnchor(.bottom).scrollDismissesKeyboard(.interactively)
     }
 
+    private func loadAttachments(_ load: @escaping () async throws -> [MobileUpload]) {
+        guard let id = importID else { return }
+        importing = true
+        Task {
+            defer { importing = false }
+            do {
+                let added = try await load()
+                let files = (attachments[id] ?? []) + added
+                guard importID == id, link.paired else { return }
+                guard files.count <= MobileUpload.maxCount, files.allSatisfy({ !$0.data.isEmpty }),
+                      files.reduce(0, { $0 + $1.data.count }) <= MobileUpload.limit else { throw CocoaError(.fileReadTooLarge) }
+                attachments[id] = files
+            } catch {
+                uploadError = "请选择可读取的非空文件。每条最多 5 个，合计不超过 10 MB。"
+            }
+        }
+    }
+
+    @ViewBuilder private func attachmentStrip(_ files: [MobileUpload], id: String) -> some View {
+        if !files.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(files) { file in
+                        HStack(spacing: 6) {
+                            if UTType(filenameExtension: (file.name as NSString).pathExtension)?.conforms(to: .image) == true,
+                               let image = UIImage(data: file.data) {
+                                Button { preview = image } label: {
+                                    Image(uiImage: image).resizable().scaledToFill().frame(width: 48, height: 48).clipped()
+                                }.accessibilityLabel("预览" + file.name)
+                            } else {
+                                Label(file.name, systemImage: "doc").lineLimit(1).truncationMode(.middle).frame(maxWidth: 155)
+                            }
+                            Button { attachments[id]?.removeAll { $0.id == file.id } } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 36, height: 44)
+                            }.accessibilityLabel("移除" + file.name).disabled(pendingDraft != nil)
+                        }.font(.caption).padding(.leading, 6).background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+            }
+        }
+    }
+
     func composer(_ state: MobilePacket) -> some View {
         let text = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+        let id = state.threadID ?? ""
+        let files = attachments[id] ?? []
         return VStack(spacing: 8) {
+            attachmentStrip(files, id: id)
+            if let progress = link.uploadProgress { ProgressView(value: progress).accessibilityLabel("正在上传") }
+            else if importing { ProgressView().controlSize(.small) }
             TextField("输入消息", text:$draft, axis:.vertical).lineLimit(1...6).focused($focused).padding(.horizontal, 8)
             HStack {
+                Menu {
+                    Button("照片", systemImage: "photo") { importID = id; pickingPhotos = true }
+                    Button("文件", systemImage: "folder") { importID = id; pickingFiles = true }
+                } label: { Image(systemName: "plus").frame(width: 44, height: 44).background(.quaternary, in: Circle()) }
+                .accessibilityLabel("添加附件")
+                .disabled(importing || pendingDraft != nil || files.count >= MobileUpload.maxCount)
                 Menu {
                     ForEach(state.agents,id:\.self) { name in
                         Button { selected = name } label: {
@@ -239,15 +358,19 @@ struct Chat: View {
                 Button {
                     if state.canStop { Task { await link.request("stop") } }
                     else {
+                        guard files.isEmpty || state.acceptsUploads == true else {
+                            uploadError = "请先更新 Mac 上的 Rita，再发送附件。"
+                            return
+                        }
                         let target = engine
                         pendingDraft = draft
-                        Task { await link.request("send",engine:target,text:text) }
+                        Task { await link.request("send",engine:target,text:text,uploads:files) }
                     }
                 } label: {
                     Image(systemName:state.canStop ? "stop.circle.fill" : "arrow.up.circle.fill")
                         .font(.system(size:34)).frame(width:44,height:44)
                 }.accessibilityLabel(state.canStop ? "停止" : "发送")
-                 .disabled(!link.available || (!state.canStop && (state.busy || text.isEmpty || text.count > 8000 || engine.isEmpty)))
+                 .disabled(!link.available || (!state.canStop && (state.busy || importing || pendingDraft != nil || (text.isEmpty && files.isEmpty) || text.count > 8000 || engine.isEmpty)))
             }.padding(.leading, 8)
         }.padding(10).modifier(ComposerMaterial(opaque:opaque)).padding(.horizontal,12).padding(.bottom,6)
     }

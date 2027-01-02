@@ -162,6 +162,34 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(targets("@all"), [])
     }
 
+    func testMobileEncryptedAttachmentTransfer() async throws {
+        let f = try await makeStore()
+        let id = f.thread.id
+        let key = Pairing()
+        let files = [MobileUpload(name: "图片.png", data: Data(repeating: 255, count: 830_000)),
+                     MobileUpload(name: "图片.png", data: Data("two".utf8))]
+        let request = MobilePacket(action: "send", threadID: id, uploads: files)
+        let bytes = try MobileTransfer.encode(request)
+        var transfer = MobileTransfer()
+        var received: MobilePacket?
+        for start in stride(from: 0, to: bytes.count, by: MobileTransfer.chunkSize) {
+            let end = min(start + MobileTransfer.chunkSize, bytes.count)
+            let frame = MobilePacket(action: "upload", ticket: request.ticket, threadID: id,
+                                     chunk: bytes.subdata(in: start..<end), offset: start, final: end == bytes.count)
+            let sealed = try key.seal(frame, from: "phone")
+            XCTAssertLessThan(sealed.count, 524288)
+            received = try transfer.append(key.open(sealed, from: "phone"))
+            if end < bytes.count { XCTAssertNil(received) }
+            XCTAssertThrowsError(try transfer.append(frame))
+        }
+        XCTAssertEqual(received, request)
+        let paths = try AppStore.saveUploads(files, in: f.root)
+        XCTAssertEqual(try paths.map { try Data(contentsOf: URL(fileURLWithPath: $0)) }, files.map(\.data))
+        XCTAssertThrowsError(try AppStore.saveUploads([MobileUpload(name: "../escape", data: Data([1]))], in: f.root))
+        XCTAssertThrowsError(try AppStore.saveUploads(Array(repeating: files[1], count: 6), in: f.root))
+        XCTAssertThrowsError(try AppStore.saveUploads([MobileUpload(name: "big", data: Data(count: MobileUpload.limit + 1))], in: f.root))
+    }
+
     func testMobileSwitchValidatesProjectAndPreservesDesktopSelection() async throws {
         let f = try await makeStore()
         let suite = UUID().uuidString

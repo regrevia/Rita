@@ -3570,12 +3570,12 @@ final class AppStore {
         rawPrompt: String,
         threadID: String,
         core: RitaRuntimeCore,
-        external: Bool = false
+        external: Bool = false, uploads: [MessageAttachment] = []
     ) async {
         let thread = threads.first(where: { $0.id == threadID })
         guard let projectID = thread?.projectID ?? selectedProjectID else { return }
         let repoPath = projects.first(where: { $0.id == projectID })?.rootPath ?? selectedProject?.rootPath
-        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt, attachments: external ? [] : pendingAttachments)
+        let userMsg = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: rawPrompt, attachments: external ? uploads : pendingAttachments)
         messagesByThread[threadID, default: []].append(userMsg)
         if !external {
             composerText = ""
@@ -4032,6 +4032,27 @@ extension AppStore {
         await pushPhone(browse: true)
     }
 
+    nonisolated static func saveUploads(_ files: [MobileUpload], in directory: URL) throws -> [String] {
+        guard !files.isEmpty, files.count <= MobileUpload.maxCount,
+              files.reduce(0, { $0 + $1.data.count }) <= MobileUpload.limit else { throw CocoaError(.fileWriteOutOfSpace) }
+        let folder = directory.appendingPathComponent(UUID().uuidString)
+        do {
+            return try files.enumerated().map { index, file in
+                guard !file.data.isEmpty, !file.name.isEmpty, !file.name.hasPrefix("."), file.name.utf8.count <= 255,
+                      file.name.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "/:\\\""))) == nil
+                else { throw CocoaError(.fileWriteInvalidFileName) }
+                let parent = folder.appendingPathComponent(String(index))
+                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let url = parent.appendingPathComponent(file.name)
+                try file.data.write(to: url, options: .withoutOverwriting)
+                return url.path
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+    }
+
     private func receiveMobile(_ command: MobilePacket) async {
         guard let core = runtimeCore else { return }
         if command.action == "sync" {
@@ -4047,7 +4068,7 @@ extension AppStore {
             await pushPhone(error: !success)
             return
         }
-        guard let id = mobileThread else { await pushPhone(); return }
+        guard let id = mobileThread else { await pushPhone(error: command.action == "send"); return }
         guard command.action == "refresh" || command.threadID == id else {
             await pushPhone(error: true)
             return
@@ -4066,26 +4087,36 @@ extension AppStore {
             return
         case "send":
             let text = command.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !mobileBusy(id), !text.isEmpty, text.count <= 8000,
+            guard !mobileBusy(id), (!text.isEmpty || command.uploads?.isEmpty == false), text.count <= 8000,
                   let thread = threads.first(where: { $0.id == id }),
                   let project = projects.first(where: { $0.id == thread.projectID }) else {
                 await pushPhone(error: true)
                 return
             }
+            let targets = phoneTargets(command, in: thread)
+            guard let engine = targets.first else { await pushPhone(error: true); return }
+            preparingTurns.insert(id)
+            var attachments: [MessageAttachment] = []
+            if let files = command.uploads {
+                let folder = RuntimeConfig.fromEnvironment().dataDir.appendingPathComponent("Attachments")
+                do {
+                    let paths = try await Task.detached { try Self.saveUploads(files, in: folder) }.value
+                    attachments = paths.map(MessageAttachment.from)
+                } catch {
+                    preparingTurns.remove(id)
+                    await pushPhone(error: true)
+                    return
+                }
+            }
+            let item = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: text, attachments: attachments)
             if !isDirectBotThread(thread), rankedPlan(text, online: phoneAgents(id)) != nil, let plan = collaborationRoute(text, in: id).plan {
-                preparingTurns.insert(id)
-                await runNaturalLanguageRelay(plan: plan, rawPrompt: text, threadID: id, core: core, external: true)
+                let goal = promptWithContext(item, body: plan.goal)
+                let relay = RelayIntentPlan(goal: goal, participants: plan.participants, maxRounds: plan.maxRounds)
+                await runNaturalLanguageRelay(plan: relay, rawPrompt: text, threadID: id, core: core, external: true, uploads: attachments)
                 preparingTurns.remove(id)
                 await pushPhone(error: streams[id] == nil)
                 return
             }
-            let targets = phoneTargets(command, in: thread)
-            guard let engine = targets.first else {
-                await pushPhone(error: true)
-                return
-            }
-            preparingTurns.insert(id)
-            let item = PrototypeMessage(role: .user, authorName: L10n.t("composer.you"), content: text)
             let directory = RitaRuntimeCore.effectiveWorkingDirectory(projectRoot: project.rootPath, threadWorktreePath: thread.worktreePath)
             let sent: Bool
             if targets.count > 1 {
@@ -4094,7 +4125,7 @@ extension AppStore {
                                            workingDir: directory,
                                            replyToID: nil, threadID: id, core: core)
             } else {
-                sent = await sendSingle(item, threadID: id, replyToID: nil, basePrompt: text, draft: nil,
+                sent = await sendSingle(item, threadID: id, replyToID: nil, basePrompt: promptWithContext(item), draft: nil,
                                             selectedBot: nil, selectedEngine: engine, workingDir: directory,
                                             chosenModel: model(threadID: id, botID: "engine:" + engine.rawValue),
                                             needsGitContext: includeGitContext, core: core)
@@ -4117,7 +4148,9 @@ extension AppStore {
         }
         let lines = (messagesByThread[id] ?? []).suffix(32).compactMap { message -> MobileLine? in
             guard message.role != .system else { return nil }
-            let text = message.errorText != nil ? L10n.pick("回复未完成", "Incomplete reply") : message.content
+            let files = message.attachments.map { "📎 " + $0.displayName }
+            let text = message.errorText != nil ? L10n.pick("回复未完成", "Incomplete reply")
+                : ([message.content] + files).filter { !$0.isEmpty }.joined(separator: "\n")
             guard !text.isEmpty else { return nil }
             let preview = text.utf8.count > 6000 ? "…" + String(decoding: text.utf8.suffix(6000), as: UTF8.self) : text
             return MobileLine(id: message.id, author: message.authorName, text: preview, mine: message.role == .user, agent: message.engineID?.displayName)

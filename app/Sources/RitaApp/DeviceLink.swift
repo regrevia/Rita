@@ -23,6 +23,41 @@ struct PhoneProject: Codable, Equatable, Identifiable {
     let chats: [PhonePanel]
 }
 
+struct MobileUpload: Codable, Equatable, Identifiable, Sendable {
+    static let limit = 10 * 1024 * 1024
+    static let maxCount = 5
+    var id = UUID()
+    let name: String
+    let data: Data
+}
+
+// A transfer is bound to one authenticated request ticket. Only complete sends are dispatched.
+struct MobileTransfer {
+    static func encode(_ packet: MobilePacket) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return try encoder.encode(packet)
+    }
+
+    static let chunkSize = 256 * 1024
+    private var data = Data()
+    private var ticket = ""
+
+    mutating func append(_ frame: MobilePacket) throws -> MobilePacket? {
+        guard let part = frame.chunk, !part.isEmpty, part.count <= Self.chunkSize,
+              frame.offset == data.count, data.isEmpty || ticket == frame.ticket,
+              data.count + part.count <= MobileUpload.limit * 3 / 2 else { throw URLError(.badServerResponse) }
+        ticket = frame.ticket
+        data.append(part)
+        guard frame.final == true else { return nil }
+        defer { self = Self() }
+        let packet = try JSONDecoder().decode(MobilePacket.self, from: data)
+        guard packet.action == "send", packet.ticket == ticket, packet.threadID == frame.threadID,
+              packet.uploads?.isEmpty == false else { throw URLError(.badServerResponse) }
+        return packet
+    }
+}
+
 struct MobilePacket: Codable, Equatable {
     var action: String
     var revision: Int? = nil
@@ -43,6 +78,12 @@ struct MobilePacket: Codable, Equatable {
     var icons: [String: Data]?
     var tailUpdates: Bool?
     var baseRevision: Int?
+    var acceptsUploads: Bool?
+    var acknowledgedUpload: String?
+    var uploads: [MobileUpload]?
+    var chunk: Data?
+    var offset: Int?
+    var final: Bool?
 
     // Each update carries the current final line, including corrections and clipped previews.
     func compacted(after base: MobilePacket?) -> Self {
@@ -80,7 +121,7 @@ struct Pairing {
     var code: String { "rita-pair:2:" + data.base64EncodedString() }
     var room: String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
     func seal(_ packet: MobilePacket, from side: String) throws -> Data {
-        try ChaChaPoly.seal(JSONEncoder().encode(packet), using: SymmetricKey(data: data),
+        try ChaChaPoly.seal(MobileTransfer.encode(packet), using: SymmetricKey(data: data),
                             authenticating: Data(side.utf8)).combined
     }
     func open(_ bytes: Data, from side: String) throws -> MobilePacket {
@@ -140,6 +181,12 @@ final class DeviceLink {
     private var key: Pairing?
     private var socket: URLSessionWebSocketTask?
     private var reader: Task<Void, Never>?
+    private var transfer = MobileTransfer()
+    private var receivedUpload: String?
+    private var outgoing = Data()
+    private var sentBytes = 0
+    private(set) var uploadProgress: Double?
+    private var nextUpload = ContinuousClock.now
     private var ticket = ""
     private var challenge = ""
     private var revision = 0
@@ -287,6 +334,11 @@ final class DeviceLink {
         pendingKey = nil
         sentTicket = nil
         responding = false
+        transfer = MobileTransfer()
+        receivedUpload = nil
+        outgoing = Data()
+        sentBytes = 0
+        uploadProgress = nil
     }
 
     private func connect() {
@@ -344,19 +396,29 @@ final class DeviceLink {
                                 return
                             }
                             if side == "phone" {
-                                if packet.action == "hello" {
+                                if packet.action == "ack", let sentTicket, packet.ticket == sentTicket,
+                                   packet.offset == sentBytes, !outgoing.isEmpty {
+                                    self.sentTicket = sentTicket
+                                    try await sendPart(ticket: sentTicket, threadID: packet.threadID)
+                                } else if packet.action == "hello" {
                                     challenge = UUID().uuidString
                                     try await send(MobilePacket(action: "sync", ticket: packet.ticket, prompt: challenge, tailUpdates: true))
                                 } else if packet.action == "state", !challenge.isEmpty, packet.prompt == challenge, let next = packet.revision, next > revision {
                                     revision = next
                                     connected = true
                                     if let icons = packet.icons { agentIcons = icons }
-                                    state = try packet.expanded(after: state)
+                                    var update = try packet.expanded(after: state)
+                                    if !outgoing.isEmpty, packet.ticket != sentTicket, packet.acknowledgedUpload != sentTicket {
+                                        update.error = true
+                                    }
+                                    state = update
                                     if packet.ticket != sentTicket {
+                                        outgoing = Data()
+                                        uploadProgress = nil
                                         sentTicket = nil
                                         available = true
                                     }
-                                    problem = packet.error
+                                    problem = update.error
                                 }
                             } else if packet.action == "sync", packet.ticket == challenge, !connected, !challenge.isEmpty {
                                 supportsTail = packet.tailUpdates == true
@@ -364,10 +426,20 @@ final class DeviceLink {
                                 connected = true
                                 await handler?(packet)
                             } else if connected, !ticket.isEmpty, packet.ticket == ticket,
-                                      ["send", "stop", "refresh", "panel", "select", "create", "browse"].contains(packet.action) {
+                                      ["send", "stop", "refresh", "panel", "select", "create", "browse", "upload"].contains(packet.action) {
+                                var command = packet
+                                if packet.action == "upload" {
+                                    guard let complete = try transfer.append(packet) else {
+                                        try await send(MobilePacket(action: "ack", ticket: ticket, threadID: packet.threadID,
+                                                                    offset: (packet.offset ?? 0) + (packet.chunk?.count ?? 0)))
+                                        continue
+                                    }
+                                    receivedUpload = ticket
+                                    command = complete
+                                }
                                 ticket = ""
                                 responding = true
-                                await handler?(packet)
+                                await handler?(command)
                                 guard socket === ws else { return }
                                 responding = false
                             }
@@ -407,7 +479,13 @@ final class DeviceLink {
         guard connected, side == "mac" else { return }
         var packet = snapshot
         // Bind even older phones' stop requests to the stream they actually saw.
-        if ticket.isEmpty || streamID != publishedStream { ticket = UUID().uuidString }
+        if ticket.isEmpty || streamID != publishedStream || snapshot.threadID != lastSnapshot?.threadID {
+            ticket = UUID().uuidString
+            transfer = MobileTransfer()
+        }
+        packet.acceptsUploads = true
+        packet.acknowledgedUpload = receivedUpload
+        receivedUpload = nil
         publishedStream = streamID
         packet.ticket = ticket
         packet.prompt = challenge
@@ -421,12 +499,35 @@ final class DeviceLink {
         do { try await send(outbound) } catch { current?.cancel() }
     }
 
-    func request(_ action: String, engine: String = "", text: String = "") async {
+    private func sendPart(ticket: String, threadID: String?) async throws {
+        // Pace encrypted JSON below the relay's 8 MiB per ten seconds, including base64 overhead.
+        try await Task.sleep(until: nextUpload, clock: .continuous)
+        guard ticket == sentTicket, threadID == state?.threadID, sentBytes < outgoing.count else { return }
+        let start = sentBytes
+        sentBytes = min(start + MobileTransfer.chunkSize, outgoing.count)
+        nextUpload = .now + .milliseconds(490)
+        uploadProgress = Double(sentBytes) / Double(outgoing.count)
+        try await send(MobilePacket(action: "upload", ticket: ticket, threadID: threadID,
+                                    chunk: outgoing.subdata(in: start..<sentBytes), offset: start, final: sentBytes == outgoing.count))
+    }
+
+    func request(_ action: String, engine: String = "", text: String = "", uploads: [MobileUpload] = []) async {
         guard connected, available, let state else { return }
         available = false
         sentTicket = state.ticket
         let current = socket
-        do { try await send(MobilePacket(action: action, ticket: state.ticket, threadID: state.threadID, prompt: text, engine: engine)) }
+        do {
+            let request = MobilePacket(action: action, ticket: state.ticket, threadID: state.threadID, prompt: text,
+                                       engine: engine, uploads: uploads.isEmpty ? nil : uploads)
+            if uploads.isEmpty { try await send(request); return }
+            guard state.acceptsUploads == true else { throw URLError(.unsupportedURL) }
+            uploadProgress = 0
+            let encoded = try await Task.detached { try MobileTransfer.encode(request) }.value
+            guard sentTicket == state.ticket else { return }
+            outgoing = encoded
+            sentBytes = 0
+            try await sendPart(ticket: state.ticket, threadID: state.threadID)
+        }
         catch { current?.cancel(); problem = true }
     }
 }
