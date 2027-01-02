@@ -185,10 +185,8 @@ struct ConversationView: View {
                                 .id(message.id)
                                 if let relay = store.currentThreadRelay, relay.isDiscussion, !relay.isOpenFloor, relay.status == .done,
                                    relay.activeParticipant?.turns?.last?.messageID == message.id {
-                                    DiscussionActions(run: relay, conclusion: message.content) { id in
-                                        Task { await store.revealMessage(id, in: relay.threadID) }
-                                    }
-                                    .id(relay.id)
+                                    DiscussionActions(conclusion: message.content)
+                                        .id(relay.id)
                                 }
                             }
                         }
@@ -2148,63 +2146,41 @@ private struct MentionComposerRepresentable: NSViewRepresentable {
 
 
 private struct DiscussionActions: View {
-    let run: RelayRunRecord
     let conclusion: String
-    let reveal: (String) -> Void
     @State private var draft = ""
     @State private var editing = false
     @State private var saveError: String?
 
     var body: some View {
-        HStack(spacing: 12) {
-            Menu {
-                ForEach(run.participants) { member in
-                    ForEach(member.turns ?? [], id: \.round) { turn in
-                        if turn.round < run.currentRound {
-                            Button {
-                                if let id = turn.messageID { reveal(id) }
-                            } label: {
-                                Text("\(member.displayName)  \(turn.round)  \(turn.failure ?? String(turn.excerpt.prefix(24)))")
-                                    .monospacedDigit()
-                            }
-                            .disabled(turn.messageID == nil)
-                        }
+        RitaIconButton("square.and.pencil", help: L10n.pick("编辑并导出结论", "Edit and export summary")) {
+            draft = conclusion
+            saveError = nil
+            editing = true
+        }
+        .sheet(isPresented: $editing) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L10n.pick("主持人建议", "Moderator proposal")).font(.headline)
+                TextEditor(text: $draft).font(.body)
+                if let saveError { Text(saveError).foregroundStyle(RitaPalette.statusError) }
+                HStack {
+                    Button(L10n.pick("关闭", "Close")) { editing = false }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button(L10n.pick("复制", "Copy")) {
+                        ClipboardFeedback.copy(draft)
+                    }
+                    Button(L10n.pick("保存 Markdown", "Save Markdown")) {
+                        let panel = NSSavePanel()
+                        panel.nameFieldStringValue = "Rita.md"
+                        guard panel.runModal() == .OK, let url = panel.url else { return }
+                        do {
+                            try draft.write(to: url, atomically: true, encoding: .utf8)
+                            editing = false
+                        } catch { saveError = error.localizedDescription }
                     }
                 }
-            } label: {
-                Label(L10n.pick("发言依据", "Sources"), systemImage: "text.quote")
             }
-            .fixedSize()
-            RitaIconButton("square.and.pencil", help: L10n.pick("编辑并导出结论", "Edit and export summary")) {
-                draft = conclusion
-                saveError = nil
-                editing = true
-            }
-            .sheet(isPresented: $editing) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(L10n.pick("主持人建议", "Moderator proposal")).font(.headline)
-                    TextEditor(text: $draft).font(.body)
-                    if let saveError { Text(saveError).foregroundStyle(RitaPalette.statusError) }
-                    HStack {
-                        Button(L10n.pick("关闭", "Close")) { editing = false }.keyboardShortcut(.cancelAction)
-                        Spacer()
-                        Button(L10n.pick("复制", "Copy")) {
-                            ClipboardFeedback.copy(draft)
-                        }
-                        Button(L10n.pick("保存 Markdown", "Save Markdown")) {
-                            let panel = NSSavePanel()
-                            panel.nameFieldStringValue = "Rita.md"
-                            guard panel.runModal() == .OK, let url = panel.url else { return }
-                            do {
-                                try draft.write(to: url, atomically: true, encoding: .utf8)
-                                editing = false
-                            } catch { saveError = error.localizedDescription }
-                        }
-                    }
-                }
-                .padding(20)
-                .frame(width: 540, height: 380)
-            }
+            .padding(20)
+            .frame(width: 540, height: 380)
         }
     }
 }
