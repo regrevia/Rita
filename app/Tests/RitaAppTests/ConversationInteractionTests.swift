@@ -230,6 +230,15 @@ final class ConversationInteractionTests: XCTestCase {
         try await press(activity)
         _ = try await control(.staticText, label: "检查文件")
         _ = try await control(.staticText, label: "test.swift")
+        try await press(L10n.pick("查看过程 Claude Code", "Show activity Claude Code"))
+        let next = #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"b","input":{"command":"git diff"}}]}}"#
+        for case .activity(let signal) in CLIRunner.extractStreamEvents(engine: .claude, line: next, alreadyEmittedText: false) {
+            store.recordTool(signal, member: key, thread: thread.id)
+        }
+        _ = try await control(.staticText, label: "git diff")
+        _ = try await control(.staticText, label: "test.swift")
+        try await press(L10n.pick("收起 Claude Code", "Collapse Claude Code"))
+        _ = try await control(.staticText, label: "git diff")
         try await press(activity)
     }
 

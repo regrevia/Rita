@@ -1272,6 +1272,8 @@ struct AgentActivity: View {
     @State private var pinned = false
     @State private var hovering = false
     @State private var preview = false
+    @State private var detailedMember: String?
+    @State private var hoverOrder: [String] = []
     private var expanded: Bool { pinned || preview }
 
     var body: some View {
@@ -1321,32 +1323,26 @@ struct AgentActivity: View {
                 .help(pinned ? L10n.pick("取消固定", "Unpin activity") : L10n.pick("固定工作情况", "Pin activity"))
                 .accessibilityValue(active.map(\.name).joined(separator: ", "))
                 if expanded {
+                    let ordered = active + reporting + idle
+                    let visible = hoverOrder.isEmpty ? ordered : ordered.sorted {
+                        (hoverOrder.firstIndex(of: $0.id) ?? Int.max) < (hoverOrder.firstIndex(of: $1.id) ?? Int.max)
+                    }
                     let content = VStack(spacing: 4) {
-                        ForEach(active + reporting + idle) { bot in
-                            HStack(spacing: 9) {
-                                EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
-                                Text(bot.name).font(.system(size: 12 * scale)).lineLimit(1)
-                                Spacer()
-                                status(bot)
-                            }
-                            .frame(height: 28 * scale)
-                            if let items = plans[bot.id] {
-                                AgentChecklist(items: items, running: running.contains(bot.id))
-                            }
-                            if let rows = history[bot.id] {
-                                ToolTimeline(rows: rows, running: running.contains(bot.id))
-                            }
+                        ForEach(visible) { bot in
+                            member(bot, running: running.contains(bot.id), items: plans[bot.id] ?? [], rows: history[bot.id] ?? [])
                         }
+                    }
+                    .onChange(of: hovering, initial: true) { _, inside in
+                        hoverOrder = inside ? ordered.map(\.id) : []
                     }
                     if plans.isEmpty && history.isEmpty {
                         content
                         if group { RoomOffice(store: store, threadID: threadID) }
                     } else {
-                        if steps.count + history.values.reduce(0, { $0 + $1.count }) > 5 {
-                            ScrollView { content }.frame(height: 320 * scale)
-                        } else {
-                            content
-                        }
+                        ViewThatFits(in: .vertical) {
+                            content.fixedSize(horizontal: false, vertical: true)
+                            ScrollView { content }
+                        }.frame(maxHeight: 350 * scale).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -1355,11 +1351,48 @@ struct AgentActivity: View {
             .frame(width: expanded ? 316 * scale : nil)
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
+            .onChange(of: expanded) { _, open in
+                if !open { detailedMember = nil; hoverOrder = [] }
+            }
             .task(id: hovering) {
                 do { try await Task.sleep(for: .milliseconds(hovering ? 100 : 140)) } catch { return }
                 preview = hovering && !pinned
             }
             .ritaGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), elevated: true)
+        }
+    }
+
+    @ViewBuilder private func member(_ bot: RitaBotProfile, running: Bool, items: [AgentStep], rows: [ToolLine]) -> some View {
+        let detailed = detailedMember == bot.id
+        let current = items.first { $0.status == .inProgress } ?? items.first { $0.status == .pending }
+        let hasDetails = !items.isEmpty || rows.count > 1
+        let header = HStack(spacing: 8) {
+            EngineIconView(engine: bot.engineID, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+            Text(bot.name).font(.system(size: 12 * scale, weight: running ? .semibold : .regular)).lineLimit(1)
+            Spacer()
+            if !running && (!rows.isEmpty || !items.isEmpty) {
+                Label(L10n.pick("执行记录", "Activity"), systemImage: "clock.arrow.circlepath")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else { status(bot) }
+            if hasDetails {
+                Image(systemName: detailed ? "chevron.up" : "chevron.down").font(.caption2).foregroundStyle(.secondary)
+            }
+        }.frame(height: 28 * scale).contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 0) {
+            if hasDetails {
+                let hint = detailed ? L10n.pick("收起", "Collapse") : L10n.pick("查看过程", "Show activity")
+                Button { detailedMember = detailed ? nil : bot.id } label: { header }
+                    .buttonStyle(.plain).actionHint(hint + " " + bot.name)
+            } else { header }
+            if detailed && !items.isEmpty {
+                AgentChecklist(items: items, running: running)
+            } else if let current {
+                Text(verbatim: current.title).font(.caption).lineLimit(1).padding(.leading, 22)
+                    .help(current.title)
+            }
+            if !rows.isEmpty {
+                ToolTimeline(rows: rows, running: running, compact: !detailed)
+            }
         }
     }
 

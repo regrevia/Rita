@@ -50,6 +50,7 @@ struct ToolLine {
 struct ToolTimeline: View {
     let rows: [ToolLine]
     let running: Bool
+    var compact = false
     @State private var expanded = false
 
     // Keep outstanding work visible even when a faster parallel call finishes first.
@@ -69,14 +70,21 @@ struct ToolTimeline: View {
 
     var body: some View {
         let groups = Self.grouped(rows, running: running)
-        let visible = expanded ? groups : groups.enumerated().compactMap { index, item in
-            index < 3 || item.row.failed || (running && item.row.end == nil) ? item : nil
+        let visible = !compact && expanded ? groups : groups.enumerated().compactMap { index, item in
+            index < (compact ? 1 : 3) || (!compact && (item.row.failed || (running && item.row.end == nil))) ? item : nil
         }
         VStack(alignment: .leading, spacing: 0) {
             ForEach(visible, id: \.row.start.id) { item in
                 let row = item.row
                 let active = running && row.end == nil
                 HStack(spacing: 6) {
+                    if !compact {
+                        VStack(spacing: 0) {
+                            Rectangle().frame(width: 1).opacity(row.start.id == visible.first?.row.start.id ? 0 : 0.25)
+                            Circle().frame(width: 5, height: 5)
+                            Rectangle().frame(width: 1).opacity(row.start.id == visible.last?.row.start.id ? 0 : 0.25)
+                        }.foregroundStyle(row.failed ? RitaPalette.statusError : RitaPalette.slateIndigo)
+                    }
                     Image(systemName: row.symbol).frame(width: 15)
                         .foregroundStyle(row.failed ? RitaPalette.statusError : RitaPalette.slateIndigo)
                     if let purpose = row.purpose { Text(purpose).foregroundStyle(.secondary) }
@@ -87,7 +95,10 @@ struct ToolTimeline: View {
                     if let file = row.start.file { Text(verbatim: file).truncationMode(.middle) }
                     if item.count > 1 { Text("×\(item.count)").monospacedDigit().foregroundStyle(.secondary) }
                     Spacer(minLength: 0)
-                    if row.failed { Image(systemName: "exclamationmark.circle").foregroundStyle(RitaPalette.statusError) }
+                    if row.failed || (compact && rows.contains(where: \.failed)) {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(RitaPalette.statusError)
+                            .help(L10n.pick("有操作失败", "An action failed"))
+                    }
                     if active { ProgressView().controlSize(.mini) }
                     else if let duration = row.duration {
                         Text(duration).monospacedDigit().foregroundStyle(.secondary).fixedSize()
@@ -96,7 +107,7 @@ struct ToolTimeline: View {
                 .lineLimit(1).frame(height: 25)
                 .help([row.label, row.start.file, item.count > 1 ? L10n.pick("显示最近一次耗时", "Latest duration") : nil].compactMap { $0 }.joined(separator: " "))
             }
-            if expanded || visible.count < groups.count {
+            if !compact && (expanded || visible.count < groups.count) {
                 Button {
                     expanded.toggle()
                 } label: {
@@ -104,6 +115,6 @@ struct ToolTimeline: View {
                           systemImage: expanded ? "chevron.up" : "chevron.down")
                 }.buttonStyle(.plain).foregroundStyle(.secondary).frame(height: 24)
             }
-        }.font(.caption).padding(.leading, 22)
+        }.font(.caption).padding(.leading, compact ? 22 : 4)
     }
 }
