@@ -234,8 +234,15 @@ final class MarkdownParser {
             stableCount = 0
         }
         previous = input
-        let suffix = String(decoding: input.utf8.dropFirst(stableBytes), as: UTF8.self)
-        let lines = suffix.components(separatedBy: "\n")
+        // Keep byte ranges into the original reply. A streaming fence can span thousands of lines.
+        let lines = input.utf8.dropFirst(stableBytes).split(separator: 10, omittingEmptySubsequences: false)
+        func lineText(_ index: Int) -> String {
+            String(decoding: lines[index], as: UTF8.self)
+        }
+        func sourceText(_ range: Range<Int>) -> String {
+            guard let first = range.first, let last = range.last else { return "" }
+            return String(decoding: input.utf8[lines[first].startIndex..<lines[last].endIndex], as: UTF8.self)
+        }
         var blocks = Array(rendered.prefix(stableCount))
         var offset = stableBytes
         var idx = 0
@@ -252,7 +259,7 @@ final class MarkdownParser {
         }
 
         while idx < lines.count {
-            let line = lines[idx]
+            let line = lineText(idx)
             let lineStart = offset
             offset += line.utf8.count + 1
             // Until the line ends, it can still acquire a pipe and extend the table.
@@ -260,7 +267,9 @@ final class MarkdownParser {
             switch blocks.last {
             case .table?, .code(_, "markdown", _)?:
                 mutableTable = idx == lines.count - 1
-            default: mutableTable = false
+            default:
+                // A list item or heading can still become a header as the separator arrives.
+                mutableTable = idx == lines.count - 1 && idx > 0 && lines[idx - 1].contains(124)
             }
             if paragraphBuffer.isEmpty && !mutableTable {
                 stableBytes = lineStart
@@ -273,19 +282,19 @@ final class MarkdownParser {
                 let fence = trimmed.prefix { $0 == trimmed.first }
                 flushParagraph()
                 let lang = String(trimmed.dropFirst(fence.count)).trimmingCharacters(in: .whitespaces)
-                var codeLines: [String] = []
+                let marker: UInt8 = trimmed.hasPrefix("~") ? 126 : 96
                 idx += 1
+                let start = idx
                 while idx < lines.count {
-                    offset += lines[idx].utf8.count + 1
-                    let closing = lines[idx].trimmingCharacters(in: .whitespaces)
-                    if closing.hasPrefix(fence), closing.allSatisfy({ $0 == fence.first }) {
-                        idx += 1
-                        break
+                    offset += lines[idx].count + 1
+                    if lines[idx].contains(marker) {
+                        let closing = lineText(idx).trimmingCharacters(in: .whitespaces)
+                        if closing.hasPrefix(fence), closing.allSatisfy({ $0 == fence.first }) { break }
                     }
-                    codeLines.append(lines[idx])
                     idx += 1
                 }
-                blocks.append(.code(id: blockID, language: lang.isEmpty ? nil : lang, code: codeLines.joined(separator: "\n")))
+                blocks.append(.code(id: blockID, language: lang.isEmpty ? nil : lang, code: sourceText(start..<idx)))
+                if idx < lines.count { idx += 1 }
                 blockID += 1
                 continue
             }
@@ -309,26 +318,26 @@ final class MarkdownParser {
 
             // Markdown table (`| a | b |` followed by `| --- | --- |`)
             if trimmed.contains("|"), idx + 1 < lines.count {
-                let nextTrimmed = lines[idx + 1].trimmingCharacters(in: .whitespaces)
+                let nextTrimmed = lineText(idx + 1).trimmingCharacters(in: .whitespaces)
                 if nextTrimmed.contains("|") && nextTrimmed.contains("-") &&
                    nextTrimmed.allSatisfy({ "|-: ".contains($0) }) {
                     flushParagraph()
                     let start = idx
                     let headers = Self.splitTableRow(trimmed)
-                    offset += lines[idx + 1].utf8.count + 1
+                    offset += lines[idx + 1].count + 1
                     idx += 2
                     var tableRows: [[String]] = []
                     while idx < lines.count {
-                        let rowTrimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                        let rowTrimmed = lineText(idx).trimmingCharacters(in: .whitespaces)
                         guard rowTrimmed.contains("|"), !rowTrimmed.isEmpty else { break }
-                        offset += lines[idx].utf8.count + 1
+                        offset += lines[idx].count + 1
                         tableRows.append(Self.splitTableRow(rowTrimmed))
                         idx += 1
                     }
                     // A wide header and many sparse rows can multiply into millions of views.
                     if headers.count > 32 || tableRows.count + 1 > 512 / headers.count
                         || tableRows.contains(where: { $0.count > headers.count }) {
-                        blocks.append(.code(id: blockID, language: "markdown", code: lines[start..<idx].joined(separator: "\n")))
+                        blocks.append(.code(id: blockID, language: "markdown", code: sourceText(start..<idx)))
                     } else {
                         blocks.append(.table(id: blockID, headers: headers, rows: tableRows))
                     }
@@ -389,7 +398,6 @@ final class MarkdownParser {
     private static func splitTableRow(_ line: String) -> [String] {
         var trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("|") { trimmed.removeFirst() }
-        if trimmed.hasSuffix("|") { trimmed.removeLast() }
         var cells: [String] = []
         var cell = ""
         var code = false
@@ -404,7 +412,8 @@ final class MarkdownParser {
             }
             cell.append(ch)
         }
-        return cells + [cell.trimmingCharacters(in: .whitespaces)]
+        if !cell.isEmpty || cells.isEmpty { cells.append(cell.trimmingCharacters(in: .whitespaces)) }
+        return cells
     }
 }
 

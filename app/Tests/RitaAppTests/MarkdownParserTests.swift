@@ -59,6 +59,24 @@ final class MarkdownParserTests: XCTestCase {
         XCTAssertEqual(parser.blocks(for: appended), MarkdownParser().blocks(for: appended))
     }
 
+    func testStreamingListLikeTableHeaderAndFinalEscapedPipe() {
+        let parser = MarkdownParser()
+        var source = ""
+        for character in "1. 名称 | 内容\n--- | ---\nx | y\\|" {
+            source.append(character)
+            XCTAssertEqual(parser.blocks(for: source), MarkdownParser().blocks(for: source))
+        }
+        XCTAssertEqual(parser.blocks(for: source), [.table(id: 0, headers: ["1. 名称", "内容"], rows: [["x", "y|"]])])
+    }
+
+    func testFencePreservesBlankLinesAndIndentedClosingMarker() {
+        let parser = MarkdownParser()
+        let source = "~~~swift\n\n示例 ~~~\n\n"
+        XCTAssertEqual(parser.blocks(for: source), [.code(id: 0, language: "swift", code: "\n示例 ~~~\n\n")])
+        XCTAssertEqual(parser.blocks(for: source + "  ~~~~  \n结束"),
+                       [.code(id: 0, language: "swift", code: "\n示例 ~~~\n"), .paragraph(id: 1, text: "结束")])
+    }
+
     func testTablePreservesPipes() {
         let blocks = MarkdownParser().blocks(for: "| Key | Value |\n| --- | --- |\n| a\\|b | `x|y` |")
         XCTAssertEqual(blocks, [.table(id: 0, headers: ["Key", "Value"], rows: [["a|b", "`x|y`"]])])
