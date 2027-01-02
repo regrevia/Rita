@@ -2432,6 +2432,37 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertTrue(CLIRetry.staleSession("session not found"))
     }
 
+    func testCLIExitDoesNotWaitForInheritedPipes() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent(".git"), withIntermediateDirectories: false)
+        let file = dir.appendingPathComponent("claude")
+        try #"""
+        #!/bin/sh
+        (sleep 3; touch descendant-finished) &
+        head -c 262144 /dev/zero | tr '\000' x >&2
+        printf '{"type":"result","result":"'
+        head -c 262144 /dev/zero | tr '\000' x
+        printf '完成"}'
+        """#.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        let runner = CLIRunner(prober: EngineProber(environment: ["RITA_CLI_CLAUDE_PATH": file.path]))
+        var text = ""
+        for try await event in runner.streamEvents(engine: .claude, prompt: "test", workingDirectory: dir.path,
+                                                   workspaceLease: try WorkspaceLease.requireIdle(dir.path)) {
+            if case .text(let chunk) = event { text += chunk }
+        }
+        XCTAssertTrue(text == String(repeating: "x", count: 262144) + "完成")
+        let marker = dir.appendingPathComponent("descendant-finished").path
+        let deadline = ContinuousClock.now + .seconds(2)
+        let lease = try await WorkspaceLease.acquire(
+            directory: dir.path, engine: .claude, resumeSessionID: nil,
+            checkWaiting: { if ContinuousClock.now >= deadline { throw POSIXError(.EBUSY) } }
+        )
+        XCTAssertNotNil(lease)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+    }
+
     func testConcurrentCLIStreamsPreserveSplitUTF8() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -308,6 +308,10 @@ public struct CLIRunner: Sendable {
                 var pending = Data()
                 var scanOffset = 0
                 var stderrBuffer = Data()
+                func appendDiagnostic(_ data: Data) {
+                    stderrBuffer.append(data.suffix(65536))
+                    if stderrBuffer.count > 65536 { stderrBuffer.removeFirst(stderrBuffer.count - 65536) }
+                }
                 var structuredErrors: [String] = []
                 var phase: AgentPhase?
                 var workBuddy = WorkBuddyReply()
@@ -448,8 +452,7 @@ public struct CLIRunner: Sendable {
                     let data = handle.availableData
                     guard !data.isEmpty else { return true }
                     state.lock.withLock {
-                        state.stderrBuffer.append(data)
-                        if state.stderrBuffer.count > 65536 { state.stderrBuffer.removeFirst(state.stderrBuffer.count - 65536) }
+                        state.appendDiagnostic(data)
                     }
                     return false
                 }
@@ -463,12 +466,22 @@ public struct CLIRunner: Sendable {
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
 
                 state.pipeLock.withLock { state.drained = true }
-                let remOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                let remErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                // A descendant may still own the write ends. Collect the CLI's buffered
+                // tail without waiting for EOF or following an unrelated writer forever.
+                func tail(_ pipe: Pipe) -> Data {
+                    let handle = pipe.fileHandleForReading
+                    // Darwin reports the unread pipe bytes in st_size. All other
+                    // readers have stopped under pipeLock, so this count cannot shrink.
+                    var info = stat()
+                    guard fstat(handle.fileDescriptor, &info) == 0, info.st_size > 0 else { return Data() }
+                    return handle.readData(ofLength: Int(info.st_size))
+                }
+                let remOut = tail(stdoutPipe)
+                let remErr = tail(stderrPipe)
 
                 state.lock.lock()
                 if !state.finished { consume(remOut, true) }
-                state.stderrBuffer.append(remErr)
+                state.appendDiagnostic(remErr)
                 let finalErr = String(decoding: state.stderrBuffer, as: UTF8.self)
                 if engine == .workbuddy, !state.finished {
                     let tail = state.workBuddy.consume("", final: true)
