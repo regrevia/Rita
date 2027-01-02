@@ -622,6 +622,7 @@ public struct CLIRunner: Sendable {
         case .codex:
             if let sid = resumeSessionID, !sid.isEmpty {
                 var args = ["exec", "resume", "--skip-git-repo-check", "--json"]
+                if permissionMode == .full { args.append("--dangerously-bypass-approvals-and-sandbox") }
                 if let m = effectiveModel { args.append(contentsOf: ["-m", m]) }
                 args.append(contentsOf: [sid, prompt])
                 return args
@@ -638,7 +639,7 @@ public struct CLIRunner: Sendable {
             case .acceptEdits:
                 args.append(contentsOf: ["--sandbox", "workspace-write"])
             case .full:
-                args.append("--full-auto")
+                args.append("--dangerously-bypass-approvals-and-sandbox")
             }
             if let m = effectiveModel { args.append(contentsOf: ["-m", m]) }
             if let dir = workingDirectory, !dir.isEmpty {
@@ -673,6 +674,7 @@ public struct CLIRunner: Sendable {
 
         case .antigravity:
             var args = ["-p", prompt, "--no-server"]
+            if permissionMode == .full { args.append("--dangerously-skip-permissions") }
             if discussion { args += ["--mode", "plan", "--disable-slash-commands"] }
             if projectDiscussion {
                 let commands = Self.publicReads(prompt)
@@ -695,6 +697,7 @@ public struct CLIRunner: Sendable {
 
         case .dsh:
             if discussion { return ["headless", "--permission-mode", "read-only", "--approval-policy", "ask", "--", prompt] }
+            if permissionMode == .full { return ["headless", "--permission-mode", "danger-full-access", "--approval-policy", "never", "--", prompt] }
             return ["headless", "--", prompt]
 
         case .workbuddy:

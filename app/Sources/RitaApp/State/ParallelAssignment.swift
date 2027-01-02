@@ -6,6 +6,7 @@ import RitaRuntime
 struct ParallelAssignment {
     let owner: EngineID?
     let explicit: Bool
+    let readOnly: Bool
     let edits: Bool
     let gitAction: Bool
 
@@ -13,7 +14,7 @@ struct ParallelAssignment {
         func matches(_ pattern: String) -> Bool {
             text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
         }
-        let readOnly = matches("只读|仅分析|不改文件|不修改|不要改|不调用工具|read.only")
+        readOnly = BotPermissionMode.requiresReadOnly(text)
         edits = !readOnly && !matches("建议|风险|只看|如何|怎么|审阅方案|审查方案") && matches(#"修复|修改|实现|开发|写代码|重构|优化|编写|补测|新增|改代码|\b(fix|implement|refactor|edit)\b"#)
         gitAction = !readOnly && !matches("不要|不用|禁止|不得|不许|无需|暂不|如何|怎么|方案|建议|风险|流程") &&
             matches(#"发版|部署|发布版本|合并|推送|提交代码|git\s+(commit|push|merge|tag)|\b(deploy|release)\b"#)

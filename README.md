@@ -30,6 +30,8 @@
 
 基于单进程 **Swift 6 运行时 + SQLite WAL**，Rita 把 **Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness**、**WorkBuddy** 与自定义 API Agent 收拢进一个原生 **macOS 15+ SwiftUI 工作台**（macOS 26/27 自动启用 Liquid Glass），同时提供统一 CLI 管线（`rita run`）与零依赖本地 Web 端（`rita web`）。
 
+> **工具权限**　桌面普通对话和 CLI 对话默认使用引擎的最高权限，可能无确认执行命令、联网及修改项目外文件。只在可信工作区使用。明确只读时请指定「只读」或使用 CLI 只读选项。独立 Git 工作树不提供系统隔离。
+
 ### 核心体验
 
 1. **一句话跨 Agent 协作与圆桌讨论（零流程图、零 YAML）**
@@ -85,6 +87,8 @@ rita web --port 4789                      # 启动零依赖本地 Web 端
 <a id="english"></a>
 
 ## English
+
+> **Tool access**　Regular desktop and CLI chats default to full engine access. Commands, network requests and writes outside the project may run without confirmation. Use trusted workspaces only. Git worktrees do not sandbox processes.
 
 **Coordinate agents across providers and verify their work with plugins.**
 

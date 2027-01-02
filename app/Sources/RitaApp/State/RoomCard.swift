@@ -35,8 +35,9 @@ struct RoomCard: Codable, Equatable {
 
 extension AppStore {
     var roomBots: [RitaBotProfile] {
-        guard let id = selectedThreadID, roomCards[id] != nil else { return bots }
-        return bots.map { bot in
+        guard let thread = selectedThread, !isDirectBotThread(thread) else { return bots }
+        let id = thread.id
+        return bots.filter { $0.apiBotID == nil || threadParticipants[id]?.contains($0.id) == true }.map { bot in
             var result = bot
             if let engine = bot.engineID { result.name = roomName(engine, in: id) }
             return result

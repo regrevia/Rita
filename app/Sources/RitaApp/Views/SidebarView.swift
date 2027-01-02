@@ -10,6 +10,7 @@ import RitaProtocol
 /// - Online Agent icons open the usage popover
 struct SidebarView: View {
     @Bindable var store: AppStore
+    @State private var editingAPI: APIBotRecord?
     @State private var showingSettings = false
     @State private var showingPhone = false
     @State private var renamingBot: RitaBotProfile?
@@ -266,6 +267,7 @@ struct SidebarView: View {
                 RitaIconButton("gearshape", help: L10n.pick("设置与内置插件", "Settings & Built-in Plugins")) {
                     showingSettings = true
                 }
+                .sheet(item: $editingAPI) { APIBotSettingsView(store: store, editing: $0) }
                 .sheet(isPresented: $showingSettings) { RitaSettingsView(store: store) }
                 .accessibilityLabel(L10n.pick("设置", "Settings"))
             }
@@ -512,6 +514,9 @@ struct SidebarView: View {
             hoveredBotID = hovering ? bot.id : (hoveredBotID == bot.id ? nil : hoveredBotID)
         }
         .contextMenu {
+            if let api = store.apiBots.first(where: { $0.id == bot.apiBotID }) {
+                Button(L10n.pick("编辑 Agent", "Edit Agent")) { editingAPI = api }
+            }
             Button(L10n.pick("新建独立对话", "New Standalone Chat")) {
                 Task { await store.createDirectThread(for: bot) }
             }

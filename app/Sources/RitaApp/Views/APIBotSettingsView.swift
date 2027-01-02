@@ -15,6 +15,7 @@ struct MemorySwitches: View {
 struct RitaSettingsView: View {
     let store: AppStore
     @Environment(\.dismiss) private var dismiss
+    @State private var editingAPI: APIBotRecord?
     @State private var showingPhone = false
     @State private var projectMemory = false
     @State private var globalMemory = false
@@ -109,9 +110,9 @@ struct RitaSettingsView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text(bot.apiProtocol == .responses ? "Responses" : "Chat")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                Button { editingAPI = bot } label: { Image(systemName: "pencil") }
+                                    .help(L10n.pick("编辑 Agent", "Edit Agent"))
+                                    .accessibilityLabel("编辑 Agent " + bot.name)
                             }
                         }
                     }
@@ -150,6 +151,7 @@ struct RitaSettingsView: View {
             pluginMarketEnabled = savedMarket
             customOpeners = RitaFileActionHelper.customOpeners()
         }
+        .sheet(item: $editingAPI) { APIBotSettingsView(store: store, editing: $0) }
         .task { if store.memoryProviders.isEmpty { await store.loadPlugins() } }
     }
 }
@@ -170,54 +172,42 @@ struct APIBotSettingsView: View {
     @State private var isProbingModels = false
     @State private var savingAgent = false
     @State private var validationError: String?
-    private let presetSymbols = [
-        "sparkles", "cpu", "bolt.fill", "flame.fill",
-        "brain", "globe", "terminal", "wand.and.stars"
-    ]
+    var editing: APIBotRecord? = nil
+    @State private var cropSource: NSImage?
+    @State private var avatarImage: NSImage?
 
     var body: some View {
         VStack(spacing: 0) {
             Form {
                 Section(L10n.pick("自定义 Agent（API）", "Custom Agent (API)")) {
-                    TextField(L10n.pick("名称", "Name"), text: $name, prompt: Text("DeepSeek Reasoner"))
-
-                    HStack(spacing: 10) {
-                        Text(L10n.pick("头像", "Avatar"))
-                        Spacer()
-                        HStack(spacing: 6) {
-                            ForEach(presetSymbols, id: \.self) { symbol in
-                                Button {
-                                    selectedAvatar = symbol
-                                } label: {
-                                    Image(systemName: symbol)
-                                        .font(.caption)
-                                        .frame(width: 24, height: 24)
-                                        .background(
-                                            selectedAvatar == symbol
-                                            ? Color.accentColor.opacity(0.18)
-                                            : Color.primary.opacity(0.05),
-                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        )
+                    if let editing {
+                        LabeledContent(L10n.pick("名称", "Name"), value: editing.name)
+                    } else {
+                        TextField(L10n.pick("名称", "Name"), text: $name, prompt: Text("DeepSeek Reasoner"))
+                    }
+                    LabeledContent(L10n.pick("头像", "Avatar")) {
+                        Button { pickLocalAvatarImage() } label: {
+                            HStack {
+                                if let avatarImage {
+                                    Image(nsImage: avatarImage).resizable().frame(width: 36, height: 36).clipShape(Circle())
+                                } else {
+                                    EngineIconView(engine: nil, customAvatar: selectedAvatar, size: RitaTokens.Icon.lg)
                                 }
-                                .buttonStyle(.plain)
+                                Text(L10n.pick("上传图片…", "Upload Image…"))
                             }
-
-                            Button(L10n.pick("图片…", "Image…")) {
-                                pickLocalAvatarImage()
-                            }
-                            .controlSize(.small)
+                        }.buttonStyle(.plain)
+                    }
+                    if editing == nil {
+                        TextField("Base URL", text: $baseURL, prompt: Text("https://api.example.com/v1"))
+                            .onChange(of: baseURL) { discoveredModels = [] }
+                        Picker(L10n.pick("协议", "Protocol"), selection: $apiProtocol) {
+                            Text("Chat Completions").tag(APIBotProtocol.chatCompletions)
+                            Text("Responses").tag(APIBotProtocol.responses)
                         }
+                        SecureField("API Key", text: $apiKey, prompt: Text(L10n.pick("仅用于此 Agent", "For this agent only")))
+                            .disabled(isProbingModels)
+                            .onChange(of: apiKey) { discoveredModels = [] }
                     }
-
-                    TextField("Base URL", text: $baseURL, prompt: Text("https://api.example.com/v1"))
-                        .onChange(of: baseURL) { discoveredModels = [] }
-                    Picker(L10n.pick("协议", "Protocol"), selection: $apiProtocol) {
-                        Text("Chat Completions").tag(APIBotProtocol.chatCompletions)
-                        Text("Responses").tag(APIBotProtocol.responses)
-                    }
-                    SecureField("API Key", text: $apiKey, prompt: Text(L10n.pick("仅用于此 Agent", "For this agent only")))
-                        .disabled(isProbingModels)
-                        .onChange(of: apiKey) { discoveredModels = [] }
 
                     HStack {
                         TextField(L10n.pick("默认模型", "Default Model"), text: $defaultModel, prompt: Text(L10n.pick("输入或探测模型", "Enter or probe model")))
@@ -253,7 +243,7 @@ struct APIBotSettingsView: View {
                 Button(L10n.pick("取消", "Cancel")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .disabled(savingAgent)
-                Button(L10n.pick("添加 Agent", "Add Agent")) {
+                Button(editing == nil ? L10n.pick("添加 Agent", "Add Agent") : L10n.pick("保存", "Save")) {
                     Task { await saveBot() }
                 }
                 .disabled(isProbingModels || savingAgent)
@@ -262,6 +252,16 @@ struct APIBotSettingsView: View {
         }
         .frame(width: 520, height: 440)
         .interactiveDismissDisabled(savingAgent)
+        .onAppear {
+            guard let editing else { return }
+            name = editing.name
+            baseURL = editing.baseURL
+            defaultModel = editing.defaultModel ?? ""
+            selectedAvatar = store.agentAvatars["api:" + editing.id] ?? "sparkles"
+        }
+        .sheet(isPresented: Binding(get: { cropSource != nil }, set: { if !$0 { cropSource = nil } })) {
+            if let cropSource { AvatarCrop(image: cropSource) { avatarImage = $0 } }
+        }
     }
 
     private func pickLocalAvatarImage() {
@@ -270,7 +270,11 @@ struct APIBotSettingsView: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let srcURL = panel.url {
-            selectedAvatar = srcURL.path
+            guard let image = NSImage(contentsOf: srcURL), image.isValid, image.size.width > 0, image.size.height > 0 else {
+                validationError = L10n.pick("无法读取图片", "Cannot read image")
+                return
+            }
+            cropSource = image
         }
     }
 
@@ -284,10 +288,12 @@ struct APIBotSettingsView: View {
         isProbingModels = true
         defer { isProbingModels = false }
         do {
-            let models = try await store.probeModels(
-                baseURL: trimmedURL,
-                apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
+            let models: [String]
+            if let editing, let core = store.runtimeCore {
+                models = try await core.probeAPIBotModels(id: editing.id)
+            } else {
+                models = try await store.probeModels(baseURL: trimmedURL, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
             guard trimmedURL == baseURL.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             discoveredModels = models
             if defaultModel.isEmpty, let first = models.first {
@@ -316,30 +322,36 @@ struct APIBotSettingsView: View {
         guard !savingAgent else { return }
         savingAgent = true
         defer { savingAgent = false }
+        let model = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            validationError = L10n.pick("请选择模型", "Choose a model")
+            return
+        }
         var copiedAvatar: URL?
-        if selectedAvatar.hasPrefix("/") {
-            let source = URL(fileURLWithPath: selectedAvatar)
+        if let avatarImage {
             do {
                 let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                     .appendingPathComponent("Rita/avatars", isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let destination = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(source.pathExtension)
-                try FileManager.default.copyItem(at: source, to: destination)
+                let destination = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
+                guard let data = avatarImage.tiffRepresentation, let png = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try png.write(to: destination, options: .atomic)
                 copiedAvatar = destination
             } catch {
                 validationError = L10n.pick("无法保存头像", "Could not save avatar")
                 return
             }
         }
-        let ok = await store.createAPIBot(
-            name: trimmedName,
-            baseURL: trimmedURL,
-            apiProtocol: apiProtocol,
-            defaultModel: defaultModel.trimmingCharacters(in: .whitespacesAndNewlines),
-            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            discoveredModels: discoveredModels,
-            avatar: copiedAvatar?.path ?? selectedAvatar
-        )
+        let ok: Bool
+        if let editing {
+            ok = await store.updateAPIBot(editing.id, model: model, avatar: copiedAvatar?.path)
+        } else {
+            ok = await store.createAPIBot(name: trimmedName, baseURL: trimmedURL, apiProtocol: apiProtocol,
+                defaultModel: model, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                discoveredModels: discoveredModels, avatar: copiedAvatar?.path ?? selectedAvatar)
+        }
         if ok {
             apiKey = ""
             dismiss()
@@ -347,5 +359,51 @@ struct APIBotSettingsView: View {
             if let copiedAvatar { try? FileManager.default.removeItem(at: copiedAvatar) }
             validationError = store.lastErrorMessage ?? L10n.pick("保存失败", "Failed to save")
         }
+    }
+}
+
+private struct AvatarCrop: View {
+    let image: NSImage
+    let accept: (NSImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var zoom = 1.0
+    @State private var offset = CGSize.zero
+    @GestureState private var drag = CGSize.zero
+
+    var body: some View {
+        let side: CGFloat = 256
+        let scale = side / min(image.size.width, image.size.height) * zoom
+        let w = image.size.width * scale
+        let h = image.size.height * scale
+        let dx = (w - side) / 2
+        let dy = (h - side) / 2
+        let x = min(dx, max(-dx, offset.width + drag.width))
+        let y = min(dy, max(-dy, offset.height + drag.height))
+        VStack(spacing: 16) {
+            Text(L10n.pick("裁剪头像", "Crop avatar")).font(.headline)
+            Image(nsImage: image).resizable().frame(width: w, height: h)
+                .offset(x: x, y: y).frame(width: side, height: side).clipShape(Circle())
+                .contentShape(Circle())
+                .gesture(DragGesture().updating($drag) { value, state, _ in state = value.translation }
+                    .onEnded { value in
+                        offset = CGSize(width: min(dx, max(-dx, offset.width + value.translation.width)),
+                                        height: min(dy, max(-dy, offset.height + value.translation.height)))
+                    })
+            Slider(value: $zoom, in: 1...5).accessibilityLabel(L10n.pick("缩放", "Zoom"))
+                .onChange(of: zoom) { _, _ in offset = CGSize(width: x, height: y) }
+            HStack {
+                Spacer()
+                Button(L10n.pick("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(L10n.pick("完成", "Done")) {
+                    let rect = NSRect(x: (dx - x) / scale, y: (dy + y) / scale, width: side / scale, height: side / scale)
+                    let cropped = NSImage(size: NSSize(width: side, height: side))
+                    cropped.lockFocus()
+                    image.draw(in: NSRect(origin: .zero, size: cropped.size), from: rect, operation: .copy, fraction: 1)
+                    cropped.unlockFocus()
+                    accept(cropped)
+                    dismiss()
+                }.keyboardShortcut(.defaultAction)
+            }
+        }.frame(width: side).padding(22)
     }
 }

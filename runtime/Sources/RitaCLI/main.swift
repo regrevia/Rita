@@ -192,6 +192,7 @@ struct RitaCLIMain {
             Darwin.exit(1)
         }
 
+        readOnly = readOnly || BotPermissionMode.requiresReadOnly(prompt)
         let draft = try ChatPlugin(prompt)
         if readOnly && draft != nil { throw PipelineError.validation("只读讨论不能创建插件") }
         workdir = URL(fileURLWithPath: (workdir as NSString).expandingTildeInPath).standardizedFileURL.path

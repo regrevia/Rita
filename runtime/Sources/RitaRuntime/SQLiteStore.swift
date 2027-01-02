@@ -1549,6 +1549,24 @@ public actor SQLiteStore {
         return bot
     }
 
+    public func updateAPIBotModel(id: String, model: String) throws {
+        guard let db else { throw SQLiteStoreError.openFailed("closed") }
+        guard !model.isEmpty, model.count <= 200, !model.contains(where: \.isNewline),
+              !EngineProber.isPlaceholderModel(model) else { throw APIBotRunnerError.missingModel }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql = "UPDATE api_bots SET default_model = ?, updated_at = ? WHERE id = ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteStoreError.prepareFailed(lastError(db))
+        }
+        bindText(stmt, 1, model)
+        bindText(stmt, 2, formatDate(Date()))
+        bindText(stmt, 3, id)
+        guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else {
+            throw SQLiteStoreError.stepFailed("Agent unavailable")
+        }
+    }
+
     public func listAPIBots() throws -> [APIBotRecord] {
         guard let db else { throw SQLiteStoreError.openFailed("closed") }
         let sql = """

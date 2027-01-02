@@ -245,6 +245,7 @@ struct ConversationView: View {
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
+            .id(store.selectedThreadID)
             .overlay { DropDimmer(feedback: dropFeedback) }
 
             VStack(spacing: 10) {
@@ -337,7 +338,9 @@ struct ConversationView: View {
     private func roomMembersButton(threadID: String) -> some View {
         let members = store.roomMembers(for: threadID)
         let title = L10n.pick("群聊成员", "Group Members")
-        let names = members.map { store.roomName($0, in: threadID) }.joined(separator: L10n.pick("、", ", "))
+        let custom = store.roomAPIBots(in: threadID)
+        let available = store.bots.filter { $0.apiBotID != nil }
+        let names = (members.map { store.roomName($0, in: threadID) } + custom.map(\.name)).joined(separator: L10n.pick("、", ", "))
         return Button {
             editingMember = nil
             showInvitePopover.toggle()
@@ -346,6 +349,9 @@ struct ConversationView: View {
                 ForEach(members) { engine in
                     EngineIconView(engine: engine, size: RitaTokens.Icon.md)
                         .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 5 * scale))
+                }
+                ForEach(custom) { bot in
+                    EngineIconView(engine: nil, customAvatar: bot.avatar, size: RitaTokens.Icon.md)
                 }
             }
             .fixedSize()
@@ -371,10 +377,21 @@ struct ConversationView: View {
                         RitaMenuSectionHeader(title)
                         Spacer()
                         RitaIconButton("person.2.badge.plus", help: L10n.pick("全部加入", "Add All")) {
-                            editMembers { await store.ensureRoomMembers(EngineID.allCases, in: threadID) }
+                            editMembers { await store.ensureRoomMembers(EngineID.allCases, in: threadID, apiIDs: available.map(\.id)) }
                         }
                         .padding(.trailing, 8)
-                        .disabled(members.count == EngineID.allCases.count)
+                        .disabled(members.count == EngineID.allCases.count && custom.count == available.count)
+                    }
+                    ForEach(available) { bot in
+                        let joined = custom.contains { $0.id == bot.id }
+                        RitaMenuRow(title: bot.name, isSelected: joined) {
+                            editMembers { await store.toggleRoomAPI(bot, in: threadID) }
+                        } leading: {
+                            EngineIconView(engine: nil, customAvatar: bot.avatar, size: RitaTokens.Icon.sm)
+                        } trailing: {
+                            if joined { ActivityLabel(running: store.activeOfficeMembers(in: threadID).contains(bot.id)) }
+                        }
+                        .accessibilityLabel(joined ? "移除 \(bot.name)" : "加入 \(bot.name)")
                     }
                     ForEach(members + EngineID.allCases.filter { !members.contains($0) }) { engine in
                         let inRoom = members.contains(engine)
@@ -879,7 +896,7 @@ struct ConversationView: View {
                     .ritaGlassCapsule(interactive: true)
                     .accessibilityLabel(L10n.t("composer.mention_help"))
                     .help(L10n.t("composer.mention_help"))
-                    if let thread = store.selectedThread {
+                    if let thread = store.selectedThread, groupThreadID != nil || thread.apiBotID == nil {
                         let target = store.composerText.contains("@")
                             ? store.resolveMentionTarget(from: store.composerText).bot ?? store.activeBot
                             : store.activeBot
@@ -1074,7 +1091,7 @@ private struct ThreadModelPicker: View {
     @State private var failed = false
 
     private var targets: [RitaBotProfile] {
-        isGroup ? store.roomBots : [initial].compactMap { $0 }
+        isGroup ? store.roomBots.filter { $0.engineID != nil } : [initial].compactMap { $0 }
     }
 
     private var selectedBot: RitaBotProfile? {
@@ -1282,7 +1299,7 @@ struct AgentActivity: View {
         let plans = store.turnPlans[threadID] ?? [:]
         if expanded || !running.isEmpty || !plans.isEmpty || !history.isEmpty {
             let room = group ? store.roomMembers(for: threadID) : []
-            let members = store.roomBots.filter { running.contains($0.id) || plans[$0.id] != nil || history[$0.id] != nil || $0.engineID.map(room.contains) == true }
+            let members = store.roomBots.filter { running.contains($0.id) || plans[$0.id] != nil || history[$0.id] != nil || $0.engineID.map(room.contains) == true || (group && $0.apiBotID != nil) }
             let active = members.filter { running.contains($0.id) }
             let reporting = members.filter { !running.contains($0.id) && (plans[$0.id] != nil || history[$0.id] != nil) }
             let idle = members.filter { !running.contains($0.id) && plans[$0.id] == nil && history[$0.id] == nil }

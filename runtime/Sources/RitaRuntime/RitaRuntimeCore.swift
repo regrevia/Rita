@@ -371,6 +371,13 @@ public actor RitaRuntimeCore {
         return try await store.createAPIBot(bot)
     }
 
+    public func probeAPIBotModels(id: String) async throws -> [String] {
+        guard let bot = try await store.listAPIBots().first(where: { $0.id == id }) else {
+            throw APIBotRunnerError.missingModel
+        }
+        return try await apiBotRunner.probeModels(baseURL: bot.baseURL, apiKey: secretStore.getSecret(account: bot.keychainAccount))
+    }
+
     public func probeAPIBotModels(baseURL: String, apiKey: String?) async throws -> [String] {
         try await apiBotRunner.probeModels(baseURL: baseURL, apiKey: apiKey)
     }
@@ -613,7 +620,7 @@ public actor RitaRuntimeCore {
         let resume = binding?.participantKey == key ? binding?.matching(model: model, directory: directory) : nil
         return await streamEngineEvents(engine: engine, prompt: Self.chatPrompt(prompt, history: history, binding: resume),
             workingDirectory: directory, resumeSessionID: resume?.externalSessionID, model: model,
-            workspaceLease: workspaceLease,
+            permissionMode: .full, workspaceLease: workspaceLease,
             freshPrompt: resume == nil ? nil : Self.chatPrompt(prompt, history: history, binding: nil),
             onStale: {
                 if let resume { try await self.store.removeSessionBinding(threadID: threadID, participantKey: key, expected: resume) }
@@ -774,25 +781,14 @@ public actor RitaRuntimeCore {
     public func streamAPIBot(
         bot: APIBotRecord,
         turns: [ChatTurn],
-        modelOverride: String? = nil
+        modelOverride _: String? = nil
     ) async throws -> AsyncThrowingStream<String, Error> {
-        let apiKey = try await secretStore.getSecret(account: bot.keychainAccount)
-        let effectiveBot: APIBotRecord
-        if let override = modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
-            effectiveBot = APIBotRecord(
-                id: bot.id,
-                name: bot.name,
-                baseURL: bot.baseURL,
-                apiProtocol: bot.apiProtocol,
-                defaultModel: override,
-                keychainAccount: bot.keychainAccount,
-                createdAt: bot.createdAt,
-                updatedAt: bot.updatedAt
-            )
-        } else {
-            effectiveBot = bot
+        // API agents own their model. Ignore stale conversation overrides from older clients.
+        guard let saved = try await store.listAPIBots().first(where: { $0.id == bot.id }) else {
+            throw APIBotRunnerError.missingModel
         }
-        return apiBotRunner.stream(bot: effectiveBot, apiKey: apiKey, turns: turns)
+        let apiKey = try await secretStore.getSecret(account: saved.keychainAccount)
+        return apiBotRunner.stream(bot: saved, apiKey: apiKey, turns: turns)
     }
 
     // MARK: - Typed UI Slot Registry

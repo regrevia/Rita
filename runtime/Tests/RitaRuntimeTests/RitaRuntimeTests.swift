@@ -2117,7 +2117,15 @@ final class RitaRuntimeTests: XCTestCase {
         let codexAsk = CLIRunner.buildArguments(engine: .codex, prompt: "hi", workingDirectory: nil, permissionMode: .ask)
         XCTAssertTrue(codexAsk.contains("--sandbox") && codexAsk.contains("read-only"))
         let codexFull = CLIRunner.buildArguments(engine: .codex, prompt: "hi", workingDirectory: nil, permissionMode: .full)
-        XCTAssertTrue(codexFull.contains("--full-auto"))
+        let fullFlag = "--dangerously-bypass-approvals-and-sandbox"
+        XCTAssertTrue(codexFull.contains(fullFlag))
+        XCTAssertTrue(CLIRunner.buildArguments(engine: .codex, prompt: "hi", workingDirectory: nil,
+            resumeSessionID: "session", permissionMode: .full).contains(fullFlag))
+        for engine in [EngineID.antigravity, .workbuddy, .dsh] {
+            let flag = engine == .dsh ? "danger-full-access" : "--dangerously-skip-permissions"
+            XCTAssertTrue(CLIRunner.buildArguments(engine: engine, prompt: "hi", workingDirectory: nil, permissionMode: .full).contains(flag))
+            XCTAssertFalse(CLIRunner.buildArguments(engine: engine, prompt: "hi", workingDirectory: nil, permissionMode: .ask).contains(flag))
+        }
 
         // Q2: Second initializeHome on same botID MUST NOT overwrite RULES.md or invalidate checksum
         let mgr = BotHomeManager(dataDir: dir)
@@ -2452,7 +2460,7 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(run.permissionMode(for: member), .ask)
         let prompt = RelayLifecycle.buildRelayPromptHarness(run: run, participant: member, deltaContext: "", gitDiffStat: nil)
         XCTAssertTrue(prompt.contains("聊天交付正文"))
-        XCTAssertEqual(run.permissionMode(for: RelayParticipant(engineID: .workbuddy, role: "开发实现", allowsEdits: true)), .acceptEdits)
+        XCTAssertEqual(run.permissionMode(for: RelayParticipant(engineID: .workbuddy, role: "开发实现", allowsEdits: true)), .full)
         XCTAssertEqual(run.permissionMode(for: RelayParticipant(engineID: .workbuddy, role: "审阅", allowsEdits: true, isReadOnlyReviewer: true)), .ask)
     }
 

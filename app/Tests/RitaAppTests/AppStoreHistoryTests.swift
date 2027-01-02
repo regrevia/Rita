@@ -264,6 +264,40 @@ final class AppStoreHistoryTests: XCTestCase {
         XCTAssertTrue(store.isDirectBotThread(direct))
     }
 
+    func testCustomAPIRoomMembershipAndModel() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let core = try makeCore(root: root, databaseURL: root.appendingPathComponent("room.sqlite"))
+        let project = try await core.createProject(CreateProjectRequest(name: "Room", rootPath: root.path))
+        let store = AppStore(runtimeCore: core)
+        let saved = await store.createAPIBot(name: "Example", baseURL: "https://example.invalid", apiProtocol: .responses,
+            defaultModel: "first", apiKey: nil, discoveredModels: ["first", "next"])
+        XCTAssertTrue(saved)
+        let bot = try XCTUnwrap(store.bots.first { $0.name == "Example" })
+        let apiID = try XCTUnwrap(bot.apiBotID)
+        await store.createNewThread(in: project.id)
+        let id = try XCTUnwrap(store.selectedThreadID)
+        XCTAssertFalse(store.isRoomMember(bot, in: id))
+        await store.toggleRoomAPI(bot, in: id)
+        await store.toggleRoomMember(.claude, in: id)
+        await store.syncFromAuthoritativeState()
+        XCTAssertTrue(store.isRoomMember(bot, in: id))
+        let changed = await store.setModels([bot.id: "invalid"], threadID: id)
+        XCTAssertFalse(changed)
+        XCTAssertEqual(store.model(threadID: id, botID: bot.id, hint: "invalid"), "first")
+        let updated = await store.updateAPIBot(apiID, model: "next", avatar: nil)
+        XCTAssertTrue(updated)
+        XCTAssertEqual(store.model(threadID: id, botID: bot.id), "next")
+        await store.toggleRoomAPI(bot, in: id)
+        XCTAssertFalse(store.isRoomMember(bot, in: id))
+    }
+
+    func testParallelRestrictionsRequireExplicitInstruction() {
+        XCTAssertFalse(BotPermissionMode.requiresReadOnly("大家检查一下，跑测试"))
+        XCTAssertTrue(BotPermissionMode.requiresReadOnly("只读复核，不能修改"))
+        XCTAssertTrue(BotPermissionMode.requiresReadOnly("不调用工具"))
+    }
+
     func testAPIMenuUsesOnlyThisBotsDiscoveredModels() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -331,6 +365,7 @@ final class AppStoreHistoryTests: XCTestCase {
         _ = try await core.insertMessage(MessageRecord(threadID: direct, role: .system, content: "do-not-send"))
         try await send("next")
         let resumed = try args("claude")
+        XCTAssertTrue(resumed.contains("--dangerously-skip-permissions"))
         XCTAssertTrue(resumed.hasPrefix("-p\nnext\n"))
         XCTAssertTrue(resumed.contains("--resume\nfixture\n"))
         XCTAssertFalse(resumed.contains("do-not-send"))
@@ -345,6 +380,8 @@ final class AppStoreHistoryTests: XCTestCase {
         await store.syncFromAuthoritativeState()
         store.attachFile(path: root.appendingPathComponent("context.txt").path)
         try await send("@Codex @Claude hello")
+        XCTAssertTrue(try args("codex").contains("--dangerously-bypass-approvals-and-sandbox"))
+        XCTAssertTrue(try args("claude").contains("--dangerously-skip-permissions"))
         for engine in ["codex", "claude"] {
             XCTAssertTrue(try args(engine).contains("context.txt"))
             XCTAssertFalse(try args(engine).contains("请直接独立回答"))

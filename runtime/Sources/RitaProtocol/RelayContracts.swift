@@ -190,7 +190,9 @@ public struct RelayRunRecord: Codable, Sendable, Equatable, Identifiable {
 
     public var isDiscussion: Bool { participants.contains(where: \.isDiscussion) }
     public func permissionMode(for participant: RelayParticipant) -> BotPermissionMode {
-        !isDiscussion && participant.isolatedReply != true && !participant.isReadOnlyReviewer && participant.allowsEdits == true ? .acceptEdits : .ask
+        guard !isDiscussion, participant.isolatedReply != true, !participant.isReadOnlyReviewer,
+              participant.mode != nil, !BotPermissionMode.requiresReadOnly(goal) else { return .ask }
+        return .full
     }
 
     public var isOpenFloor: Bool { isDiscussion && participants.first?.openFloor == true }

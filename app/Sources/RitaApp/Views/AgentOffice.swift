@@ -233,11 +233,15 @@ struct RoomOffice: View {
               !store.isDirectBotThread(thread) else { return [] }
         let running = store.activeOfficeMembers(in: threadID)
         let relay = store.activeRelayByThread[threadID]
-        return store.roomMembers(for: threadID).map { engine in
+        let rows = store.roomMembers(for: threadID).map { engine in
             let key = "engine:" + engine.rawValue
             let waiting = relay?.status == .waitingUser && relay?.stopReason == .needsUser && relay?.activeParticipantKey == key
             return OfficeMember(botID: key, name: store.roomName(engine, in: threadID), agent: engine.rawValue,
                                 thread: nil, status: running.contains(key) ? "typing" : waiting ? "waiting" : "idle", title: "")
+        }
+        return rows + store.roomAPIBots(in: threadID).map {
+            OfficeMember(botID: $0.id, name: $0.name, agent: $0.id, thread: nil,
+                         status: running.contains($0.id) ? "typing" : "idle", title: "")
         }
     }
 

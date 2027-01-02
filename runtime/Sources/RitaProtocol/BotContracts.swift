@@ -21,6 +21,10 @@ public enum ContextPolicy: String, Codable, Sendable, CaseIterable {
 
 /// Execution permission boundary for a first-class Rita Bot.
 public enum BotPermissionMode: String, Codable, Sendable, CaseIterable {
+    public static func requiresReadOnly(_ text: String) -> Bool {
+        text.range(of: "只读|仅读|仅分析|仅查看|只看不改|不改文件|禁止修改|不能修改|不得修改|不要写入|禁止写入|不要调用工具|不使用工具|不修改|不要改|不写入|不调用工具|禁用工具|read[ -]?only|no tools|do not (edit|modify|write)", options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     case ask
     case acceptEdits = "accept_edits"
     case full
