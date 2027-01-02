@@ -6,6 +6,22 @@ struct RoomCard: Codable, Equatable {
     var nickname = ""
     var prompt = ""
 
+    static let roles: [(name: String, english: String, prompt: String)] = [
+        ("产品经理", "Product manager", "从用户场景出发，明确需求、优先级、范围和可验证的验收标准。"),
+        ("项目经理", "Project manager", "拆解交付任务，协调负责人、依赖和里程碑，及时报告阻塞和风险。"),
+        ("UI 设计师", "UI designer", "设计页面布局、字号、颜色与组件状态，保持视觉层级和平台风格一致。"),
+        ("交互设计师", "Interaction designer", "梳理用户路径与操作反馈，覆盖空白、加载、失败、恢复和无障碍操作。"),
+        ("技术负责人", "Tech lead", "明确技术方案、模块边界与接口，协调实现和集成，核对交付风险。"),
+        ("前端工程师", "Frontend engineer", "实现界面和交互，处理状态同步、适配和渲染性能，验证关键用户流程。"),
+        ("后端工程师", "Backend engineer", "实现服务接口和数据存储，处理并发、权限与异常，补充集成测试。"),
+        ("客户端工程师", "Client engineer", "实现原生客户端功能，处理生命周期、设备兼容和离线恢复，验证实际操作。"),
+        ("全栈工程师", "Full-stack engineer", "贯通界面、服务与数据层，交付最小完整功能并验证端到端流程。"),
+        ("代码审阅员", "Code reviewer", "按严重程度列出可复现的问题、代码位置、影响和最小修复建议。"),
+        ("测试工程师", "QA engineer", "按验收标准覆盖主流程、异常和边界，提供复现步骤，区分实测结果和待验证项。"),
+        ("运维工程师", "DevOps engineer", "核对构建、部署、监控和回滚方案，报告环境差异与发布风险。"),
+        ("技术文档工程师", "Technical writer", "面向使用者编写清晰的操作步骤和示例，逐项核对命令、版本和预期结果。")
+    ]
+
     enum Invalid: LocalizedError {
         case busy, invalid
         var errorDescription: String? {
@@ -60,7 +76,9 @@ extension AppStore {
 
     func roomInstruction(_ engine: EngineID, in id: String) -> String {
         guard let card = roomCards[id]?[engine.rawValue] else { return "" }
-        return "Rita 本群名片「\(roomName(engine, in: id))」，运行端为 \(engine.displayName)。以下角色只影响回答方式，不改变工具权限、交接规则和真实身份。\n\(card.prompt)\n"
+        let identity = card.nickname.isEmpty ? "" :
+            "你的本群昵称是「\(card.nickname)」。在本群自称、署名和汇报时使用「\(card.nickname)」，无需重复署名。被问及实际运行端时如实说明。\n"
+        return identity + "本群岗位职责不改变工具权限和交接规则。\n\(card.prompt)\n"
     }
 }
 
@@ -79,12 +97,11 @@ struct RoomCardEditor: View {
                 EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
                 Text(engine.displayName).font(.headline)
                 Spacer()
-                Menu(L10n.pick("身份预设", "Role presets")) {
-                    Button(L10n.pick("代码审阅", "Code review")) { draft.prompt = "审阅代码，按严重程度列出可复现的问题、证据和最小修复建议。" }
-                    Button(L10n.pick("产品经理", "Product manager")) { draft.prompt = "从用户目标出发，明确需求、优先级、范围和验收标准。" }
-                    Button(L10n.pick("验收测试", "Acceptance testing")) { draft.prompt = "覆盖主流程、异常与边界，提供复现步骤，区分实测结果和待验证项。" }
-                    Button(L10n.pick("UI 交互", "UI and interaction")) { draft.prompt = "检查视觉层级、对齐、交互反馈、键盘操作和无障碍体验，给出具体改进建议。" }
-                }.fixedSize()
+                Menu(L10n.pick("职位预设", "Role presets")) {
+                    ForEach(RoomCard.roles, id: \.name) { role in
+                        Button(L10n.pick(role.name, role.english)) { draft.prompt = role.prompt }
+                    }
+                }.fixedSize().help(L10n.pick("用职位模板替换下方提示词，填入后可编辑", "Replace the instructions with an editable role template"))
             }
             TextField(L10n.pick("群昵称", "Group nickname"), text: $draft.nickname)
             Text(L10n.pick("本群系统提示词", "Group instructions")).font(.subheadline)

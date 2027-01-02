@@ -749,14 +749,13 @@ final class ConversationInteractionTests: XCTestCase {
         for size in [CGSize(width: 1240, height: 800), CGSize(width: 960, height: 640)] {
             window.setContentSize(size)
             try await Task.sleep(for: .milliseconds(300))
-            for label in [AgentOffice.name, L10n.t("quota.title"), L10n.pick("同意", "Yes")] {
+            for label in [L10n.pick("群聊成员", "Group Members"), L10n.t("quota.title"), L10n.pick("同意", "Yes")] {
                 let button = try await control(.button, label: label)
                 let rect = try XCTUnwrap(button.accessibilityFrame?())
                 XCTAssertTrue(window.frame.contains(rect), "\(label) outside window: \(rect)")
             }
             store.activeRelayByThread[thread.id]?.lastHandoffReason = String(repeating: "Review this proposal? ", count: 100)
         }
-        try await verifyOfficePopover()
     }
 
     func testOfficeIntervalChangeRefreshesExternalRuns() async throws {
@@ -832,6 +831,23 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
     }
 
+    func testOfficeGroupIsolation() {
+        let store = AppStore()
+        let a = ThreadRecord(projectID: "one", title: "A")
+        let b = ThreadRecord(projectID: "one", title: "B")
+        let direct = ThreadRecord(projectID: "one", title: "Codex", botID: "engine:codex")
+        store.threads = [a, b, direct]
+        store.selectedThreadID = a.id
+        store.threadParticipants[a.id] = ["claude", "codex"]
+        store.threadParticipants[b.id] = ["codex"]
+        store.typingAgentsByThread[a.id] = [.codex]
+        XCTAssertEqual(RoomOffice.members(store, in: a.id).map(\.status), ["idle", "typing"])
+        XCTAssertEqual(RoomOffice.members(store, in: b.id).map(\.status), ["idle"])
+        store.externalMembers[b.id] = ["engine:codex"]
+        XCTAssertEqual(RoomOffice.members(store, in: b.id).map(\.status), ["typing"])
+        XCTAssertTrue(RoomOffice.members(store, in: direct.id).isEmpty)
+    }
+
     func testOfficeInteraction() async throws {
         _ = NSApplication.shared
         let store = AppStore()
@@ -855,7 +871,6 @@ final class ConversationInteractionTests: XCTestCase {
         try await press(thread.title)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(store.sidebarSelection, .thread(thread.id))
-        try await verifyOfficePopover()
     }
 
     func testOfficeOfflineScene() async throws {
@@ -1334,6 +1349,8 @@ final class ConversationInteractionTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = AppStore(runtimeCore: core, panelDefaults: defaults)
+        store.engines = [EngineRecord(id: .codex, displayName: "Codex", status: .ready)]
+        let seat = try XCTUnwrap(AgentOffice.members(store, snapshot: [:]).first)
         let first = ProjectRecord(name: "First", rootPath: root.path)
         let second = ProjectRecord(name: "Second", rootPath: root.appendingPathComponent("other").path)
         store.projects = [first, second]
@@ -1358,7 +1375,7 @@ final class ConversationInteractionTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         _ = try await control(.staticText, label: "Hello from sidebar-test")
         store.selectedProjectID = second.id
-        _ = try await control(.button, label: AgentOffice.name)
+        _ = try await control(.button, label: seat.label)
         await store.loadPlugins()
         XCTAssertNil(store.sidebarPanel)
         store.selectedProjectID = first.id
@@ -1369,7 +1386,7 @@ final class ConversationInteractionTests: XCTestCase {
         let source = try String(contentsOf: file, encoding: .utf8)
         try source.replacingOccurrences(of: "label", with: "unknown").write(to: file, atomically: false, encoding: .utf8)
         await store.loadPlugins()
-        _ = try await control(.button, label: AgentOffice.name)
+        _ = try await control(.button, label: seat.label)
         try source.write(to: file, atomically: false, encoding: .utf8)
         await store.loadPlugins()
         _ = try await control(.staticText, label: "Hello from sidebar-test")
@@ -1377,7 +1394,7 @@ final class ConversationInteractionTests: XCTestCase {
         _ = await cli.discoverPlugins(projectRoot: root.path)
         _ = try await cli.setPluginEnabled(id: plugin.id, enabled: false)
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
-        _ = try await control(.button, label: AgentOffice.name)
+        _ = try await control(.button, label: seat.label)
         XCTAssertNil(store.sidebarPanel)
     }
 
@@ -1397,25 +1414,6 @@ final class ConversationInteractionTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(input))
         let editor = try XCTUnwrap(input.currentEditor())
         editor.insertText(text)
-    }
-
-    private func verifyOfficePopover() async throws {
-        let visible = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
-        try await press(AgentOffice.name)
-        for _ in 0..<100 {
-            try await Task.sleep(for: .milliseconds(50))
-            if let panel = NSApp.windows.first(where: { $0.isVisible && !visible.contains(ObjectIdentifier($0)) && $0.frame.width >= 480 }) {
-                XCTAssertGreaterThan(panel.frame.height, 24)
-                if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                    func containsScene(_ view: NSView) -> Bool {
-                        view is WKWebView || view.subviews.contains(where: containsScene)
-                    }
-                    guard let content = panel.contentView, containsScene(content) else { continue }
-                }
-                return
-            }
-        }
-        XCTFail("Office popover did not open")
     }
 
     private func press(_ label: String) async throws {

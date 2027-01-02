@@ -88,8 +88,8 @@ struct AutomationOverviewView: View {
                 Spacer()
                 if pending { ProgressView().controlSize(.small) }
                 else {
-                    Button { Task { await scheduler.run(job) } } label: {
-                        Label(L10n.pick("立即运行", "Run now"), systemImage: "play.fill")
+                    RitaIconButton("play.fill", help: L10n.pick("立即运行", "Run now")) {
+                        Task { await scheduler.run(job) }
                     }.disabled(room == nil || store.isRunning(job.thread))
                 }
                 if !expired {
@@ -99,13 +99,14 @@ struct AutomationOverviewView: View {
                         copy.enabled = enabled
                         _ = scheduler.save(copy)
                     })).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        .help(job.enabled ? L10n.pick("暂停", "Pause") : L10n.pick("恢复", "Resume"))
                 }
                 Menu {
                     Button(L10n.pick("编辑", "Edit")) { editing = job }
                     Button(L10n.pick("删除", "Delete"), role: .destructive) { deleting = job }
                 } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .accessibilityLabel(L10n.pick("更多操作", "More actions"))
+                    .actionHint(L10n.pick("更多操作", "More actions"))
             }.disabled(pending)
             Text(job.prompt).lineLimit(2).foregroundStyle(.secondary)
             HStack {

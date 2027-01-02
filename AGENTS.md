@@ -12,6 +12,7 @@
 2. Golden Gate 采用一体化窗口、全高侧栏、原生工具栏、820pt 居中阅读栏，零结构卡片。
 3. Liquid Glass 仅用于系统 Chrome、浮层和紧凑控件。macOS 26+ API 用 `#available(macOS 26, *)` 门控，旧系统降级，尊重减少动态效果。
 4. 默认只显示核心信息，次级操作与细节通过悬停或折叠展示。
+5. Mac 工具栏和重复操作优先使用单色 SF Symbols。图标按钮复用 `RitaIconButton`，自定义控件用 `actionHint` 同步提供原生悬停提示和读屏名称。提示用简短的动作名称，随状态更新。关键状态、错误、确认和难以辨认的操作保留可见文字，触屏操作不依赖悬停。
 
 ## 凭据
 API Key、Token、Webhook URL 禁入聊天、CLI 参数、日志和报错。仅原生隐藏输入直写 Keychain（`app.rita.desktop`）。Agent 零接触，SQLite 与插件仅存引用和脱敏标识。仅 RitaRuntime 在出站最后一跳注入，禁止批量传入子进程环境。详见 [密钥安全](docs/SECRET_SECURITY.md)。

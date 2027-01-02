@@ -39,7 +39,7 @@ struct SharedGoalBar: View {
                 Button("删除目标", systemImage: "trash", role: .destructive) { confirmDelete = true }
             } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .accessibilityLabel("目标操作")
+            .actionHint("目标操作")
             .confirmationDialog("删除目标？", isPresented: $confirmDelete) {
                 Button("删除目标", role: .destructive) { Task { await store.changeGoal(run, objective: nil) } }
             } message: { Text("停止推进并移除目标。保留会话记录和工作树文件。") }

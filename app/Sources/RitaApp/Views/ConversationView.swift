@@ -155,8 +155,11 @@ struct ConversationView: View {
                             }
                         } else {
                             let latestID = rows.last?.id
-                            let targets = groupThreadID.map { store.orderedOnlineEngines(in: $0) }
-                                ?? store.bots.filter(\.isOnline).compactMap(\.engineID)
+                            let targets = groupThreadID.map { id in
+                                store.orderedOnlineEngines(in: id).map { HandoffTarget(id: $0, title: store.roomName($0, in: id)) }
+                            } ?? store.bots.filter(\.isOnline).compactMap { bot in
+                                bot.engineID.map { HandoffTarget(id: $0, title: bot.name) }
+                            }
                             ForEach(rows) { message in
                                 let msgAvatar: String? = message.engineID == nil
                                     ? (message.authorKey.flatMap { store.agentAvatars[$0] } ?? "sparkles")
@@ -354,7 +357,7 @@ struct ConversationView: View {
             }
         }
         .accessibilityValue(names)
-        .help(names)
+        .help(L10n.pick("群成员与工作情况", "Members and activity"))
         .popover(isPresented: $showInvitePopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
             if let engine = editingMember {
                 RoomCardEditor(store: store, threadID: threadID, engine: engine,
@@ -386,7 +389,7 @@ struct ConversationView: View {
                                 EngineIconView(engine: engine, size: RitaTokens.Icon.sm)
                             } trailing: {
                                 if inRoom {
-                                    ActivityLabel(running: store.runningMemberIDs.contains("engine:\(engine.rawValue)"))
+                                    ActivityLabel(running: store.activeOfficeMembers(in: threadID).contains("engine:\(engine.rawValue)"))
                                 }
                             }
                             .accessibilityAddTraits(inRoom ? .isSelected : [])
@@ -495,7 +498,7 @@ struct ConversationView: View {
             || "全部".contains(query))
         let matches = store.roomBots.filter { bot in
             if choosing, let id = groupThreadID, !store.canChooseSpeaker(bot, in: id) { return false }
-            return query.isEmpty || bot.name.lowercased().contains(query) || (bot.engineID?.rawValue.contains(query) ?? false)
+            return query.isEmpty || bot.mentionNames.contains { $0.lowercased().contains(query) }
         }
         if showAllOption || !matches.isEmpty {
             let onlineCount = groupThreadID.map { store.orderedOnlineEngines(in: $0).count } ?? 0
@@ -701,14 +704,9 @@ struct ConversationView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
-                        Button {
+                        RitaIconButton("xmark", help: L10n.pick("取消引用", "Remove quote")) {
                             store.quotedMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderless)
                     }
                     .padding(.horizontal, 4)
                 }
@@ -730,7 +728,7 @@ struct ConversationView: View {
                                         Image(systemName: "xmark").font(.caption2.weight(.medium))
                                             .foregroundStyle(.secondary).frame(width: 18, height: 20)
                                     }.buttonStyle(.plain)
-                                    .accessibilityLabel(L10n.pick("移除 \(bot.name)", "Remove \(bot.name)"))
+                                    .actionHint(L10n.pick("移除 \(bot.name)", "Remove \(bot.name)"))
                                 }.padding(.leading, 7).padding(.trailing, 3).padding(.vertical, 3)
                                     .background(.quaternary, in: Capsule())
                             }
@@ -1275,7 +1273,7 @@ struct AgentActivity: View {
     private var expanded: Bool { pinned || preview }
 
     var body: some View {
-        let running = store.runningMemberIDs
+        let running = store.activeOfficeMembers(in: threadID)
         let history = store.toolHistory[threadID] ?? [:]
         let plans = store.turnPlans[threadID] ?? [:]
         if expanded || !running.isEmpty || !plans.isEmpty || !history.isEmpty {
@@ -1318,6 +1316,7 @@ struct AgentActivity: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(title)
+                .help(pinned ? L10n.pick("取消固定", "Unpin activity") : L10n.pick("固定工作情况", "Pin activity"))
                 .accessibilityValue(active.map(\.name).joined(separator: ", "))
                 if expanded {
                     let content = VStack(spacing: 4) {
@@ -1339,7 +1338,7 @@ struct AgentActivity: View {
                     }
                     if plans.isEmpty && history.isEmpty {
                         content
-                        RoomOffice(store: store, threadID: threadID)
+                        if group { RoomOffice(store: store, threadID: threadID) }
                     } else {
                         if steps.count + history.values.reduce(0, { $0 + $1.count }) > 5 {
                             ScrollView { content }.frame(height: 320 * scale)
@@ -1363,7 +1362,7 @@ struct AgentActivity: View {
     }
 
     @ViewBuilder private func status(_ bot: RitaBotProfile) -> some View {
-        let running = store.runningMemberIDs.contains(bot.id)
+        let running = store.activeOfficeMembers(in: threadID).contains(bot.id)
         if running, let clock = store.memberClocks[threadID]?[bot.id] {
             ReplyClock(phase: store.replyPhases[clock.id] ?? .waiting, started: clock.start)
         } else {
@@ -1632,6 +1631,11 @@ struct ReplyClock: View {
     }
 }
 
+private struct HandoffTarget: Identifiable, Equatable {
+    let id: EngineID
+    let title: String
+}
+
 private struct MessageRowView: View, Equatable {
     @Environment(\.ritaScale) private var scale
     let message: PrototypeMessage
@@ -1641,7 +1645,7 @@ private struct MessageRowView: View, Equatable {
     private var streaming: Bool { phase != nil }
     let onQuote: () -> Void
     let onQuoteFile: (String) -> Void
-    let targets: [EngineID]
+    let targets: [HandoffTarget]
     let onHandoff: (EngineID) -> Void
 
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
@@ -1671,8 +1675,7 @@ private struct MessageRowView: View, Equatable {
         .contentShape(Rectangle())
         .contextMenu {
             messageActions
-            Menu("🤝 " + L10n.t("composer.handoff")) { handoffTargets }
-                .disabled(targets.isEmpty || message.quoteText == nil)
+            handoffMenu
         }
         .onHover { hovering in
             if reduceMotion {
@@ -1697,38 +1700,34 @@ private struct MessageRowView: View, Equatable {
             }
         }
         .disabled(message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .help(L10n.t("composer.copy"))
         Button(L10n.t("composer.reply"), systemImage: "quote.bubble", action: onQuote)
+            .help(L10n.t("composer.reply"))
             .disabled(message.quoteText == nil)
     }
 
-    private var handoffTargets: some View {
-        ForEach(targets) { engine in
-            Button(engine.displayName) { onHandoff(engine) }
+    private var handoffMenu: some View {
+        Menu(L10n.t("composer.handoff"), systemImage: "arrowshape.turn.up.right") {
+            ForEach(targets) { item in
+                Button(item.title) { onHandoff(item.id) }
+            }
         }
+        .disabled(targets.isEmpty || message.quoteText == nil)
+        .help(L10n.t("composer.handoff"))
     }
 
     private var replyActions: some View {
-        let handoff = L10n.t("composer.handoff")
-        let more = L10n.pick("更多操作", "More Actions")
-        return HStack(spacing: 8) {
-            Menu {
-                handoffTargets
-            } label: {
-                Text("🤝").font(.body).frame(width: 24, height: 22).contentShape(Rectangle())
-            }
-            .disabled(targets.isEmpty || message.quoteText == nil)
-            .accessibilityLabel(handoff)
-            .help(handoff)
-            Menu {
-                messageActions
-            } label: {
-                Image(systemName: "ellipsis").frame(width: 24, height: 22).contentShape(Rectangle())
-            }
-            .accessibilityLabel(more)
-            .help(more)
+        HStack(spacing: 12) {
+            handoffMenu
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+            messageActions
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .labelStyle(.iconOnly)
+        .buttonStyle(.plain)
+        .symbolRenderingMode(.monochrome)
+        .foregroundStyle(.secondary)
+        .frame(height: 22)
         .fixedSize()
         .opacity(isLatest || isHovered ? 1 : 0)
         .allowsHitTesting(isLatest || isHovered)

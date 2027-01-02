@@ -46,7 +46,7 @@ struct PluginMarketplaceView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel(L10n.pick("关闭", "Dismiss"))
+                    .actionHint(L10n.pick("关闭", "Dismiss"))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -425,6 +425,7 @@ struct PluginMarketplaceView: View {
                     } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .accessibilityLabel(plugin.manifest.name)
+                    .help(L10n.pick("管理插件", "Manage plugin"))
                 }
                 .padding(.vertical, 12)
                 .accessibilityElement(children: .contain)

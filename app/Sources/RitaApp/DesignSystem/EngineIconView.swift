@@ -205,6 +205,12 @@ struct RitaTactileIconButtonStyle: ButtonStyle {
     }
 }
 
+extension View {
+    func actionHint(_ title: String) -> some View {
+        accessibilityLabel(title).help(title)
+    }
+}
+
 /// Generous 24×24pt tactile icon button for sidebar headers, workspace rows, and inline chrome.
 /// Eliminates cramped hard-to-click tiny `+` / `📝` targets and gives crisp hover + press feedback.
 struct RitaIconButton: View {
@@ -231,7 +237,6 @@ struct RitaIconButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .accessibilityLabel(helpText)
-        .help(helpText)
+        .actionHint(helpText)
     }
 }

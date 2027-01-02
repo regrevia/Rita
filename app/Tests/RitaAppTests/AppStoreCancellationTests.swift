@@ -114,6 +114,16 @@ final class AppStoreCancellationTests: XCTestCase {
         XCTAssertEqual(targets("联系 a@example.com"), [.claude])
         XCTAssertEqual(targets("你是啥模型@DeepSeek Harness"), [.dsh])
         XCTAssertEqual(targets("@大肥鱼 @Claude @DSH"), [.dsh, .claude])
+        store.selectedThreadID = id
+        XCTAssertTrue(store.roomInstruction(.dsh, in: id).contains("汇报时使用「大肥鱼」"))
+        for name in ["大肥鱼", "DeepSeek Harness"] {
+            let prompt = "@\(name) 汇报进度"
+            XCTAssertEqual(targets(prompt), [.dsh])
+            XCTAssertEqual(store.resolveMentionTarget(from: prompt).bot?.engineID, .dsh)
+            store.composerText = prompt
+            XCTAssertEqual(store.composerBody, "汇报进度")
+            XCTAssertEqual(store.collaborationRoute(prompt, in: id).parallel, [.dsh])
+        }
         XCTAssertEqual(Set(targets("@所有人 请报数")), [.dsh, .claude])
         XCTAssertEqual(targets("@WorkBuddy 请报数"), [])
         XCTAssertEqual(targets("@DSH @Codex"), [])

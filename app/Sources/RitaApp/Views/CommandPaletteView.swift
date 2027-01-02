@@ -76,7 +76,7 @@ struct CommandPaletteView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel(L10n.pick("清除搜索", "Clear Search"))
+                        .actionHint(L10n.pick("清除搜索", "Clear Search"))
                     }
                 }
                 .padding(.horizontal, 16)

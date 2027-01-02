@@ -32,10 +32,7 @@ struct OfficeMember: Identifiable, Equatable {
 struct AgentOffice: View {
     let store: AppStore
     @AppStorage("rita.office.interval") private var interval = 5
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.ritaScale) private var scale
-    @State private var snapshot: [String: Set<String>] = [:]
-    @State private var expanded = false
     @State private var selectedSeat: String?
 
     static var name: String { L10n.pick("Agent 办公室", "Agent Office") }
@@ -81,85 +78,53 @@ struct AgentOffice: View {
     }
 
     var body: some View {
-        let rows = Self.members(store, snapshot: snapshot)
+        let rows = Self.members(store, snapshot: store.externalMembers)
         let seats = Self.seats(rows)
-        HStack(spacing: 4 * scale) {
-            GeometryReader { bounds in
-                let available = bounds.size.width / CGFloat(max(1, seats.count))
-                let pitch = min(48 * scale, max(28, available))
-                let strip = HStack(spacing: 0) {
-                    ForEach(seats, id: \.botID) { row in
-                        Button { selectedSeat = row.botID } label: {
-                            VStack(spacing: 3) {
-                                EngineIconView(engine: EngineID(rawValue: row.agent), customAvatar: store.agentAvatars[row.botID],
-                                               size: min(31, (pitch - 4) / scale))
-                                Circle().fill(.primary).frame(width: 4, height: 4)
-                                    .opacity(row.status == "typing" ? 0.85 : 0)
-                            }
-                            .frame(width: pitch, height: 44 * scale)
-                            .contentShape(Rectangle())
-                            .draggable(AgentDrag(botID: row.botID)) {
-                                EngineIconView(engine: EngineID(rawValue: row.agent), customAvatar: store.agentAvatars[row.botID], size: 32)
-                            }
+        GeometryReader { bounds in
+            let available = bounds.size.width / CGFloat(max(1, seats.count))
+            let pitch = min(48 * scale, max(28, available))
+            let strip = HStack(spacing: 0) {
+                ForEach(seats, id: \.botID) { row in
+                    Button { selectedSeat = row.botID } label: {
+                        VStack(spacing: 3) {
+                            EngineIconView(engine: EngineID(rawValue: row.agent), customAvatar: store.agentAvatars[row.botID],
+                                           size: min(31, (pitch - 4) / scale))
+                            Circle().fill(.primary).frame(width: 4, height: 4)
+                                .opacity(row.status == "typing" ? 0.85 : 0)
                         }
-                        .buttonStyle(OfficeButtonStyle())
-                        .help(row.label)
-                        .popover(isPresented: Binding(
-                            get: { selectedSeat == row.botID },
-                            set: { if !$0 && selectedSeat == row.botID { selectedSeat = nil } }
-                        ), arrowEdge: .trailing) {
-                            if let bot = store.bots.first(where: { $0.id == row.botID }) {
-                                sessions(bot, row, rows)
-                            }
+                        .frame(width: pitch, height: 44 * scale)
+                        .contentShape(Rectangle())
+                        .draggable(AgentDrag(botID: row.botID)) {
+                            EngineIconView(engine: EngineID(rawValue: row.agent), customAvatar: store.agentAvatars[row.botID], size: 32)
                         }
-                        .accessibilityLabel(row.label)
                     }
-                }
-                if available < 28 {
-                    ScrollView(.horizontal) { strip }.scrollIndicators(.hidden)
-                } else {
-                    strip
-                }
-            }.frame(height: 44 * scale)
-            Button { expanded.toggle() } label: {
-                Image(systemName: "building.2").frame(width: 26 * scale, height: 28 * scale)
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(Self.name)
-            .help(Self.name)
-            .popover(isPresented: $expanded, arrowEdge: .trailing) {
-                VStack(spacing: 8) {
-                    if !reduceMotion {
-                        OfficeScene(rows: rows, jump: jump)
-                            .frame(height: 320)
-                    }
-                    ScrollView {
-                        LazyVStack {
-                            ForEach(rows) { row in
-                                Button { jump(row) } label: {
-                                    HStack {
-                                        EngineIconView(engine: EngineID(rawValue: row.agent), customAvatar: store.agentAvatars[row.botID], size: 20)
-                                        Text(row.name)
-                                        Text(row.title).foregroundStyle(.secondary).lineLimit(1)
-                                        Spacer()
-                                        if row.status == "waiting" { Image(systemName: "hand.raised") }
-                                        Circle().fill(row.status == "typing" ? Color.green : Color.secondary.opacity(0.4))
-                                            .frame(width: 7, height: 7)
-                                    }.padding(4).contentShape(Rectangle())
-                                }.buttonStyle(.plain).disabled(row.thread == nil).accessibilityLabel(row.label)
-                            }
+                    .buttonStyle(OfficeButtonStyle())
+                    .help(row.label)
+                    .popover(isPresented: Binding(
+                        get: { selectedSeat == row.botID },
+                        set: { if !$0 && selectedSeat == row.botID { selectedSeat = nil } }
+                    ), arrowEdge: .trailing) {
+                        if let bot = store.bots.first(where: { $0.id == row.botID }) {
+                            sessions(bot, row, rows)
                         }
-                    }.frame(height: min(160, CGFloat(rows.count) * 32))
-                }.padding(12).frame(width: 480)
+                    }
+                    .accessibilityLabel(row.label)
+                }
             }
-        }
+            if available < 28 {
+                ScrollView(.horizontal) { strip }.scrollIndicators(.hidden)
+            } else {
+                strip
+            }
+        }.frame(height: 44 * scale)
         .padding(.horizontal, 6)
+        .onDisappear { store.externalMembers = [:] }
         .task(id: interval) {
             let delay = OfficeIntervalPicker.seconds.contains(interval) ? interval : 5
             while !Task.isCancelled {
                 let next = await store.externalActivity()
                 guard !Task.isCancelled else { return }
-                if snapshot != next { snapshot = next }
+                if store.externalMembers != next { store.externalMembers = next }
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }
@@ -231,11 +196,7 @@ struct AgentOffice: View {
         Task { await store.createDirectThread(for: bot, workingDirectory: path) }
     }
 
-    private func jump(_ member: OfficeMember) {
-        guard let id = member.thread else { expanded = true; return }
-        expanded = false
-        Task { await store.openActivity(id) }
-    }
+
 }
 
 private struct OfficeButtonStyle: ButtonStyle {
@@ -267,18 +228,24 @@ struct RoomOffice: View {
     @AppStorage("rita.builtin.office") private var enabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    static func members(_ store: AppStore, in threadID: String) -> [OfficeMember] {
+        guard let thread = store.threads.first(where: { $0.id == threadID }),
+              !store.isDirectBotThread(thread) else { return [] }
+        let running = store.activeOfficeMembers(in: threadID)
+        let relay = store.activeRelayByThread[threadID]
+        return store.roomMembers(for: threadID).map { engine in
+            let key = "engine:" + engine.rawValue
+            let waiting = relay?.status == .waitingUser && relay?.stopReason == .needsUser && relay?.activeParticipantKey == key
+            return OfficeMember(botID: key, name: store.roomName(engine, in: threadID), agent: engine.rawValue,
+                                thread: nil, status: running.contains(key) ? "typing" : waiting ? "waiting" : "idle", title: "")
+        }
+    }
+
     var body: some View {
         if enabled && !reduceMotion {
-            let running = store.runningMemberIDs(in: threadID)
-            let room = store.roomMembers(for: threadID)
-            let relay = store.activeRelayByThread[threadID]
-            let rows = store.roomBots.compactMap { bot -> OfficeMember? in
-                guard running.contains(bot.id) || bot.engineID.map(room.contains) == true else { return nil }
-                let waiting = relay?.status == .waitingUser && relay?.stopReason == .needsUser && relay?.activeParticipantKey == bot.id
-                return OfficeMember(botID: bot.id, name: bot.name, agent: bot.engineID?.rawValue ?? "api",
-                    thread: nil, status: running.contains(bot.id) ? "typing" : waiting ? "waiting" : "idle", title: "")
-            }
+            let rows = Self.members(store, in: threadID)
             OfficeScene(rows: rows, jump: { _ in })
+                .id(threadID)
                 .frame(height: 184).clipShape(RoundedRectangle(cornerRadius: 10))
                 .accessibilityLabel(AgentOffice.name)
         }

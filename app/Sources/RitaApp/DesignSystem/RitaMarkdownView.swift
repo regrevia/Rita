@@ -301,7 +301,7 @@ struct RitaAttachmentThumbnail: View {
                         .padding(5)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(L10n.pick("移除附件", "Remove attachment"))
+                .actionHint(L10n.pick("移除附件", "Remove attachment"))
             }
         }
         .onHover { isHovered = $0 }

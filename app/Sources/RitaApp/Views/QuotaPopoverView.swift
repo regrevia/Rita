@@ -48,7 +48,7 @@ struct QuotaPopoverView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(RitaMetrics.popoverPadding)
                     }
-                    .accessibilityLabel(L10n.pick("额度来源", "Usage sources"))
+                    .actionHint(L10n.pick("额度来源", "Usage sources"))
                     Button {
                         Task {
                             await store.loadPlugins()

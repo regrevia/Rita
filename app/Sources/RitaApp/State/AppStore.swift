@@ -131,6 +131,10 @@ struct RitaBotProfile: Identifiable, Equatable {
     let apiBotID: String?
     let avatar: String?
     let isOnline: Bool
+
+    var mentionNames: [String] {
+        [name, engineID?.displayName, engineID?.rawValue].compactMap { $0 }.filter { !$0.isEmpty }
+    }
 }
 
 enum SidebarSelection: Hashable {
@@ -446,6 +450,14 @@ final class AppStore {
         }
         guard let stream = streams[id], !stream.task.isCancelled, let key = stream.singleMember else { return [] }
         return [key]
+    }
+
+    var externalMembers: [String: Set<String>] = [:]
+
+    func activeOfficeMembers(in id: String) -> Set<String> {
+        let local = runningMemberIDs(in: id)
+        if streams[id] != nil || !local.isEmpty { return local }
+        return externalMembers[id] ?? []
     }
 
     func externalActivity() async -> [String: Set<String>] {
@@ -1155,15 +1167,14 @@ final class AppStore {
         let candidates = roomBots + bots
         while body.first == "@" {
             let tail = body.dropFirst()
-            guard let bot = candidates.first(where: { bot in
-                [bot.name, bot.engineID?.rawValue].compactMap { $0 }.contains {
+            guard let (bot, name) = candidates.lazy.compactMap({ bot -> (RitaBotProfile, String)? in
+                guard let name = bot.mentionNames.first(where: {
                     tail.prefix($0.count).caseInsensitiveCompare($0) == .orderedSame &&
                     (tail.dropFirst($0.count).first?.isWhitespace ?? true)
-                }
-            }) else { break }
-            let length = tail.prefix(bot.name.count).caseInsensitiveCompare(bot.name) == .orderedSame
-                ? bot.name.count : (bot.engineID?.rawValue.count ?? 0)
-            body = tail.dropFirst(length)
+                }) else { return nil }
+                return (bot, name)
+            }).first else { break }
+            body = tail.dropFirst(name.count)
             if body.first?.isWhitespace == true { body = body.dropFirst() }
             if !members.contains(where: { $0.id == bot.id }) { members.append(bot) }
         }
@@ -1311,7 +1322,7 @@ final class AppStore {
             }
             let tail = trimmed[trimmed.index(after: index)...]
             for bot in candidates {
-                for name in [bot.name, bot.engineID?.rawValue].compactMap({ $0 }) where !name.isEmpty {
+                for name in bot.mentionNames {
                     guard tail.prefix(name.count).caseInsensitiveCompare(name) == .orderedSame else { continue }
                     let rest = tail.dropFirst(name.count)
                     guard rest.first.map({ $0.isWhitespace || "，。,:：!?！？".contains($0) }) ?? true else { continue }
@@ -2508,7 +2519,7 @@ final class AppStore {
                     let reports = placeholders.map { item in
                         let message = self.messagesByThread[threadID]?.first { $0.id == item.messageID }
                         let status = failed.contains(item.engine) ? "未完成" : "已回复"
-                        return "\(item.engine.displayName)（\(status)）\n" + String((message?.content ?? "").suffix(3000))
+                        return "\(self.roomName(item.engine, in: threadID))（\(status)）\n" + String((message?.content ?? "").suffix(3000))
                     }.joined(separator: "\n\n")
                     let canAct = complete && !readOnly && (isolated || job.gitAction)
                     let closing = """
