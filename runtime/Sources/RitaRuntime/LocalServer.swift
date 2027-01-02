@@ -1169,10 +1169,6 @@ public final class LocalServer: @unchecked Sendable {
                 projectRoot: projectRoot,
                 threadWorktreePath: thread.worktreePath
             ) ?? FileManager.default.currentDirectoryPath
-            let workspaceFP = RitaRuntimeCore.resolveWorkspaceFingerprint(
-                repoRoot: projectRoot,
-                worktreePath: thread.worktreePath
-            )
             let sessionPolicy: SessionPolicy = (thread.worktreePath == "__direct_bot__") ? .directBot : .project
 
             let rawTargets: [WebChatTarget]
@@ -1200,11 +1196,8 @@ public final class LocalServer: @unchecked Sendable {
                 emitSSE(["type": "error", "message": "请勿重复指定同一成员"])
                 return
             }
-            var histories: [String: [ChatHistoryItem]] = [:]
-            if req.contextPolicy != .off {
-                for key in keys { histories[key] = try await core.store.chatHistory(threadID: thread.id, participant: key) }
-            }
-            let scopedHistory = histories
+            let scopedHistory = req.contextPolicy == .off ? [:]
+                : try await core.store.chatHistories(threadID: thread.id, participants: Array(keys))
             let userMsg = MessageRecord(id: (req.requestID ?? UUID()).uuidString, threadID: thread.id, role: .user, content: prompt)
             try await core.store.startTurn(message: userMsg, runs: runs)
             emitSSE(["type": "user_saved", "message_id": userMsg.id])
@@ -1213,7 +1206,10 @@ public final class LocalServer: @unchecked Sendable {
                 ? buildCompactGitGroundTruth(workdir: workdir)
                 : nil
 
-            let apiBots = (try? await core.listAPIBots()) ?? []
+            let workspaceFP = req.contextPolicy != .off && runs.contains(where: { $0.targetKind == "engine" })
+                ? RitaRuntimeCore.resolveWorkspaceFingerprint(repoRoot: projectRoot, worktreePath: thread.worktreePath)
+                : WorkspaceFingerprint(repoRoot: "", branch: "", worktreePath: "")
+            let apiBots = runs.contains(where: { $0.targetKind == "api_bot" }) ? (try? await core.listAPIBots()) ?? [] : []
             // Run 1 or N @mentioned agents in parallel while sharing one timeline + incremental watermark
             await withTaskGroup(of: Void.self) { group in
                 for (target, run) in zip(rawTargets, runs) {
@@ -1406,11 +1402,11 @@ public final class LocalServer: @unchecked Sendable {
         guard let project = projects.first(where: { $0.id == projectID }) else {
             throw NSError(domain: "RitaWeb", code: 404, userInfo: [NSLocalizedDescriptionKey: "项目不存在"])
         }
-        let rootURL = URL(fileURLWithPath: project.rootPath).standardizedFileURL
+        let rootURL = URL(fileURLWithPath: project.rootPath).standardizedFileURL.resolvingSymlinksInPath()
         let cleanRel = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let targetURL = cleanRel.isEmpty
             ? rootURL
-            : rootURL.appendingPathComponent(cleanRel).standardizedFileURL
+            : rootURL.appendingPathComponent(cleanRel).standardizedFileURL.resolvingSymlinksInPath()
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
         guard targetURL.path == rootURL.path || targetURL.path.hasPrefix(rootPrefix) else {
             throw NSError(domain: "RitaWeb", code: 403, userInfo: [NSLocalizedDescriptionKey: "路径越界被拒绝"])
@@ -1441,37 +1437,42 @@ public final class LocalServer: @unchecked Sendable {
 
     private func readProjectFile(projectID: String, relPath: String) async throws -> WebFileContentResponse {
         let (_, targetURL) = try await resolveJailedProjectPath(projectID: projectID, relative: relPath)
-        let data = try Data(contentsOf: targetURL)
+        let fd = open(targetURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnsupportedScheme) }
         let maxBytes = 131_072
+        let data = try file.read(upToCount: maxBytes + 1) ?? Data()
         let truncated = data.count > maxBytes
-        let slice = truncated ? data.prefix(maxBytes) : data
-        let content = String(data: slice, encoding: .utf8) ?? "(二进制文件，暂不支持文本预览)"
+        var end = min(data.count, maxBytes)
+        // The first excluded byte tells us whether the cap splits a UTF-8 scalar.
+        if truncated {
+            while end > maxBytes - 3 && data[end] & 0xc0 == 0x80 { end -= 1 }
+        }
+        let content = String(data: data.prefix(end), encoding: .utf8) ?? "(二进制文件，暂不支持文本预览)"
         return WebFileContentResponse(path: relPath, content: content, truncated: truncated)
     }
 
     private func readProjectGitDiff(projectID: String) async throws -> WebGitDiffResponse {
         let (rootURL, _) = try await resolveJailedProjectPath(projectID: projectID, relative: "")
-        func runGit(_ args: [String]) -> String {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            proc.arguments = args
-            proc.currentDirectoryURL = rootURL
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = FileHandle.nullDevice
-            do {
-                try proc.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                return String(data: data.prefix(131_072), encoding: .utf8) ?? ""
-            } catch {
-                return ""
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let deadline = ContinuousClock.now + .seconds(5)
+                func runGit(_ args: [String]) -> String {
+                    WorktreeManager.turnGit(args, in: rootURL.path, deadline: deadline, previewLimit: 131_072) ?? ""
+                }
+                let branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let status = runGit(["status", "--short"])
+                let diff = runGit(["diff", "--no-color", "--no-ext-diff"])
+                guard ContinuousClock.now < deadline else {
+                    continuation.resume(throwing: URLError(.timedOut))
+                    return
+                }
+                continuation.resume(returning: WebGitDiffResponse(branch: branch.isEmpty ? "HEAD" : branch, status: status, diff: diff))
             }
         }
-        let branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let status = runGit(["status", "--short"])
-        let diff = runGit(["diff", "--no-color"])
-        return WebGitDiffResponse(branch: branch.isEmpty ? "HEAD" : branch, status: status, diff: diff)
     }
 
     private func sendBinaryResponse(fd: Int32, status: Int, statusText: String, contentType: String, body: Data) {

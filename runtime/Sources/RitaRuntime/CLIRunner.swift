@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CFNetwork
 import Network
 import RitaProtocol
@@ -390,16 +391,22 @@ public struct CLIRunner: Sendable {
             let consume: @Sendable (Data, Bool) -> Void = { data, final in
                 state.pending.append(data)
                 if usesLineParser {
-                    var start = state.pending.startIndex
-                    let scan = start + state.scanOffset
-                    for i in scan..<state.pending.endIndex where state.pending[i] == 10 {
-                        handleParsedLine(String(decoding: state.pending[start..<i], as: UTF8.self))
-                        start = i + 1
+                    var start = 0
+                    state.pending.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                        guard let base = bytes.baseAddress else { return }
+                        var scan = state.scanOffset
+                        while scan < bytes.count, let newline = memchr(base + scan, 10, bytes.count - scan) {
+                            let end = UnsafeRawPointer(newline) - base
+                            handleParsedLine(String(decoding: bytes[start..<end], as: UTF8.self))
+                            start = end + 1
+                            scan = start
+                        }
+                        if final && start < bytes.count {
+                            handleParsedLine(String(decoding: bytes[start...], as: UTF8.self))
+                            start = bytes.count
+                        }
                     }
-                    if final && start < state.pending.endIndex {
-                        handleParsedLine(String(decoding: state.pending[start...], as: UTF8.self))
-                    }
-                    state.pending.removeSubrange(..<start)
+                    state.pending.removeFirst(start)
                     state.scanOffset = state.pending.count
                 } else {
                     var end = state.pending.endIndex

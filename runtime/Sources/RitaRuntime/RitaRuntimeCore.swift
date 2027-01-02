@@ -514,29 +514,9 @@ public actor RitaRuntimeCore {
             ?? FileManager.default.currentDirectoryPath
         let canonicalRepo = repoRoot.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? ""
         let canonicalWT = URL(fileURLWithPath: effectiveDir).standardizedFileURL.path
-        var branch = ""
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = ["rev-parse", "--abbrev-ref", "HEAD"]
-        proc.currentDirectoryURL = URL(fileURLWithPath: effectiveDir)
-        var env = ProcessInfo.processInfo.environment
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        proc.environment = env
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        if (try? proc.run()) != nil {
-            let timeoutItem = DispatchWorkItem {
-                if proc.isRunning { proc.terminate() }
-            }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5, execute: timeoutItem)
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            timeoutItem.cancel()
-            if proc.terminationStatus == 0 {
-                branch = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
+        let branch = WorktreeManager.turnGit(["rev-parse", "--abbrev-ref", "HEAD"], in: effectiveDir,
+                                             deadline: .now + .milliseconds(1500))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return WorkspaceFingerprint(repoRoot: canonicalRepo, branch: branch, worktreePath: canonicalWT)
     }
 

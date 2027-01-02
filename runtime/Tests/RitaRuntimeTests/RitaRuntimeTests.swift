@@ -246,6 +246,36 @@ final class RitaRuntimeTests: XCTestCase {
         XCTAssertEqual(ToolGuardEvaluator.evaluate(toolName: "shell.exec", rules: rules), .ask)
     }
 
+    func testWebFilePreviewPreservesUTF8AtLimit() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let config = RuntimeConfig(dataDir: dir, dbPath: ":memory:", socketPath: nil,
+                                   tcpAddress: "127.0.0.1:0", authToken: RuntimeConfig.generateSecureToken())
+        let core = try RitaRuntimeCore(config: config)
+        let project = try await core.createProject(CreateProjectRequest(name: "Fixture", rootPath: dir.path))
+        let server = LocalServer(core: core, config: config)
+        let address = try XCTUnwrap(server.start().addr)
+        defer { server.stop() }
+        let file = dir.appendingPathComponent("sample.txt")
+        var request = URLRequest(url: try XCTUnwrap(URL(string: "http://\(address)/v1/file?project_id=\(project.id)&path=sample.txt")))
+        request.setValue("Bearer " + config.authToken, forHTTPHeaderField: "Authorization")
+        func preview(_ data: Data) async throws -> (String, Bool) {
+            try data.write(to: file)
+            let (body, _) = try await URLSession.shared.data(for: request)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            return (try XCTUnwrap(json["content"] as? String), try XCTUnwrap(json["truncated"] as? Bool))
+        }
+        let prefix = String(repeating: "a", count: 131_071)
+        let exact = try await preview(Data((prefix + "b").utf8))
+        XCTAssertEqual(exact.0.utf8.count, 131_072)
+        XCTAssertFalse(exact.1)
+        let split = try await preview(Data((prefix + "文档").utf8))
+        XCTAssertTrue(split.0 == prefix)
+        XCTAssertTrue(split.1)
+        let binary = try await preview(Data([0x61, 0xff]))
+        XCTAssertTrue(binary.0.contains("二进制"))
+    }
+
     func testWebChatReturnsPartialFailureWithoutLeakingDiagnosticsOrAdvancingSession() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1018,6 +1048,9 @@ final class RitaRuntimeTests: XCTestCase {
         let large = WorktreeManager.turnGit(["-c", "alias.large=!head -c 262144 /dev/zero", "large"],
                                            in: root.path, deadline: .now.advanced(by: .seconds(2)))
         XCTAssertEqual(large?.utf8.count, 4096)
+        let preview = WorktreeManager.turnGit(["-c", "alias.large=!head -c 262144 /dev/zero", "large"],
+                                              in: root.path, deadline: .now + .seconds(2), previewLimit: 131_072)
+        XCTAssertEqual(preview?.utf8.count, 131_072)
         let failure = CLIRunner.formatCLIError(structuredErrors: [], rawStderr: "provider token variable is not set", engine: .dsh)
         XCTAssertTrue(failure.contains("DSH headless"))
     }
@@ -2406,9 +2439,11 @@ final class RitaRuntimeTests: XCTestCase {
             let file = dir.appendingPathComponent(engine)
             let script = """
             #!/bin/sh
+            if [ "\(engine)" = claude ]; then printf '{}\\n{}\\n'; fi
             printf '\(prefix)\\344'
             sleep 0.08
-            printf '\\270\\255\(suffix)\\n'
+            printf '\\270\\255\(suffix)'
+            if [ "\(engine)" = dsh ]; then printf '\\n'; fi
             """
             try script.write(to: file, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
