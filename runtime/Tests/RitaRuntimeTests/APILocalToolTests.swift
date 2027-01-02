@@ -3,6 +3,26 @@ import XCTest
 @testable import RitaRuntime
 
 final class APILocalToolTests: XCTestCase {
+    func testParallelBotShellSharesTurnLease() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var policy = APIToolPolicy()
+        policy.mode = .automatic
+        let lease = try await WorkspaceLease.acquire(directory: root.path, engine: nil, resumeSessionID: nil)
+        defer { withExtendedLifetime(lease) {} }
+        let tools = APILocalTools(policy: policy, directory: root.path, authorize: { _,_ in true }, activity: { _ in }).sharing(lease)
+        let shell = Task { try await tools.execute(name: "shell", arguments: #"{"command":"printf verified"}"#) }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(2))
+            shell.cancel()
+        }
+        defer { deadline.cancel() }
+        let output = try await shell.value
+        XCTAssertEqual(output, "exit 0\nverified")
+        XCTAssertThrowsError(try WorkspaceLease.requireIdle(root.path))
+    }
+
     func testLocalRoundTrip() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ToolProvider.self]

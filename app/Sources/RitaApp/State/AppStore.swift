@@ -2752,7 +2752,7 @@ final class AppStore {
                 defer { withExtendedLifetime(lease) {} }
                 var turns = priorMessages.map { ChatTurn(role: $0.role.rawValue, content: $0.content) }
                 turns.append(ChatTurn(role: "user", content: RitaRuntimeCore.groupPrompt(rawPrompt, member: bot.name)))
-                let stream = try await core.streamAPIBot(bot: bot, turns: turns, tools: tools)
+                let stream = try await core.streamAPIBot(bot: bot, turns: turns, tools: tools?.sharing(lease))
                 for try await chunk in stream {
                     try Task.checkCancellation()
                     if accumulated.isEmpty { ensureAssistantMessage(threadID: threadID, messageID: workItem.messageID, item: workItem) }

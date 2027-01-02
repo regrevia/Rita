@@ -34,6 +34,15 @@ public struct APIToolPolicy: Codable, Equatable, Sendable {
 }
 
 public struct APILocalTools: Sendable {
+    private var turnLease: WorkspaceLease?
+
+    /// A parallel turn already owns its checkout. Reopening it for flock would wait on itself.
+    public func sharing(_ lease: WorkspaceLease?) -> Self {
+        var copy = self
+        copy.turnLease = lease
+        return copy
+    }
+
     let enabled: Set<APITool>
     let directory: String
     let authorize: @Sendable (APITool, String) async -> Bool
@@ -68,7 +77,7 @@ public struct APILocalTools: Sendable {
         do {
             let result: String
             if tool == .shell {
-                let lease = try await WorkspaceLease.acquire(directory: directory, engine: nil, resumeSessionID: nil, permissionMode: .full)
+                let lease = try await WorkspaceLease.acquire(directory: directory, engine: nil, resumeSessionID: nil, permissionMode: .full, existing: turnLease)
                 defer { withExtendedLifetime(lease) {} }
                 result = try await shell(value)
             } else {
